@@ -73,6 +73,24 @@ TOOL_SPECS: list[dict] = [
         "input_schema": _schema({}, []),
     },
 ]
+TOOL_SPECS += [
+    {
+        "name": "scan_workspace",
+        "description": "Search the whole work area: move the arm through several viewpoints around its base (real "
+                       "arm: the operator confirms each move), look from each with both cameras, then return to the "
+                       "viewing pose. Use it when an object is not found from the normal view, or to take stock of "
+                       "the table. Slower than refresh_view. Optional extra words to look for, e.g. ['red ball'].",
+        "input_schema": _schema({"look_for": {"type": "array", "items": {"type": "string"},
+                                              "description": "extra object descriptions to detect; [] for none"}},
+                                ["look_for"]),
+    },
+    {
+        "name": "go_home",
+        "description": "Move the arm to its home pose (gripper down, out over the table, clear of objects). Use it "
+                       "when a task is done or the operator asks the arm to go home.",
+        "input_schema": _schema({}, []),
+    },
+]
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
 
 
@@ -115,6 +133,8 @@ class RobotTools:
         self.plans: dict[str, _Plan] = {}
         self.held: dict | None = None  # what the jaws hold and where it was picked: for put_down
         self.last_frame: str | None = None
+        self.last_move: str | None = None  # SafeArm's description of the last planned move
+        self.awaiting_go: dict | None = None  # a real move waiting for 'go' in the terminal (shown by the API)
         self.last_depth: str | None = None  # colour depth map of the last look
         self.last_anaglyph: str | None = None  # left (blue) + right (red) of the last look
 
@@ -135,6 +155,20 @@ class RobotTools:
             from robot_pick.app.scene import _safe
 
             self._safe = _safe(self.cfg, self.real)
+            terminal_confirm, terminal_out = self._safe.confirm, self._safe.out
+
+            def out(msg: str) -> None:  # also remember it: the viewer shows what the 'go' is for
+                terminal_out(msg)
+                self.last_move = msg
+
+            def confirm(prompt: str) -> str:
+                self.awaiting_go = {"move": self.last_move, "prompt": prompt.strip(), "since": time.time()}
+                try:
+                    return terminal_confirm(prompt)
+                finally:
+                    self.awaiting_go = None
+
+            self._safe.out, self._safe.confirm = out, confirm
         return self._safe
 
     @property
@@ -239,12 +273,7 @@ class RobotTools:
             if not m.get("ok"):
                 return {"ok": False, "error": f"could not move to the viewing pose: {m.get('status')}"}
         before = {o["id"]: o["status"] for o in self.db.list(include_gone=True)}
-        r = self.scene.observe(_prompts(self.cfg, look_for))
-        from robot_pick.app.scene import print_observation
-
-        print_observation(r)
-        self.last_frame = str(r["frame"])
-        self.last_depth, self.last_anaglyph = str(r["depth_image"]), str(r["anaglyph_image"])
+        r = self._look(_prompts(self.cfg, look_for))
         now = time.time()
         after = {o["id"]: o for o in self.db.list(include_gone=True)}
         seen = sorted({oid for oid, _ in r["objects"]})
@@ -255,6 +284,84 @@ class RobotTools:
                 "new_ids": new,
                 "missing": [self._entry(after[i], now) for i in missing],
                 "frame": self.last_frame}
+
+    def _look(self, prompts: list[str]) -> dict:
+        from robot_pick.app.scene import print_observation
+
+        r = self.scene.observe(prompts)
+        print_observation(r)
+        self.last_frame = str(r["frame"])
+        self.last_depth, self.last_anaglyph = str(r["depth_image"]), str(r["anaglyph_image"])
+        return r
+
+    def scan_poses(self) -> list[tuple[str, np.ndarray]]:
+        """The view pose swung around the base: same radius and height, jaws turned with it so the cameras
+        keep looking outward. config scan.angles_deg."""
+        from robot_pick.arm.driver import down
+
+        x, y, z, yaw = self.cfg["poses"]["view"]
+        r, a0 = math.hypot(x, y), math.atan2(y, x)
+        out = []
+        for deg in self.cfg.get("scan", {}).get("angles_deg", [-40, -20, 0, 20, 40]):
+            a = a0 + math.radians(deg)
+            out.append((f"{deg:+.0f} deg", down(r * math.cos(a), r * math.sin(a), z, yaw + math.radians(deg))))
+        return out
+
+    def scan_workspace(self, look_for: list[str]) -> dict:
+        from robot_pick.app.scene import _prompts, go_view
+
+        prompts = _prompts(self.cfg, look_for)
+        before = {o["id"] for o in self.db.list(include_gone=True)}
+        views, seen = [], set()
+        for name, T in self.scan_poses():
+            m = self.safe.move_to(T, label=f"scan view {name}")
+            if not m.get("ok"):
+                views.append({"view": name, "looked": False, "reason": str(m.get("status"))})
+                if m.get("status") == "cancelled":
+                    break  # the operator said no: stop the scan, do not ask for the next one
+                continue
+            if not self.real and views and any(v["looked"] for v in views):
+                # simulated motion: the cameras did not move, another look would see the same thing
+                views.append({"view": name, "looked": False, "reason": "simulated move (cameras did not move)"})
+                continue
+            r = self._look(prompts)
+            ids = sorted({oid for oid, _ in r["objects"]})
+            seen.update(ids)
+            views.append({"view": name, "looked": True, "objects": ids, "frame": str(r["frame"])})
+        back = go_view(self.cfg, self.safe)
+        now = time.time()
+        objs = {o["id"]: o for o in self.db.list(include_gone=True)}
+        return {"ok": any(v["looked"] for v in views), "simulated": not self.real, "views": views,
+                "back_at_view_pose": bool(back.get("ok")),
+                "seen": [self._entry(objs[i], now) for i in sorted(seen) if i in objs],
+                "new_ids": sorted(seen - before)}
+
+    def go_home(self) -> dict:
+        from robot_pick.arm.driver import down
+
+        x, y, z, yaw = self.cfg["poses"]["home"]
+        r = self.safe.move_to(down(x, y, z, yaw), label="home")
+        if not r.get("ok") and r.get("status") == "blocked":  # e.g. elbow on the other side: via the transit pose
+            ready = self.cfg["poses"]["ready"]["joints_deg"]
+            via = self.safe.move_to_joints(np.radians(ready), label="ready (transit)")
+            if via.get("ok"):
+                r = self.safe.move_to(down(x, y, z, yaw), label="home")
+        return {"ok": bool(r.get("ok")), "simulated": not self.real,
+                **({} if r.get("ok") else {"error": f"could not go home: {r.get('status')} {r.get('problems', '')}".strip()})}
+
+    def reset_memory(self) -> dict:
+        """Forget every object and observation, open plans, and the 3D view. Not an agent tool."""
+        self.db.clear()
+        self.plans.clear()
+        if self._scene is not None:
+            self._scene.last_log = None
+            if self._scene.rerun:
+                import rerun as rr
+
+                for path in ("world/scene", "world/objects", "world/camera"):
+                    rr.log(path, rr.Clear(recursive=True))
+        return {"ok": True, "objects": 0, "rerun_cleared": bool(self._scene is not None and self._scene.rerun),
+                "note": "the arm and what the jaws hold are unchanged"}
 
     def plan_grasp(self, object_id: int) -> dict:
         from robot_pick.app.scene import _yaw

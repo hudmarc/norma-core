@@ -35,6 +35,9 @@ poses:                                # named tool poses, gripper pointing down:
   ready: {joints_deg: [0, -30, 30, 0, 0, 0, 0]}   # transit: tool ~28 cm out, 21 cm up, everything >4 cm above
                                                   # the table. Go through it between elbow configurations
 
+scan:                                 # scan_workspace: the view pose swung around the base (same radius and height)
+  angles_deg: [-40, -20, 0, 20, 40]   # unreachable ones are skipped (SafeArm blocks them)
+
 cameras:                              # two separate USB webcams (not a rectified stereo module)
   left: {index: 1}                    # calib-solve checks this and swaps if it is the other way round
   right: {index: 0}

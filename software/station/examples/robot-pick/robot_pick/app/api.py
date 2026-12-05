@@ -5,6 +5,7 @@
   GET  /tools         the tool list: names, descriptions, JSON input schemas
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
   POST /rerun         open the Rerun 3D viewer on this computer: point cloud, objects, live arm twin
+  POST /reset         forget all objects and observations, clear the 3D view (the arm does not move)
   GET  /objects       the object memory (same as find_objects with query "")
   GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
   GET  /depth.jpg     the last depth map in colour (near red, far blue, no depth black)
@@ -96,7 +97,8 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
                 self._json(200, {"ok": True, "real": tools.real,
                                  "backend": tools.backend or tools.cfg["detect"]["backend"],
                                  "holding": tools.held["label"] if tools.held else None,
-                                 "busy": lock.locked(), "frame": tools.last_frame})
+                                 "busy": lock.locked(), "frame": tools.last_frame,
+                                 "awaiting_go": tools.awaiting_go})
             elif path == "/":
                 self._send(200, HELP.encode(), "text/plain; charset=utf-8")
             elif path == "/tools":
@@ -118,14 +120,14 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
             if not self._cors_ok():
                 return
             path = self.path.split("?", 1)[0]
-            if path == "/rerun":
-                print("\n[api] open Rerun")
+            if path in ("/rerun", "/reset"):
+                print(f"\n[api] {path}")
                 with lock:
                     try:
-                        result = tools.launch_rerun()
+                        result = tools.launch_rerun() if path == "/rerun" else tools.reset_memory()
                     except Exception as e:
                         result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-                print(f"[api] rerun -> {result}")
+                print(f"[api] {path} -> {result}")
                 self._json(200, result)
                 return
             if not path.startswith("/tools/"):

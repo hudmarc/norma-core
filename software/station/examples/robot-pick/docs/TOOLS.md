@@ -1,6 +1,6 @@
 # Robot tools: Python, HTTP API, Claude agent
 
-All three use the same six tools (`robot_pick/agent/tools.py`). Objects are named by id. No tool
+All three use the same eight tools (`robot_pick/agent/tools.py`). Objects are named by id. No tool
 takes coordinates: the code works out all positions and grasps.
 
 | tool | input | what it does |
@@ -11,6 +11,8 @@ takes coordinates: the code works out all positions and grasps.
 | `plan_grasp` | `object_id` | No motion. Returns a `plan_id` if feasible; otherwise why not: out of reach, wider than the jaws, flat or gone. |
 | `execute` | `plan_id` | Moves above the object, looks again close up, grasps across the narrow side, lifts and checks the grip. Returns `picked` true/false and the reason. |
 | `put_down` | none | Puts the held object back where it was picked, opens the jaws and lifts. |
+| `scan_workspace` | `look_for` | Visits viewpoints around the base (`config scan.angles_deg`, default ±40° in 20° steps), looks from each, then returns to the view pose. With simulated motion it looks once (the cameras did not move). A cancelled move stops the scan. |
+| `go_home` | none | Moves to the `home` pose (through the `ready` transit pose if the direct move is blocked). |
 
 **Safety.** Motion is simulated (in the digital twin) unless the command has `--real`. With `--real`,
 every move still asks for `go` in the terminal running the tools, and an HTTP request waits until
@@ -41,6 +43,8 @@ listens on 127.0.0.1 only and runs one tool at a time.
 - `POST /tools/<name>` runs a tool; the body is its JSON arguments.
 - `GET /objects` returns the object memory.
 - `GET /frame.jpg` returns the last labelled camera frame.
+- `POST /reset` forgets every object, observation and open plan, and clears the Rerun view. The arm
+  does not move. It is not an agent tool.
 - `POST /rerun` opens the Rerun 3D viewer on the computer running the server, or reuses an open one.
   It shows the table, the last and every later observation (point cloud, objects), and the arm
   twin following the real arm.
@@ -69,7 +73,11 @@ The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
   runs it.
 - A form for every tool that `GET /tools` lists, built from its input schema, so new tools appear
   without frontend changes. A list field takes comma-separated values.
-- **Open Rerun** in the header: the Rerun viewer opens on the computer running `robot-pick serve`.
+- An action bar: **Look**, **Scan work area**, **Home**, **Open Rerun** (the Rerun viewer opens on the
+  computer running `robot-pick serve`) and **Reset memory** (asks for confirmation first).
+- With simulated motion, a banner says the physical arm does not move and how to restart with `--real`.
+- When a real move waits for `go`, a banner shows that move (target, largest joint change, time,
+  clearance) until you answer in the terminal.
 - The call log, with each full JSON result.
 
 `robot-pick serve` must be running; the API address can be changed in the header (default

@@ -164,3 +164,66 @@ def test_api_rerun_launch_is_local_only(tools, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+class FakeSafe:
+    def __init__(self, answers):
+        self.answers, self.moves = list(answers), []
+
+    def move_to(self, T, gripper=None, *, label=""):
+        self.moves.append(label)
+        return {"ok": True} if not self.answers else self.answers.pop(0)
+
+
+def _fake_look(tools, ids):
+    def look(prompts):
+        tools.last_frame = "f.jpg"
+        return {"objects": [(i, None) for i in ids], "frame": "f.jpg"}
+    return look
+
+
+def test_scan_real_looks_from_every_view_and_returns(tools):
+    tools.real = True
+    tools._safe = FakeSafe([])
+    looks = []
+    tools._look = lambda p: looks.append(1) or _fake_look(tools, [1])(p)
+    r = tools.call("scan_workspace", {"look_for": ["red ball"]})
+    n = len(tools.scan_poses())
+    assert r["ok"] and len(looks) == n and all(v["looked"] for v in r["views"])
+    assert tools._safe.moves[-1] == "view" and r["back_at_view_pose"]
+
+
+def test_scan_simulated_looks_once_and_cancel_stops_it(tools):
+    tools._safe = FakeSafe([])
+    looks = []
+    tools._look = lambda p: looks.append(1) or _fake_look(tools, [])(p)
+    r = tools.call("scan_workspace", {"look_for": []})
+    assert r["simulated"] and len(looks) == 1 and sum(v["looked"] for v in r["views"]) == 1
+    tools.real = True  # the operator answers anything but 'go' at the second view: no more views asked
+    tools._safe = FakeSafe([{"ok": True}, {"ok": False, "status": "cancelled"}])
+    r = tools.call("scan_workspace", {"look_for": []})
+    assert [v["looked"] for v in r["views"]] == [True, False] and len(tools._safe.moves) == 3  # 2 views + back
+
+
+def test_reset_memory_forgets_objects_and_plans(tools):
+    oid = tools.call("find_objects", {"query": "ball"})["objects"][0]["id"]
+    assert tools.call("plan_grasp", {"object_id": oid})["feasible"]
+    r = tools.reset_memory()
+    assert r["ok"] and tools.call("find_objects", {"query": ""})["objects"] == [] and not tools.plans
+    assert "reset_memory" not in {t["name"] for t in TOOL_SPECS}  # the agent cannot wipe memory
+
+
+def test_move_waiting_for_go_is_visible_while_the_terminal_asks(tools, monkeypatch):
+    import robot_pick.app.scene as scene
+
+    seen = {}
+
+    def terminal(prompt):  # what the operator sees; meanwhile the API's /status must show the move
+        seen["during"] = dict(tools.awaiting_go)
+        return "go"
+
+    monkeypatch.setattr(scene, "_safe", lambda cfg, real: NS(confirm=terminal, out=lambda m: None))
+    safe = tools.safe
+    safe.out("[REAL] home: target tool (16.0, 0.0, 6.0) cm")
+    assert safe.confirm("Type 'go' to move the REAL arm: ") == "go"
+    assert seen["during"]["move"].startswith("[REAL] home") and tools.awaiting_go is None
