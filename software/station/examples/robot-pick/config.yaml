@@ -1,0 +1,44 @@
+# robot_pick configuration. Units: metres, radians, seconds unless the key says otherwise.
+# BASE frame (= world frame, = the elrobot-ik API's frame): origin on the base yaw axis at table level,
+# X forward, Y left, Z up.
+
+station:
+  url: ws://localhost:8889/api        # protobuf over WebSocket (normfs queues)
+  ui: http://localhost:8889
+  data_dir: ../../bin/station         # holds station.yaml + station_data (the frozen arm calibration)
+
+arm_api:                              # elrobot-ik (../elrobot-ik-api): IK, collision check, motion
+  url: http://localhost:8020/api/v1
+  arm_id: "5B8E113005"                # follower bus serial, from GET /arms
+
+urdf: ../../../../hardware/elrobot/simulation/elrobot_follower.urdf
+
+arm:
+  joints: [rev_motor_01, rev_motor_02, rev_motor_03, rev_motor_04, rev_motor_05, rev_motor_06, rev_motor_07]
+  gripper_joint: rev_motor_08         # 0..126.2 deg; elrobot-ik maps it to 0 (closed) .. 1 (open, 50 mm)
+
+safety:                               # TODO(P1): enforce in arm/safety.py
+  joint_margin_deg: 5
+  speed_fraction: 0.2
+  workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.0, 0.30]}
+
+cameras:                              # two separate USB webcams (not a rectified stereo module)
+  left: {index: 1}                    # tentative: from feature shift between the two views; verify in P2
+  right: {index: 0}
+  width: 1920
+  height: 1080
+  intrinsics: null                    # TODO(P2): checkerboard calibration per camera + stereo
+  extrinsics: null                    # TODO(P3): camera-to-base
+
+depth:
+  model: null                         # TODO(P0-4): path / entry point of the team's stereo depth model
+
+compute:
+  device: mps                         # Intel Mac + AMD Radeon Pro 5300M via Metal; no CUDA here
+
+agent:
+  model_env: ANTHROPIC_MODEL
+  model_default: claude-sonnet-5-5
+
+viz:
+  rerun_app_id: robot_pick
