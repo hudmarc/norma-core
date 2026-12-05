@@ -34,9 +34,10 @@ struct WebServer {
 }
 
 // Routes taken from `software/station/clients/station-viewer/src/App.tsx`.
-const SPA_ROUTE_ALLOWLIST: [&str; 4] = [
+const SPA_ROUTE_ALLOWLIST: [&str; 5] = [
     "/",
     "/history",
+    "/robot-pick",
     "/st3215-bus-calibration",
     "/st3215-bind-motors",
 ];

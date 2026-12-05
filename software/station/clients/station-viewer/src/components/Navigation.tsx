@@ -66,6 +66,16 @@ function Navigation() {
           >
             History
           </Link>
+          <Link
+            to="/robot-pick"
+            className={`px-3 py-1 rounded text-sm font-medium transition-colors ${
+              isActive("/robot-pick")
+                ? "bg-accent-success-bg text-text-primary"
+                : "text-text-secondary hover:text-text-primary hover:bg-surface-tertiary"
+            }`}
+          >
+            Robot Pick
+          </Link>
         </nav>
 
         <button
