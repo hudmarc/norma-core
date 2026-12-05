@@ -115,3 +115,31 @@ def test_agent_loop_runs_tools_and_returns_the_reply(tools):
     assert result_msg["role"] == "user" and result_msg["content"][0]["tool_use_id"] == "tu1"
     payload = json.loads(result_msg["content"][0]["content"])
     assert payload["objects"][0]["label"] == "ball" and result_msg["content"][0]["is_error"] is False
+
+
+def test_api_refuses_foreign_web_pages(tools):
+    from robot_pick.app.api import make_server, origin_allowed
+
+    assert origin_allowed(None) and origin_allowed("http://localhost:5173") and origin_allowed("http://127.0.0.1:8889")
+    assert origin_allowed("http://[::1]:8889")
+    assert not origin_allowed("https://evil.example") and not origin_allowed("http://localhost.evil.example")
+    assert not origin_allowed("null")
+    httpd = make_server(tools, 0)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        ok = urllib.request.urlopen(urllib.request.Request(f"{base}/status", headers={"Origin": "http://localhost:5173"}))
+        assert ok.headers["access-control-allow-origin"] == "http://localhost:5173"
+        assert json.load(ok)["real"] is False
+        bad = urllib.request.Request(f"{base}/tools/find_objects", data=b'{"query": ""}', method="POST",
+                                     headers={"Origin": "https://evil.example", "content-type": "text/plain"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(bad)
+        assert e.value.code == 403
+        pre = urllib.request.Request(f"{base}/tools/execute", method="OPTIONS",
+                                     headers={"Origin": "http://localhost:8889"})
+        r = urllib.request.urlopen(pre)
+        assert r.status == 204 and "content-type" in r.headers["access-control-allow-headers"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

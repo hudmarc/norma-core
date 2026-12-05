@@ -52,6 +52,23 @@ curl -X POST http://127.0.0.1:8030/tools/execute -d '{"plan_id": "p1"}'
 Every result has `ok`. A failed pick is still a normal answer: `ok` is true and `picked` is false. An
 unknown tool returns 404.
 
+## Station viewer page
+
+The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
+- Header: whether motion is real or simulated, the detector, what the jaws hold, and when a call is
+  waiting for `go` in the terminal.
+- The last labelled frame from both cameras, with a **Look again** button (`refresh_view`).
+- The objects in memory. **Plan grasp** on a row runs `plan_grasp`; when a plan is ready, **Execute**
+  runs it.
+- A form for every tool that `GET /tools` lists, built from its input schema, so new tools appear
+  without frontend changes. A list field takes comma-separated values.
+- The call log, with each full JSON result.
+
+`robot-pick serve` must be running; the API address can be changed in the header (default
+`http://127.0.0.1:8030`). The API answers browser requests only from pages served by this machine
+(localhost, 127.0.0.1, [::1]); other sites get 403, so a web page open in the browser cannot drive the
+arm.
+
 ## Claude agent
 
 Run `uv run robot-pick agent "grab the red ball" [--real] [--backend yolo_world]`. Leave out the

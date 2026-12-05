@@ -1,12 +1,15 @@
 """Local HTTP API over the robot tools (agent/tools.py). Standard library only.
 
   GET  /              this help
+  GET  /status        mode (real or simulated), detector, what the jaws hold, the last frame
   GET  /tools         the tool list: names, descriptions, JSON input schemas
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
   GET  /objects       the object memory (same as find_objects with query "")
   GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
 
-Only 127.0.0.1. One tool runs at a time (there is one arm). Real moves still ask for 'go' in the terminal
+Only 127.0.0.1. Browsers may call it only from a page served by this machine (localhost / 127.0.0.1 /
+[::1], any port: the station viewer's Robot Pick page); any other web page gets 403, so a site open in
+the browser cannot drive the arm. curl and scripts send no Origin and are allowed. One tool runs at a time (there is one arm). Real moves still ask for 'go' in the terminal
 running the server: the request waits until the operator answers.
 """
 from __future__ import annotations
@@ -19,14 +22,40 @@ from pathlib import Path
 from robot_pick.agent.tools import TOOL_SPECS
 
 HELP = __doc__
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+
+
+def origin_allowed(origin: str | None) -> bool:
+    """No Origin (curl, scripts) or a page served by this machine."""
+    if origin is None:
+        return True
+    from urllib.parse import urlsplit
+
+    try:
+        u = urlsplit(origin)
+    except ValueError:
+        return False
+    host = f"[{u.hostname}]" if u.hostname and ":" in u.hostname else u.hostname
+    return u.scheme in ("http", "https") and host in LOCAL_HOSTS
 
 
 def make_server(tools, port: int) -> ThreadingHTTPServer:
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        def _cors_ok(self) -> bool:
+            origin = self.headers.get("origin")
+            if origin_allowed(origin):
+                return True
+            self._send(403, json.dumps({"ok": False, "error": f"origin {origin} not allowed"}).encode())
+            return False
+
         def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
             self.send_response(code)
+            origin = self.headers.get("origin")
+            if origin and origin_allowed(origin):
+                self.send_header("access-control-allow-origin", origin)
+                self.send_header("vary", "origin")
             self.send_header("content-type", ctype)
             self.send_header("content-length", str(len(body)))
             self.send_header("cache-control", "no-store")
@@ -39,9 +68,27 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
         def _json(self, code: int, obj) -> None:
             self._send(code, json.dumps(obj, indent=1, default=str).encode())
 
+        def do_OPTIONS(self):  # CORS preflight for the viewer's JSON POSTs
+            if not self._cors_ok():
+                return
+            self.send_response(204)
+            self.send_header("access-control-allow-origin", self.headers.get("origin") or "*")
+            self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
+            self.send_header("access-control-allow-headers", "content-type")
+            self.send_header("access-control-max-age", "600")
+            self.send_header("vary", "origin")
+            self.end_headers()
+
         def do_GET(self):
+            if not self._cors_ok():
+                return
             path = self.path.split("?", 1)[0]
-            if path == "/":
+            if path == "/status":
+                self._json(200, {"ok": True, "real": tools.real,
+                                 "backend": tools.backend or tools.cfg["detect"]["backend"],
+                                 "holding": tools.held["label"] if tools.held else None,
+                                 "busy": lock.locked(), "frame": tools.last_frame})
+            elif path == "/":
                 self._send(200, HELP.encode(), "text/plain; charset=utf-8")
             elif path == "/tools":
                 self._json(200, TOOL_SPECS)
@@ -58,6 +105,8 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
                 self._json(404, {"ok": False, "error": f"no {path}; see GET /"})
 
         def do_POST(self):
+            if not self._cors_ok():
+                return
             path = self.path.split("?", 1)[0]
             if not path.startswith("/tools/"):
                 self._json(404, {"ok": False, "error": f"no {path}; see GET /"})
