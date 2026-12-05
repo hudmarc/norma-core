@@ -153,3 +153,15 @@ def test_solver_prefers_solutions_away_from_joint_limits(model, solver):
 def test_accept_callback_never_satisfied_returns_best_unaccepted(solver):
     res = solver.solve_pose(down(0.20, 0.0, 0.08), FOLDED_REST, accept=lambda q: False)
     assert res.reachable  # caller decides what to do with it (the service answers 422 collision)
+
+
+def test_nearest_never_ranks_a_farther_solution_first(model, solver):
+    """nearest=True ranks by distance to the seed only; the default prefers joint-limit margin."""
+    q = [0.0, math.radians(20), math.radians(-60), math.radians(45), 0.0, math.radians(95), 0.0, HOME_ANGLES[7]]
+    T = model.fk(q)
+    near = solver.solve_pose(T, q, nearest=True)
+    default = solver.solve_pose(T, q)
+    assert near.reachable and default.reachable
+    d_near = float(np.linalg.norm(np.subtract(near.angles[:7], q[:7])))
+    d_default = float(np.linalg.norm(np.subtract(default.angles[:7], q[:7])))
+    assert d_near <= d_default + 1e-9

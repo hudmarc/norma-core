@@ -78,7 +78,9 @@ async def move_to(arm_id: str, body: MoveToRequest, request: Request) -> SolveRe
     frame oriented by `orientation` (exactly one of `rpy` in radians or `quaternion` xyzw). The
     gripper approach axis is the tool frame's +Y: `rpy {roll: -1.5708, pitch: 0, yaw: θ}` points
     it straight down with the jaws turned by θ (0 = fore-and-aft, 1.5708 = sideways). `gripper`
-    0..1 also opens/closes (omit = keep).
+    0..1 also opens/closes (omit = keep). `seed_rad` (8 angles) starts the IK, and for solve-only
+    the path check, from a planned pose instead of the present one; `nearest: true` keeps the
+    solution closest to that seed (one arm configuration across chained waypoints).
 
     `execute: false` (default) only solves; `motor_steps` is what an execute would write.
     `execute: true` releases the arm from leader mirroring, drives it and waits.
@@ -90,6 +92,7 @@ async def move_to(arm_id: str, body: MoveToRequest, request: Request) -> SolveRe
     T = make_transform(body.orientation.to_rotation(), (body.position.x, body.position.y, body.position.z))
     out = await get_service(request).move_to(
         arm_id, T, gripper=body.gripper, execute=body.execute, speed=body.speed, accel=body.accel,
+        seed=body.seed_rad, nearest=body.nearest,
     )
     return solve_response(out)
 

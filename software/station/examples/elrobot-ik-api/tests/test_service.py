@@ -2,6 +2,7 @@ import asyncio
 import math
 import time
 
+import numpy as np
 import pytest
 
 from elrobot_ik.calibration.mapper import MotorMapper
@@ -292,6 +293,24 @@ async def test_hold_stops_the_running_motion(model, solver):
     assert [last[i] for i in range(1, 9)] == res["goal_steps"]
 
 
+async def test_seed_sets_path_start_for_solve_only_but_never_for_execute(model, solver):
+    svc, client = make_service(model, solver, calibrated_frame())
+    starts = []
+    real_check = svc._check_path
+    svc._check_path = lambda start, target: (starts.append(list(start)), real_check(start, target))[1]
+    present = (await point(svc, 0.18, 0.0, 0.08)).joint_angles_rad  # a solve from the present joints
+    starts.clear()
+    seed = list(present)
+    out = await svc.move_to("F1", DOWN(0.18, 0.02, 0.07), gripper=None, execute=False, speed=None, accel=None,
+                            seed=seed, nearest=True)
+    assert starts[-1] == pytest.approx(seed)  # planned from the waypoint
+    assert np.linalg.norm(np.subtract(out.joint_angles_rad[:7], seed[:7])) < 0.5  # stayed close
+    client.arrive_at_goals()
+    await svc.move_to("F1", DOWN(0.18, 0.02, 0.07), gripper=None, execute=True, speed=None, accel=None,
+                      seed=seed, nearest=True)
+    assert starts[-1] != pytest.approx(seed)  # an execute checks from the present joints
+
+
 async def test_station_error_becomes_503(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
 
@@ -426,7 +445,7 @@ async def test_solution_outside_joint_limits_is_500(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
     bad = [0.0] * 8
     bad[1] = model.joint_limits[1].upper + 0.5
-    svc.solver = type("S", (), {"solve_pose": lambda self, T, seed, accept=None: IKResult(bad, 0.0, 0.0, True, 1)})()
+    svc.solver = type("S", (), {"solve_pose": lambda self, T, seed, accept=None, **kw: IKResult(bad, 0.0, 0.0, True, 1)})()
     with pytest.raises(ServiceError) as e:
         await point(svc, 0.21, 0.0, 0.05, execute=True)
     assert e.value.status == 500 and e.value.code == "limit_violation"

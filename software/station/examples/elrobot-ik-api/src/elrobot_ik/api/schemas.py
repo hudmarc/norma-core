@@ -63,6 +63,12 @@ class MoveToRequest(MotionOptions):
 
     position: Vec3
     orientation: Orientation
+    seed_rad: list[float] | None = Field(
+        default=None, min_length=8, max_length=8,
+        description="IK start (8 angles, rad) instead of the present joints; for a solve-only request also the "
+                    "start of the path check (plan a later waypoint). An execute always checks from the present joints.")
+    nearest: bool = Field(default=False, description="pick the solution closest to the seed (stay on one arm configuration) "
+                                                     "instead of the one farthest from joint limits")
 
 
 class GripperRequest(ServoOptions):

@@ -76,8 +76,8 @@ class SafeArm:
         for a in np.linspace(0, 1, n):
             poses = self.model.fk_all(q0 + a * (q1 - q0))
             for link, T in poses.items():
-                if link in ("base_link", "table_surface") or link.startswith("ST3215_1") or link == "Joint_01_1":
-                    continue  # the base sits on the table by design
+                if link in ("base_link", "table_surface", "Joint_01_1") or link.startswith(("ST3215_1", "ST3215_2")):
+                    continue  # base, yaw link and shoulder motor sit at a fixed height by design
                 if T[2, 3] < best:
                     best, name = T[2, 3], link
         return best, name
@@ -112,7 +112,9 @@ class SafeArm:
 
     def move_to(self, T: np.ndarray, gripper: float | None = None, *, label: str = "") -> dict:
         """Plan, check, confirm (real arm), execute with the E-stop armed. Returns a result dict."""
-        plan = self.arm.plan(T, gripper)
+        return self._run_plan(self.arm.plan(T, gripper), label)
+
+    def _run_plan(self, plan: Plan, label: str = "") -> dict:
         c = self.check(plan)
         self.out(("[SIM] " if not self.real else "[REAL] ") + (f"{label}: " if label else "") + c.describe())
         if not c.ok:
@@ -124,6 +126,17 @@ class SafeArm:
         motion = self._run_with_estop(lambda: self.arm.execute(plan, self.speed))
         st = motion.get("status")
         return {"ok": st == "reached", "status": st, "motion": motion, "check": c}
+
+    def move_to_joints(self, q7, *, label: str = "") -> dict:
+        """Go to a joint configuration (arm joints 1-7, rad): its tool pose by FK, solved seeded there,
+        and refused if the solution is not that configuration (within 3 deg)."""
+        q = self.arm.state().q.copy()
+        q[:7] = q7
+        T = self.model.tcp(q)
+        plan = self.arm.http.solve(T, None, self.arm.state().q, seed=q)[0] if hasattr(self.arm, "http") else self.arm.plan(T)
+        if plan.ok and np.degrees(np.abs(plan.q_goal[:7] - q[:7]).max()) > 3.0:
+            plan.ok, plan.reason = False, "IK did not return the requested joint configuration"
+        return self._run_plan(plan, label)
 
     def gripper(self, open_: float) -> dict:
         if not 0.0 <= open_ <= 1.0:

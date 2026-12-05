@@ -321,10 +321,13 @@ class ArmService:
 
     # -- motion --------------------------------------------------------------------
 
-    async def move_to(self, arm_id, T_world_tcp, *, gripper, execute, speed, accel) -> SolveOutcome:
+    async def move_to(self, arm_id, T_world_tcp, *, gripper, execute, speed, accel, seed=None, nearest=False) -> SolveOutcome:
+        """`seed` (8 angles) replaces the arm's present joints as the IK start, and, for a solve-only
+        request, as the start of the path check (planning a later waypoint). An execute always checks
+        the path from the present joints. `nearest` picks the solution closest to the seed."""
         T = np.asarray(T_world_tcp, dtype=float)
-        return await self._solve(arm_id, lambda seed: self.solver.solve_pose(T, seed, accept=self._collision_free),
-                                 gripper=gripper, execute=execute, speed=speed, accel=accel)
+        return await self._solve(arm_id, lambda s: self.solver.solve_pose(T, s, accept=self._collision_free, nearest=nearest),
+                                 gripper=gripper, execute=execute, speed=speed, accel=accel, seed_override=seed)
 
     async def set_gripper(self, arm_id: str, open_fraction: float, *, speed, accel) -> dict:
         """Open (1.0) or close (0.0) the jaws without moving the arm."""
@@ -388,12 +391,19 @@ class ArmService:
             seed[7] = self._gripper_angle(gripper)
         return seed
 
-    async def _solve(self, arm_id: str, solve: Callable[[list[float]], IKResult], *, gripper, execute, speed, accel) -> SolveOutcome:
+    async def _solve(self, arm_id: str, solve: Callable[[list[float]], IKResult], *, gripper, execute, speed, accel,
+                     seed_override=None) -> SolveOutcome:
         bus = self.resolve(arm_id)
         calibrated = self.mapper.is_calibrated(bus)
-        seed = self._seed(bus, gripper, calibrated)
+        present = self._seed(bus, gripper, calibrated)
+        seed = present
+        if seed_override is not None:
+            seed = [float(a) for a in seed_override]
+            if gripper is not None:
+                seed[7] = present[7]  # the requested opening, as _seed set it
+        path_start = present if execute else seed
         async with self._model_lock:
-            res, tcp_pose = await asyncio.to_thread(self._solve_and_check, solve, seed, calibrated)
+            res, tcp_pose = await asyncio.to_thread(self._solve_and_check, solve, seed, calibrated, path_start)
         motor_steps = self.mapper.angles_to_steps(res.angles, bus) if calibrated else []
         outcome = SolveOutcome(list(res.angles), motor_steps, tcp_pose, NOT_EXECUTED)
         if not execute:
@@ -408,13 +418,15 @@ class ArmService:
             outcome.motion = await self._execute(bus, goals, speed, accel, ticket)
         return outcome
 
-    def _solve_and_check(self, solve: Callable[[list[float]], IKResult], seed: list[float], calibrated: bool) -> tuple[IKResult, np.ndarray]:
+    def _solve_and_check(self, solve: Callable[[list[float]], IKResult], seed: list[float], calibrated: bool,
+                         path_start: list[float] | None = None) -> tuple[IKResult, np.ndarray]:
         """The CPU-bound part of a request (IK restarts plus collision checks), run off the event loop."""
         res = solve(seed)
         if not res.reachable:
             raise ServiceError(422, "unreachable", "target is out of reach or violates joint limits",
                                position_error=res.position_error, angle_error=res.angle_error)
-        self._validate_solution(res, start=seed if calibrated else res.angles)
+        start = seed if path_start is None else path_start
+        self._validate_solution(res, start=start if calibrated else res.angles)
         return res, self.model.fk(res.angles)
 
     def _validate_solution(self, res: IKResult, start: list[float]) -> None:

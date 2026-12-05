@@ -84,10 +84,12 @@ class _Http:
                         a["gripper"], a["torque_enabled"], a["calibrated"], time.time())
 
     def solve(self, T: np.ndarray, gripper: float | None, q_start: np.ndarray, execute: bool = False,
-              speed: int | None = None, accel: int | None = None) -> tuple[Plan, dict]:
+              speed: int | None = None, accel: int | None = None, seed: np.ndarray | None = None) -> tuple[Plan, dict]:
+        """IK via the API, seeded at `seed` (default q_start) and keeping the nearest solution."""
         roll, pitch, yaw = rpy_of(T[:3, :3])
         body = {"position": dict(zip("xyz", map(float, T[:3, 3]))),
-                "orientation": {"rpy": {"roll": roll, "pitch": pitch, "yaw": yaw}}, "execute": execute}
+                "orientation": {"rpy": {"roll": roll, "pitch": pitch, "yaw": yaw}}, "execute": execute,
+                "seed_rad": [float(a) for a in (q_start if seed is None else seed)], "nearest": True}
         if gripper is not None:
             body["gripper"] = float(gripper)
         if speed is not None:
@@ -117,8 +119,15 @@ class RealArm:
         return self.http.solve(T, gripper, self.state().q)[0]
 
     def execute(self, plan: Plan, speed: int, accel: int = 10) -> dict:
-        """Moves the arm. Re-solves with execute=true from the live joints (the API's own path check)."""
-        _, r = self.http.solve(plan.target, plan.gripper, plan.q_start, execute=True, speed=speed, accel=accel)
+        """Moves the arm. The API re-solves seeded at the checked goal (so it drives that same solution)
+        and re-checks the path from the live joints."""
+        p, r = self.http.solve(plan.target, plan.gripper, plan.q_start, execute=True, speed=speed, accel=accel,
+                               seed=plan.q_goal)
+        if not p.ok:
+            return {"status": "refused", "detail": p.reason}
+        drift = float(np.degrees(np.abs(p.q_goal[:7] - plan.q_goal[:7]).max()))
+        if drift > 2.0:  # cannot happen silently: report it
+            return {**(r.get("motion") or {}), "warning": f"executed solution differs from the checked one by {drift:.1f} deg"}
         return r.get("motion", {}) or {"status": "not_executed"}
 
     def set_gripper(self, open_: float, speed: int = 300) -> dict:
@@ -152,7 +161,7 @@ class SimArm:
         return ArmState(self.q.copy(), self.model.tcp(self.q), self._gripper_fraction(), self.torque, True, time.time())
 
     def plan(self, T: np.ndarray, gripper: float | None = None) -> Plan:
-        # The API seeds IK from the real arm's joints; the solution is still a valid one for T.
+        # Seeded at the twin's own joints, so chained simulated moves plan like the real arm would.
         p, _ = self.http.solve(T, gripper, self.q.copy())
         if gripper is None and p.ok:
             p.q_goal[7] = self.q[7]

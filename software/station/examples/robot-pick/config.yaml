@@ -25,11 +25,13 @@ safety:                               # enforced by arm/safety.py (SafeArm): eve
   max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
 
 poses:                                # named tool poses, gripper pointing down: [x, y, z, yaw] (m, rad)
-  # IK scan (2026-12-05): with the gripper vertical, the tool reaches z <= ~0.10 m (x 0.10-0.16);
-  # 0.12 m and higher is unreachable, also tilted +-20/40 deg.
-  home: [0.16, 0.0, 0.06, 0.0]        # = voice-pick's ready pose
-  above_table: [0.16, 0.0, 0.10, 0.0]
-  view: [0.12, 0.0, 0.10, 0.0]        # highest reachable; the cameras sit above the gripper
+  # IK scan (2026-12-05): with the gripper vertical the tool reaches z <= ~0.10 m (x 0.10-0.16), but
+  # above ~0.09 m joint 6 sits within 5 deg of its 101.1 deg limit; 0.12 m+ is unreachable.
+  home: [0.16, 0.0, 0.06, 0.0]        # = voice-pick's ready pose (joint 6 ~84 deg)
+  above_table: [0.16, 0.0, 0.08, 0.0] # joint 6 ~92 deg
+  view: [0.12, 0.0, 0.08, 0.0]        # joint 6 ~91 deg; the cameras sit above the gripper
+  ready: {joints_deg: [0, -30, 30, 0, 0, 0, 0]}   # transit: tool ~28 cm out, 21 cm up, everything >4 cm above
+                                                  # the table. Go through it between elbow configurations
 
 cameras:                              # two separate USB webcams (not a rectified stereo module)
   left: {index: 1}                    # calib-solve checks this and swaps if it is the other way round

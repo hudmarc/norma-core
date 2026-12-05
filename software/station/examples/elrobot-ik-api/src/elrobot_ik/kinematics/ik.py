@@ -41,7 +41,8 @@ class IKSolver:
     # -- public ------------------------------------------------------------
 
     def solve_pose(
-        self, T_world_tcp: np.ndarray, seed_angles: Sequence[float], accept: Callable[[list[float]], bool] | None = None
+        self, T_world_tcp: np.ndarray, seed_angles: Sequence[float], accept: Callable[[list[float]], bool] | None = None,
+        nearest: bool = False,
     ) -> IKResult:
         T_urdf = world_to_urdf(np.asarray(T_world_tcp, dtype=float))
 
@@ -64,6 +65,7 @@ class IKSolver:
         errors: Callable[[], tuple[float, float]],
         seed_angles: Sequence[float],
         accept: Callable[[list[float]], bool] | None = None,
+        nearest: bool = False,
     ) -> IKResult:
         """Solve from every restart seed, then pick the best solution that passes `accept`.
 
@@ -72,6 +74,8 @@ class IKSolver:
         farthest from any joint limit (capped at 15 deg, so a comfortable margin is not traded
         for a huge swing), then closest to the caller's seed. Without an accepted solution the
         best reachable one is returned with `accepted=False`, so the caller can report why.
+        `nearest=True` ranks by closeness to the seed only (limits are still enforced by the
+        solver): for chained waypoints that must stay on one arm configuration.
         """
         seed = [float(a) for a in seed_angles]
         if len(seed) != 8:
@@ -80,7 +84,8 @@ class IKSolver:
         results = [self._solve_from(add_tasks, errors, [*start, gripper], gripper) for start in self._starts(seed[:7])]
         reachable = sorted(
             (r for r in results if r.reachable),
-            key=lambda r: (-min(self._limit_margin(r.angles), _MARGIN_CAP_RAD), self._distance(r.angles, seed)),
+            key=(lambda r: self._distance(r.angles, seed)) if nearest else
+            (lambda r: (-min(self._limit_margin(r.angles), _MARGIN_CAP_RAD), self._distance(r.angles, seed))),
         )
         seen: set[tuple[float, ...]] = set()
         for res in reachable:

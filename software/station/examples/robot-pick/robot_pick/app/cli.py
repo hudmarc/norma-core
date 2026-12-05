@@ -170,12 +170,16 @@ def _arm(cfg: dict, args) -> int:
     if args.cmd == "arm-gripper":
         r = safe.gripper(args.open)
     else:
-        if args.pose in cfg["poses"]:
-            x, y, z, yaw = cfg["poses"][args.pose]
-        else:
-            vals = [float(v) for v in args.pose.split(",")]
-            x, y, z, yaw = (vals + [0.0])[:4]
-        r = safe.move_to(down(x, y, z, yaw), label=args.pose)
+        for name in args.pose:
+            pose = cfg["poses"].get(name)
+            if isinstance(pose, dict):
+                r = safe.move_to_joints(np.radians(pose["joints_deg"]), label=name)
+            else:
+                x, y, z, yaw = pose if pose else ([float(v) for v in name.split(",")] + [0.0])[:4]
+                r = safe.move_to(down(x, y, z, yaw), label=name)
+            if not r.get("ok"):
+                print(f"stopped at '{name}': {r.get('status')}")
+                break
     print({k: v for k, v in r.items() if k != "check"})
     return 0 if r.get("ok") else 1
 
@@ -205,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
                       ("arm-twin", "live Rerun twin of the real arm from its joint readback (read-only)")):
         sub.add_parser(name, help=hlp)
     gt = sub.add_parser("arm-goto", help="move to a named pose (config poses). Simulated unless --real")
-    gt.add_argument("pose", help="home | above_table | view | x,y,z[,yaw] (m, rad)")
+    gt.add_argument("pose", nargs="+", help="one or more, in order: ready | home | above_table | view | x,y,z[,yaw] (m, rad)")
     gt.add_argument("--real", action="store_true", help="move the REAL arm (asks you to type 'go')")
     gr = sub.add_parser("arm-gripper", help="open (1) .. close (0) the jaws. Simulated unless --real")
     gr.add_argument("open", type=float)
