@@ -138,7 +138,39 @@ a browser page I haven't read further. **Needed from the team:**
    are visible at the bottom of both views. Camera pose in BASE = tool pose (`GET /arms`) · T_tool_cam
    (hand-eye calibration, P3).
 
-## P2: cameras → depth → point cloud (in progress)
+## P2: cameras → depth → point cloud: done on real hardware (2026-12-05)
+
+**Real-camera results**
+
+Stereo calibration (`calib/stereo.npz`, from 16 pairs, 1920×1080):
+
+| Metric | Value |
+|---|---|
+| RMS, left / right / stereo | 0.83 / 0.99 / 1.00 px |
+| Baseline | **69.7 mm** |
+| Angle between cameras | 0.98° |
+| Rectified fx | 758 px |
+| Row error after rectification | mean 0.36 px, max 1.48 px |
+| Camera order | correct (index 1 = left) |
+
+`depth-check`, board at 39 cm, CREStereo-5 240×320, 5 measurements:
+
+| Metric | Value |
+|---|---|
+| Median error | +0.0 … +0.4 mm |
+| Mean \|error\| | 0.9–1.1 mm |
+| p90 | 2.0–2.5 mm |
+| Model time | ~1.0 s |
+
+**Acceptance:**
+- Depth error < 15 mm: ✅ (p90 2.5 mm).
+- ≥ 2 Hz: ❌ (~1 Hz). Accepted because the arm observes standing still.
+
+**Not yet checked:** depth at the close range the gripper works at (5–20 cm). The board was at 39 cm.
+Capturing calibration pairs was hard because both cameras must see the whole board, and close to the
+gripper they share only a small view.
+
+### P2 build notes
 
 **Works:**
 - `StereoCamera`: both 1920×1080 at **30 Hz**; the second grab lands ~15 ms after the first (not hardware
