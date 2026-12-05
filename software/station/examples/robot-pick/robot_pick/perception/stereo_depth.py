@@ -1,0 +1,54 @@
+"""Calibrated stereo pipeline: raw pair -> rectified left image, depth (m), K. Plus the metric check."""
+from __future__ import annotations
+
+import time
+
+import cv2
+import numpy as np
+
+from robot_pick.perception.depth import depth_from_disparity, make_model
+from robot_pick.perception.stereo_calib import PATTERN, Rectifier, find_corners
+
+
+class StereoDepth:
+    def __init__(self, cfg: dict):
+        d = cfg["depth"]
+        self.rect = Rectifier.load()
+        self.model = make_model(d)
+        self.timings: dict[str, float] = {}
+
+    def compute(self, raw_a: np.ndarray, raw_b: np.ndarray):
+        """Raw frames in config order -> (rectified left BGR, depth m, K 3x3)."""
+        t0 = time.perf_counter()
+        L, R = self.rect.rectify(raw_a, raw_b)
+        t1 = time.perf_counter()
+        disp = self.model.disparity(L, R)
+        t2 = time.perf_counter()
+        depth = depth_from_disparity(disp, self.rect.K[0, 0], self.rect.baseline_m)
+        self.timings = {"rectify_ms": (t1 - t0) * 1000, "model_ms": (t2 - t1) * 1000}
+        return L, depth, self.rect.K
+
+
+def board_depth_error(L_rect: np.ndarray, depth: np.ndarray, K: np.ndarray, square_mm: float, win: int = 3):
+    """Compare stereo depth with the checkerboard's true geometry (from solvePnP on the rectified left
+    image) at every corner. Returns dict with the board distance and errors in mm, or None."""
+    c = find_corners(L_rect)
+    if c is None:
+        return None
+    obj = np.zeros((PATTERN[0] * PATTERN[1], 3), np.float32)
+    obj[:, :2] = np.mgrid[0:PATTERN[0], 0:PATTERN[1]].T.reshape(-1, 2) * square_mm / 1000.0
+    ok, rvec, tvec = cv2.solvePnP(obj, c.astype(np.float32), K, None)
+    if not ok:
+        return None
+    Rb = cv2.Rodrigues(rvec)[0]
+    z_true = (obj @ Rb.T + tvec.reshape(1, 3))[:, 2]
+    z_meas = []
+    for u, v in c:
+        u, v = int(round(u)), int(round(v))
+        patch = depth[max(v - win, 0): v + win + 1, max(u - win, 0): u + win + 1]
+        z_meas.append(np.nanmedian(patch) if np.isfinite(patch).any() else np.nan)
+    err = (np.array(z_meas) - z_true) * 1000
+    good = np.isfinite(err)
+    return {"board_distance_mm": float(z_true.mean() * 1000), "corners": int(good.sum()),
+            "median_err_mm": float(np.median(err[good])), "mean_abs_err_mm": float(np.mean(np.abs(err[good]))),
+            "p90_abs_err_mm": float(np.percentile(np.abs(err[good]), 90))}

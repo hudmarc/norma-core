@@ -116,11 +116,78 @@ a browser page I haven't read further. **Needed from the team:**
   the binary.
 - **torch not installed in this environment yet:** it goes in with perception in P2.
 
-### Decisions needed before P1
+### Decisions (2026-12-05, from the team)
 
-1. **Time budget:** 4 h against about 18 h of phases. What gets cut?
-2. **Depth:** where is the depth model (P0-4)? Or use the table-plane homography (no depth) as the
-   fast path for P3?
-3. **Reuse elrobot-ik:** reuse it for FK/IK/collision/motion instead of writing `kin/` and `arm/driver.py`
-   from scratch? If so, add a joint-streaming route to it?
-4. **Camera mount:** where is the arm relative to the two cameras?
+1. **Scope:** cut per section 8. Kept:
+   - P1 arm I/O,
+   - P2 stereo depth → point cloud,
+   - P3 calibration + touch test,
+   - basic pick with the lift-over planner,
+   - LLM `find_objects` + `execute`.
+
+   Dropped:
+   - RRT / shortcut / spline,
+   - present/remembered/gone logic beyond `last_seen`,
+   - VLM check, captions,
+   - hand-eye refinement,
+   - voice,
+   - fancy UI.
+2. **Depth:** build it from a pretrained **CREStereo / HitNet / MobileStereoNet**, zero-shot.
+3. **Arm:** reuse the elrobot-ik API and extend it if needed.
+4. **Cameras:** **eye-in-hand**. Both are mounted on top of the gripper, looking down into it, and the jaws
+   are visible at the bottom of both views. Camera pose in BASE = tool pose (`GET /arms`) · T_tool_cam
+   (hand-eye calibration, P3).
+
+## P2: cameras → depth → point cloud (in progress)
+
+**Works:**
+- `StereoCamera`: both 1920×1080 at **30 Hz**; the second grab lands ~15 ms after the first (not hardware
+  synced, so observe only with the arm still).
+- Camera order checked from the jaws' parallax: index 1 = left, index 0 = right, matching
+  `config.yaml`. `calib-solve` checks it again and swaps automatically.
+- Stereo calibration (`calib-board`, `calib-capture` on :8070, `calib-solve`). On synthetic pairs with
+  known geometry it recovers:
+
+  | | Truth | Recovered |
+  |---|---|---|
+  | Baseline | 60 mm | 60.02 mm |
+  | Toe-in | 4° | 4.09° |
+  | Stereo RMS | | 0.069 px |
+  | Rectified row error | | mean 0.05 px |
+
+  It also detects left/right swapped.
+- Depth: pretrained **CREStereo** (PINTO ONNX export, Apache-2.0, 5 iterations) through ONNX Runtime.
+  On a synthetic shift it recovers 60 px as 59.8–60.0 px. End to end on a synthetic board at 0.32 m
+  (render → rectify → CREStereo → depth vs PnP truth), the **median error is 0.28 mm** (p90 0.88 mm).
+- Point cloud: `cloud.py` (depth → points, voxel downsample, rigid transform). `depth-live` shows the
+  rectified left image and depth on :8071 and logs the cloud to Rerun. `depth-check` reports stereo depth
+  against the board's true geometry, in mm, on the real cameras.
+- Tests: 17, all passing (`uv run pytest`).
+- Weights: `models/` (git-ignored); download commands are in `perception/depth.py`.
+
+**Model comparison:** synthetic board, rendered → rectified → model → depth vs true geometry; CPU,
+model time only (`scripts/compare_depth_models.py`).
+
+| Model (input) | ms | @25 cm median / p90 (mm) | @40 cm median / p90 (mm) |
+|---|---|---|---|
+| **CREStereo-5 240×320** (default) | 1728 | +0.3 / 0.6 | +0.3 / 1.2 |
+| CREStereo-2 240×320 | 954 | +0.6 / 1.6 | +0.3 / 2.2 |
+| CREStereo-2 360×640 | 3049 | +404 / 1427 (failed) | +1.4 / 3.8 |
+| HitNet middlebury_d400 240×320 | 1201 | +0.1 / 2.8 | +0.8 / 2.0 |
+| HitNet middlebury_d400 480×640 | 4055 | +0.2 / 0.8 | +0.2 / 1.8 |
+| HitNet flyingthings 240×320 | 1857 | +0.1 / 5.7 | −0.5 / 15.2 |
+
+- The 15 cm case failed for every model because the synthetic board is wider than the view at that
+  distance (a test-scene problem, not the models).
+- CoreML (GPU) was slower than the CPU for CREStereo (240×320: 1672 vs 1453 ms; 360×640: 7285 vs 4028 ms).
+- **No model reaches the plan's ≥2 Hz on this CPU.** The best is ~1 Hz (CREStereo-2). The arm observes
+  standing still, so this is acceptable. Swap via `depth.model` in `config.yaml`.
+- MobileStereoNet isn't wrapped: only PyTorch weights exist, and two working options were enough.
+- Synthetic textures are easy, so the real numbers come from `depth-check`.
+
+**Needs the team:**
+1. Print `calib/board.png` at 100 % and glue it flat. Measure one square.
+2. Run `uv run robot-pick calib-capture` and move the board under the gripper cameras until 25 pairs are
+   saved. Vary distance, tilt and position, and include the 5–30 cm range the arm will work at.
+3. Run `calib-solve --square-mm <measured>`.
+4. Run `depth-check --square-mm <measured>`, which is the P2 acceptance number.

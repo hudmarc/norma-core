@@ -23,15 +23,17 @@ safety:                               # TODO(P1): enforce in arm/safety.py
   workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.0, 0.30]}
 
 cameras:                              # two separate USB webcams (not a rectified stereo module)
-  left: {index: 1}                    # tentative: from feature shift between the two views; verify in P2
+  left: {index: 1}                    # calib-solve checks this and swaps if it is the other way round
   right: {index: 0}
   width: 1920
   height: 1080
-  intrinsics: null                    # TODO(P2): checkerboard calibration per camera + stereo
-  extrinsics: null                    # TODO(P3): camera-to-base
+  stereo_calib: calib/stereo.npz      # from calib-capture + calib-solve
+  hand_eye: null                      # TODO(P3): tool -> rectified left camera (eye-in-hand)
 
-depth:
-  model: null                         # TODO(P0-4): path / entry point of the team's stereo depth model
+depth:                                # pretrained stereo nets (ONNX, CPU); see perception/depth.py
+  model: crestereo                    # crestereo (5 iterations) | crestereo2 | hitnet
+  variant: middlebury_d400            # hitnet only
+  size: 240x320                       # model input HxW: 240x320 ~1.5 s on this Mac's CPU, 360x640 ~4 s
 
 compute:
   device: mps                         # Intel Mac + AMD Radeon Pro 5300M via Metal; no CUDA here

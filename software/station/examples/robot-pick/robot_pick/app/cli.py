@@ -62,6 +62,68 @@ def doctor(cfg: dict) -> int:
     return failed
 
 
+def _depth(cfg: dict, args) -> int:
+    import cv2
+    import numpy as np
+
+    from robot_pick.app.web import LatestImageServer
+    from robot_pick.perception.camera import StereoCamera
+    from robot_pick.perception.cloud import depth_to_points, voxel_downsample
+    from robot_pick.perception.stereo_depth import StereoDepth, board_depth_error
+
+    sd = StereoDepth(cfg)
+    cam = StereoCamera.from_config(cfg)
+    print(f"baseline {sd.rect.baseline_m * 1000:.1f} mm, rectified fx {sd.rect.K[0, 0]:.0f} px, "
+          f"model {cfg['depth'].get('size', '240x320')}")
+    try:
+        if args.cmd == "depth-check":
+            got = 0
+            while got < args.n:
+                a, b, _ = cam.read()
+                L, depth, K = sd.compute(a, b)
+                r = board_depth_error(L, depth, K, args.square_mm)
+                if r is None:
+                    print("board not found in the rectified left view; hold it still in view")
+                    continue
+                got += 1
+                print(f"board at {r['board_distance_mm']:.0f} mm: median error {r['median_err_mm']:+.1f} mm, "
+                      f"mean |err| {r['mean_abs_err_mm']:.1f} mm, p90 {r['p90_abs_err_mm']:.1f} mm "
+                      f"({r['corners']} corners, model {sd.timings['model_ms']:.0f} ms)")
+            return 0
+        server = LatestImageServer(8071, title="stereo depth")
+        if not args.no_rerun:
+            import rerun as rr
+
+            from robot_pick.app import viz
+
+            viz.init(cfg["viz"]["rerun_app_id"], spawn=True, save=None)
+        print("live: http://localhost:8071  (Ctrl+C stops)")
+        while True:
+            t = time.perf_counter()
+            a, b, _ = cam.read()
+            L, depth, K = sd.compute(a, b)
+            vis = np.nan_to_num(np.clip((depth - 0.05) / 0.45, 0, 1), nan=1.0)
+            vis = cv2.applyColorMap((255 - vis * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            h = 540
+            view = np.hstack([cv2.resize(L, (h * L.shape[1] // L.shape[0], h)),
+                              cv2.resize(vis, (h * L.shape[1] // L.shape[0], h))])
+            cx, cy = L.shape[1] // 2, L.shape[0] // 2
+            zc = np.nanmedian(depth[cy - 10: cy + 10, cx - 10: cx + 10])
+            cv2.putText(view, f"centre {zc * 100:.1f} cm   model {sd.timings['model_ms']:.0f} ms", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            server.update(view)
+            if not args.no_rerun:
+                pts, cols = depth_to_points(depth, K, cv2.cvtColor(L, cv2.COLOR_BGR2RGB), stride=3)
+                pts, cols = voxel_downsample(pts, cols, 0.003)
+                rr.log("camera/cloud", rr.Points3D(pts, colors=cols, radii=0.0015))
+            print(f"\rcycle {(time.perf_counter() - t) * 1000:5.0f} ms  model {sd.timings['model_ms']:5.0f} ms  "
+                  f"centre {zc * 100:5.1f} cm", end="", flush=True)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        cam.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="robot_pick", description="Language-driven zero-shot pick with the ElRobot.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -70,8 +132,51 @@ def main(argv: list[str] | None = None) -> int:
     g = v.add_mutually_exclusive_group()
     g.add_argument("--save", metavar="FILE.rrd", help="write a recording instead of opening the viewer")
     g.add_argument("--spawn", action="store_true", help="open the Rerun viewer (default)")
+    b = sub.add_parser("calib-board", help="write calib/board.png: a 10x7 checkerboard (9x6 inner corners)")
+    b.add_argument("--square-mm", type=float, default=25.0)
+    c = sub.add_parser("calib-capture", help="live view on :8070; auto-saves still board pairs from both cameras")
+    c.add_argument("--target", type=int, default=25, help="pairs to collect")
+    c.add_argument("--fresh", action="store_true", help="delete earlier pairs first")
+    s = sub.add_parser("calib-solve", help="stereo calibration from the saved pairs -> calib/stereo.npz")
+    s.add_argument("--square-mm", type=float, required=True, help="measured size of one printed square")
+    s.add_argument("--rational", action="store_true", help="8-coefficient lens model (very wide lenses)")
+    d = sub.add_parser("depth-live", help="rectified left | depth on :8071, point cloud to Rerun, timings")
+    d.add_argument("--no-rerun", action="store_true")
+    k = sub.add_parser("depth-check", help="hold the board in view: stereo depth vs true board geometry, in mm")
+    k.add_argument("--square-mm", type=float, required=True)
+    k.add_argument("--n", type=int, default=5, help="measurements")
     args = ap.parse_args(argv)
     cfg = load_config()
+
+    if args.cmd == "calib-board":
+        from robot_pick.perception.stereo_calib import write_board
+
+        p = write_board(square_mm=args.square_mm)
+        print(f"wrote {p}: print at 100 % (no 'fit to page'), glue flat to card, measure one square in mm")
+        return 0
+    if args.cmd == "calib-capture":
+        from robot_pick.perception.camera import StereoCamera
+        from robot_pick.perception.stereo_calib import PAIRS_DIR, capture
+
+        if args.fresh:
+            for f in PAIRS_DIR.glob("*.png"):
+                f.unlink()
+        cam = StereoCamera.from_config(cfg)
+        try:
+            n = capture(cam, target=args.target)
+        finally:
+            cam.close()
+        print(f"{n} pairs in {PAIRS_DIR}")
+        return 0
+    if args.cmd == "calib-solve":
+        from robot_pick.perception.stereo_calib import STEREO_FILE, solve
+
+        res = solve(args.square_mm, rational=args.rational)
+        print(json.dumps(res, indent=2))
+        print(f"saved {STEREO_FILE}")
+        return 0
+    if args.cmd in ("depth-live", "depth-check"):
+        return _depth(cfg, args)
 
     if args.cmd == "doctor":
         return 1 if doctor(cfg) else 0
