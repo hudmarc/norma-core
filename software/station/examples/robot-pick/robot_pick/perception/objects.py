@@ -1,0 +1,227 @@
+"""2D detection box + stereo depth + camera pose -> the object in BASE (the P3 data contract).
+
+Segmentation without a mask model: inside the (slightly shrunk) box, keep the pixels whose 3D point
+is above the local table (+ min_height) and below the gripper (z < max_z), that are not in the self
+mask (the jaws and fingers that hang into the cameras' view, calib/self_mask.npz), then the largest
+connected patch of those. The table plane is z = 0 in BASE by definition (hand-eye calibration put
+the camera in that frame); locally it is measured in a ring around the box, because stereo depth's
+table error varies by up to ~1 cm across the view.
+
+Per object: centroid (xy: median of the top band of points; z: median of all), top height
+(90th percentile of z), a footprint
+rectangle (min-area rect of the xy points), mean HSV and the dominant colour name.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from robot_pick import ROOT
+from robot_pick.perception.detect import Box2D
+from robot_pick.perception.detect.colour import COLOURS, colour_mask
+
+
+@dataclass
+class ObjectObs:
+    label: str
+    score: float
+    box: tuple[float, float, float, float]  # px in the rectified left image
+    centroid: np.ndarray  # (3,) m, BASE
+    top_z: float  # m, BASE
+    size: tuple[float, float, float]  # footprint length, width, height (m)
+    yaw: float  # footprint rectangle angle about +Z (rad)
+    hsv_mean: tuple[float, float, float]
+    colour: str | None
+    n_points: int
+    t: float = field(default_factory=time.time)
+    points: np.ndarray | None = None  # (N,3) BASE, subsampled, for the viewer
+    table_z: float = 0.0  # local table height under it (m, BASE)
+
+    def hover(self, clearance: float = 0.02) -> np.ndarray:
+        """Tool point `clearance` above the object's top, over its centroid."""
+        return np.array([self.centroid[0], self.centroid[1], self.top_z + clearance])
+
+    def describe(self) -> str:
+        c = self.centroid * 100
+        l, w, h = (v * 100 for v in self.size)
+        return (f"{self.label:18s} {self.score:4.2f}  at ({c[0]:5.1f}, {c[1]:5.1f}) cm  top {self.top_z * 100:4.1f} cm  "
+                f"size {l:.1f} x {w:.1f} x {h:.1f} cm  colour {self.colour or '-':6s} ({self.n_points} pts)")
+
+
+def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, T_base_cam: np.ndarray, *,
+             table_z: float = 0.0, min_height: float = 0.005, max_z: float = 0.25, shrink: float = 0.1,
+             stride: int = 2, min_points: int = 30, ignore: np.ndarray | None = None) -> ObjectObs | None:
+    """ignore: (H, W) bool, pixels never to use (the self mask: jaws and other parts of the gripper).
+    Heights are measured from the local table: the median height of a ring of pixels around the box
+    (the stereo depth's table error varies by up to ~1 cm across the view)."""
+    H, W = depth.shape
+    x0, y0, x1, y1 = det.box
+    dx, dy = shrink * (x1 - x0) / 2, shrink * (y1 - y0) / 2
+    u0, v0 = int(max(0, x0 + dx)), int(max(0, y0 + dy))
+    u1, v1 = int(min(W, x1 - dx)), int(min(H, y1 - dy))
+    if u1 - u0 < 2 * stride or v1 - v0 < 2 * stride:
+        return None
+    table = local_table_z(det.box, depth, K, T_base_cam, table_z=table_z, ignore=ignore)
+    v, u = np.mgrid[v0:v1:stride, u0:u1:stride]
+    P, ok = _base_points(u, v, depth, K, T_base_cam, ignore)
+    keep = ok & (P[..., 2] > table + min_height) & (P[..., 2] < max_z)
+    m = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n < 2:
+        return None
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    sel = lab == best
+    if sel.sum() < min_points:
+        return None
+    pts = P[sel]
+    top = float(np.percentile(pts[:, 2], 90))
+    # xy from the top band only: the camera also sees the side facing it, which would pull the
+    # centre toward the camera (6 mm for a 3 cm cube in the test scene; with the band, 2-3 mm)
+    band = pts[pts[:, 2] >= top - max(0.005, 0.2 * (top - table))]
+    cxy = np.median((band if len(band) >= 10 else pts)[:, :2], axis=0)
+    (_, _), (rl, rw), ang = cv2.minAreaRect((pts[:, :2] * 1000).astype(np.float32))
+    length, width = max(rl, rw) / 1000, min(rl, rw) / 1000
+    centroid = np.array([cxy[0], cxy[1], float(np.median(pts[:, 2]))])
+    # colour from the image pixels of the patch
+    patch = img_bgr[v[sel], u[sel]].reshape(-1, 1, 3)
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(float)
+    colour, best_frac = None, 0.3  # needs 30 % of the pixels
+    for name in COLOURS:
+        frac = float((colour_mask(patch, name) > 0).mean())
+        if frac > best_frac:
+            colour, best_frac = name, frac
+    sub = pts[:: max(1, len(pts) // 2000)]
+    return ObjectObs(det.label, det.score, det.box, centroid, top, (length, width, top - table),
+                     math.radians(ang), tuple(_circular_hsv_mean(hsv)), colour, int(sel.sum()), points=sub,
+                     table_z=table)
+
+
+def _base_points(u, v, depth, K, T_base_cam, ignore=None):
+    """BASE points (..., 3) for pixel grids u, v, and which are usable."""
+    z = depth[v, u]
+    ok = np.isfinite(z) & (z > 0.02) & (z < 1.0)
+    if ignore is not None:
+        ok &= ~ignore[v, u]
+    X = np.stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], -1)
+    return X @ T_base_cam[:3, :3].T + T_base_cam[:3, 3], ok
+
+
+def local_table_z(box, depth, K, T_base_cam, *, table_z: float = 0.0, ring: float = 0.3, min_ring_px: int = 25,
+                  stride: int = 4, ignore=None, max_offset: float = 0.015) -> float:
+    """Median BASE height of a ring of pixels around the box (things more than 2 cm up excluded);
+    table_z when the ring has too few valid pixels. Clamped to table_z +- max_offset."""
+    H, W = depth.shape
+    x0, y0, x1, y1 = box
+    rx, ry = max(min_ring_px, ring * (x1 - x0)), max(min_ring_px, ring * (y1 - y0))
+    X0, Y0, X1, Y1 = int(max(0, x0 - rx)), int(max(0, y0 - ry)), int(min(W, x1 + rx)), int(min(H, y1 + ry))
+    v, u = np.mgrid[Y0:Y1:stride, X0:X1:stride]
+    outside = (u < x0) | (u >= x1) | (v < y0) | (v >= y1)
+    P, ok = _base_points(u, v, depth, K, T_base_cam, ignore)
+    z = P[..., 2][ok & outside]
+    z = z[np.abs(z - table_z) < 0.02]
+    if len(z) < 30:
+        return table_z
+    return float(np.clip(np.median(z), table_z - max_offset, table_z + max_offset))
+
+
+SELF_MASK_FILE = ROOT / "calib" / "self_mask.npz"
+
+
+def build_self_mask(frames: list[tuple[np.ndarray, np.ndarray]], K: np.ndarray, *, above_m: float = 0.012,
+                    dilate_px: int = 31) -> np.ndarray:
+    """frames: (depth, T_base_cam) taken over a clear table. A pixel is masked when, in any frame, it
+    reads more than `above_m` over the table: that is the gripper (jaws, fingers) seen by its own
+    cameras, or depth that cannot be trusted there. Dilated to cover the edges."""
+    H, W = frames[0][0].shape
+    v, u = np.mgrid[0:H, 0:W]
+    mask = np.zeros((H, W), bool)
+    for depth, T_bc in frames:
+        P, ok = _base_points(u, v, depth, K, T_bc)
+        mask |= ok & (P[..., 2] > above_m)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    return cv2.dilate(mask, k).astype(bool)
+
+
+def save_self_mask(mask: np.ndarray, gripper: float, path: Path = SELF_MASK_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, mask=mask, gripper=gripper)
+
+
+def load_self_mask(path: Path = SELF_MASK_FILE) -> tuple[np.ndarray | None, float | None]:
+    if not path.is_file():
+        return None, None
+    z = np.load(path)
+    return z["mask"].astype(bool), float(z["gripper"])
+
+
+def _circular_hsv_mean(hsv: np.ndarray) -> np.ndarray:
+    """Mean HSV with hue averaged on the circle (OpenCV hue 0..179), so reds do not average to cyan."""
+    a = hsv[:, 0] * (2 * math.pi / 180)
+    h = (math.degrees(math.atan2(np.sin(a).mean(), np.cos(a).mean())) / 2) % 180
+    return np.array([h, hsv[:, 1].mean(), hsv[:, 2].mean()]).round(1)
+
+
+def project(p_base: np.ndarray, T_base_cam: np.ndarray, K: np.ndarray) -> tuple[np.ndarray, float]:
+    """BASE point -> (pixel (u, v), depth along the camera axis)."""
+    q = np.linalg.inv(T_base_cam) @ np.r_[p_base, 1.0]
+    return (K @ (q[:3] / q[2]))[:2], float(q[2])
+
+
+def should_be_visible(p_base: np.ndarray, T_base_cam: np.ndarray, K: np.ndarray, depth: np.ndarray,
+                      margin_px: int = 60, occlusion_m: float = 0.02) -> bool:
+    """True when a remembered object at p_base is inside this view and not hidden behind something
+    nearer the camera (then not seeing it is evidence that it moved or is gone)."""
+    (u, v), d = project(p_base, T_base_cam, K)
+    H, W = depth.shape
+    if d <= 0.02 or not (margin_px <= u < W - margin_px and margin_px <= v < H - margin_px):
+        return False
+    seen = depth[int(v), int(u)]
+    return bool(np.isfinite(seen) and seen > d - occlusion_m)
+
+
+def table_footprint(T_base_cam: np.ndarray, K: np.ndarray, shape: tuple[int, int], table_z: float = 0.0) -> np.ndarray:
+    """(4,2) BASE xy where the image corners' rays meet the table (NaN where a ray misses it)."""
+    H, W = shape
+    out = []
+    for u, v in ((0, 0), (W, 0), (W, H), (0, H)):
+        ray = T_base_cam[:3, :3] @ np.linalg.inv(K) @ np.array([u, v, 1.0])
+        o = T_base_cam[:3, 3]
+        t = (table_z - o[2]) / ray[2] if ray[2] < -1e-6 else math.nan
+        out.append(o[:2] + t * ray[:2])
+    return np.array(out)
+
+
+def annotate(img_bgr: np.ndarray, dets: list[Box2D], objs: list[tuple[int | None, ObjectObs | None]]) -> np.ndarray:
+    """Boxes with label/score, plus the DB id and position for the ones that were located."""
+    out = img_bgr.copy()
+    for det, (oid, o) in zip(dets, objs):
+        x0, y0, x1, y1 = (int(v) for v in det.box)
+        col = (0, 200, 0) if o is not None else (0, 0, 220)
+        cv2.rectangle(out, (x0, y0), (x1, y1), col, 3)
+        txt = f"{det.label} {det.score:.2f}"
+        if o is not None:
+            txt = f"#{oid} " + txt + f"  ({o.centroid[0] * 100:.1f}, {o.centroid[1] * 100:.1f}) cm"
+        cv2.putText(out, txt, (x0, max(30, y0 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, col, 3)
+    return out
+
+
+def draw_reach(img_bgr: np.ndarray, T_base_cam: np.ndarray, K: np.ndarray, r_min: float, r_max: float) -> np.ndarray:
+    """Outline, on the table, the band the gripper can hover over (radius r_min..r_max from the base
+    axis, x > 0): where to put things for the touch test."""
+    out = img_bgr
+    a = np.linspace(-math.pi / 2, math.pi / 2, 90)
+    for r in (r_min, r_max):
+        pts = []
+        for ang in a:
+            (u, v), d = project(np.array([r * math.cos(ang), r * math.sin(ang), 0.0]), T_base_cam, K)
+            if d > 0 and -2000 < u < 4000 and -2000 < v < 4000:
+                pts.append((int(u), int(v)))
+        if len(pts) > 1:
+            cv2.polylines(out, [np.array(pts, np.int32)], False, (255, 200, 0), 3)
+    return out

@@ -27,9 +27,11 @@ safety:                               # enforced by arm/safety.py (SafeArm): eve
 poses:                                # named tool poses, gripper pointing down: [x, y, z, yaw] (m, rad)
   # IK scan (2026-12-05): with the gripper vertical the tool reaches z <= ~0.10 m (x 0.10-0.16), but
   # above ~0.09 m joint 6 sits within 5 deg of its 101.1 deg limit; 0.12 m+ is unreachable.
-  home: [0.16, 0.0, 0.06, 0.0]        # = voice-pick's ready pose (joint 6 ~84 deg)
-  above_table: [0.16, 0.0, 0.08, 0.0] # joint 6 ~92 deg
-  view: [0.12, 0.0, 0.08, 0.0]        # joint 6 ~91 deg; the cameras sit above the gripper
+  # yaw -1.47 rad (-84 deg) = joint 7 near the middle of its range (yaw 0 puts it at ~89 deg), and the
+  # jaw turn the hand-eye calibration was captured at.
+  home: [0.16, 0.0, 0.06, -1.47]      # = voice-pick's ready position (joint 6 ~84 deg)
+  above_table: [0.16, 0.0, 0.08, -1.47] # joint 6 ~92 deg
+  view: [0.12, 0.0, 0.08, -1.47]      # joint 6 ~91 deg; the cameras look at the table under the jaws
   ready: {joints_deg: [0, -30, 30, 0, 0, 0, 0]}   # transit: tool ~28 cm out, 21 cm up, everything >4 cm above
                                                   # the table. Go through it between elbow configurations
 
@@ -53,6 +55,30 @@ depth:                                # pretrained stereo nets (ONNX, CPU); see 
   model: crestereo                    # crestereo (5 iterations) | crestereo2 | hitnet
   variant: middlebury_d400            # hitnet only
   size: 240x320                       # model input HxW: 240x320 ~1.5 s on this Mac's CPU, 360x640 ~4 s
+
+detect:                               # zero-shot detection from text: perception/detect/
+  # grounding_dino (~20 s/frame here) | yolo_world (~0.5 s) | colour (no model). On the gripper camera's
+  # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
+  backend: grounding_dino
+  prompts: [strawberry, cube, ball, cup, toy]   # always looked for, plus the query's own words
+  min_score: 0.1                      # drop boxes below this
+  max_box_frac: 0.4                   # and boxes over 40 % of the image (whole-scene boxes)
+  yolo_world:
+    weights: yolov8s-worldv2.pt       # downloaded to models/yolo_world/ on first use; l/x variants are better, slower
+    imgsz: 640
+    conf: 0.05
+  grounding_dino:
+    model: IDEA-Research/grounding-dino-tiny   # Hugging Face id; downloaded on first use (~700 MB)
+    box_threshold: 0.25
+    text_threshold: 0.2
+    max_side: 800                     # px; smaller is faster
+  colour:
+    min_area_px: 1500
+
+touch:                                # P3 touch test
+  clearance_m: 0.02                   # hover this far above the object's top
+  reach_r_m: [0.09, 0.155]            # gripper-down hover reach, from the base axis (IK scan 2026-12-05,
+                                      # yaw -84 deg, view -> above -> hover all pass the safety layer)
 
 compute:
   device: mps                         # Intel Mac + AMD Radeon Pro 5300M via Metal; no CUDA here

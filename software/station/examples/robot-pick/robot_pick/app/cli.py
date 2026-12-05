@@ -297,8 +297,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="jaw turn for every pose (deg); default: keep the arm's current one")
     hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> calib/hand_eye.npz")
     hs.add_argument("--square-mm", type=float, default=None, help="measured square size; default config hand_eye_board")
+    from robot_pick.app import scene
+
+    scene.add_commands(sub)
     args = ap.parse_args(argv)
     cfg = load_config()
+    if args.cmd in scene.COMMANDS:
+        return scene.COMMANDS[args.cmd](cfg, args)
     if args.cmd.startswith("arm-"):
         return _arm(cfg, args)
     if args.cmd.startswith("hand-eye-"):

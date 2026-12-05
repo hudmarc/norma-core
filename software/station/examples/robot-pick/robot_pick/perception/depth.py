@@ -55,11 +55,16 @@ class CREStereo:
         return cv2.resize(disp, (W, H), interpolation=cv2.INTER_LINEAR)
 
 
-def depth_from_disparity(disp: np.ndarray, fx: float, baseline_m: float, min_disp: float = 0.5) -> np.ndarray:
-    """Metric depth (m) along the camera's optical axis; NaN where disparity is too small to trust."""
+def depth_from_disparity(disp: np.ndarray, fx: float, baseline_m: float, min_disp: float = 0.5,
+                         edge_px: int = 8) -> np.ndarray:
+    """Metric depth (m) along the camera's optical axis. NaN where the disparity is too small to trust,
+    and where the match would lie outside the right image (u - disp < edge_px): that left strip of the
+    left image is not seen by the right camera, and up close it is wide (~500 px at 10 cm), so a
+    network's disparity there is invented."""
     with np.errstate(divide="ignore", invalid="ignore"):
         z = fx * baseline_m / disp
-    z[disp < min_disp] = np.nan
+    u = np.arange(disp.shape[1])[None, :]
+    z[(disp < min_disp) | (u - disp < edge_px)] = np.nan
     return z
 
 

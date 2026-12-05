@@ -6,3 +6,4 @@ models/
 calib/pairs/
 calib/hand_eye_samples/
 calib/hand_eye_view.jpg
+data/

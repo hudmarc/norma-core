@@ -77,8 +77,18 @@ def test_rectifier_baseline_and_depth(synthetic):
     assert abs(rect.baseline_m - BASELINE) < 0.001
     # a point 0.40 m in front of the rectified left camera has disparity fx * B / Z
     fx = rect.K[0, 0]
-    disp = np.full((4, 4), fx * rect.baseline_m / 0.40)
-    assert np.allclose(depth_from_disparity(disp, fx, rect.baseline_m), 0.40)
+    disp = np.full((4, 400), fx * rect.baseline_m / 0.40)
+    z = depth_from_disparity(disp, fx, rect.baseline_m)
+    matched = np.arange(400) - disp[0] >= 8  # columns whose match lies inside the right image
+    assert np.allclose(z[:, matched], 0.40)
+    assert np.isnan(z[:, ~matched]).all()
+
+
+def test_left_strip_without_a_match_is_invalid():
+    """Up close the left camera sees a strip the right one does not: no depth there, not an invented one."""
+    disp = np.full((2, 1000), 500.0)
+    z = depth_from_disparity(disp, 758.0, 0.07)
+    assert np.isnan(z[:, :508]).all() and np.isfinite(z[:, 508:]).all()
 
 
 def test_swapped_cameras_detected(synthetic, tmp_path):

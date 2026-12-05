@@ -11,6 +11,13 @@ dependencies = [
     "opencv-python-headless>=4.11.0.86",
     "pyyaml>=6.0,<7",
     "rerun-sdk>=0.18,<1",
+    # Open-vocabulary detectors (perception/detect/; config detect.backend picks one).
+    # 2.2.2 is the last PyTorch for Intel Macs.
+    "torch==2.2.2",
+    "torchvision==0.17.2",
+    "ultralytics>=8.3,<8.4",  # YOLO-World
+    "clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40",  # YOLO-World's text encoder
+    "transformers>=4.44,<4.47",  # Grounding DINO; later releases need a newer PyTorch
 ]
 
 [dependency-groups]
@@ -23,6 +30,9 @@ robot-pick = "robot_pick.app.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.metadata]
+allow-direct-references = true  # the CLIP text encoder only ships as a git repo
+
 [tool.hatch.build.targets.wheel]
 packages = ["robot_pick"]
 
@@ -32,3 +42,5 @@ packages = ["robot_pick"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'x86_64'"]
 # Newer pyarrow (pulled in by rerun-sdk) needs NumPy 2, which Intel-Mac torch cannot use.
 constraint-dependencies = ["pyarrow<21"]
+# ultralytics asks for opencv-python (GUI build); a second cv2 next to the headless one breaks imports.
+override-dependencies = ["opencv-python ; sys_platform == 'never'"]

@@ -328,4 +328,82 @@ model time only (`scripts/compare_depth_models.py`).
   - A nonlinear reprojection refinement only went 17 → 15 px and put the board 13 mm under the table,
     so the algebraic solution is kept.
 - Fine for the touch test (2 cm). For a few-mm grasp, the arm's own accuracy is the limit, not the cameras.
-- **Next:** detection, object DB v1 and the touch test.
+
+### P3 part 2: detection, object DB v1, touch test (code done; touch test waiting on the team)
+
+**Detection** (`perception/detect/`): one interface, and `config.yaml` → `detect.backend` picks the backend.
+| Backend | Speed | Notes |
+|---|---|---|
+| `grounding_dino` (default) | ~22–27 s/frame | Hugging Face `grounding-dino-tiny`, image downscaled to 800 px long side. |
+| `yolo_world` | ~0.5 s/frame | ultralytics YOLO-World v2 + the CLIP text encoder. |
+| `colour` | instant | HSV blobs, no model: for tests and as a fallback. |
+
+- Each backend is one file with `detect(img, prompts) -> [Box2D]`, so adding one means adding a file.
+- The config's prompt list is always searched, plus the query's own words.
+- Grounding DINO is the default because, on the gripper camera's close top-down view, it found a white
+  tube (score 0.42) that YOLO-World missed: 0.05 with the s model, and also missed with the l model.
+  On a normal table photo both found a red cup (0.68 / 0.72).
+- Boxes covering more than 40 % of the image are dropped: Grounding DINO sometimes boxes the whole scene.
+- New dependencies:
+  - `torch==2.2.2` and `torchvision==0.17.2` (the last Intel-Mac PyTorch), `ultralytics 8.3`,
+    `transformers 4.46` (later versions need a newer PyTorch), and CLIP from a pinned git commit.
+  - `opencv-python` is overridden away, so there is only one `cv2` (headless).
+  - Weights download on first use: YOLO-World to `models/yolo_world/`, CLIP (338 MB) and Grounding DINO
+    (~700 MB) to the user caches.
+
+**From box to object in BASE** (`perception/objects.py`), with no mask model:
+- Take the points inside the box that are above the local table and below the jaw tips.
+  - The local table height is the median height of a ring of pixels around the box: the stereo table
+    error varies by up to ±1 cm across the view.
+  - Pixels in the self mask are excluded. The mask (`calib/self_mask.npz`, made by `self-mask` over a
+    clear table) marks what the gripper's own cameras see of the gripper: the jaws and fingers.
+- Keep the largest connected patch of those points.
+- Centroid xy comes from the top band of points only. Using all of them pulls it toward the camera,
+  because the camera also sees a side face: 6 mm for a 3 cm cube in the test scene; 2–2.5 mm with the band.
+- Each object also gets: top height, a footprint rectangle, mean HSV (hue averaged on the circle) and
+  the dominant colour name.
+
+**Depth fix:** pixels in the left image whose match would fall outside the right image are now invalid.
+Up close this strip is ~500–700 px wide, and CREStereo had been inventing depth there: the bare table
+read as more than 2 cm high in a wedge at the bottom left.
+
+**Real check (read-only, arm at home):**
+- Depth over the table, in BASE: median −0.7 mm, 1st–99th percentile ±11 mm. Worst at the edges of the view.
+- A white tube on the table, observed twice: (8.4, 10.7) and (8.4, 10.4) cm. It measured
+  8.7–8.9 × 2.1–2.3 cm and 1.1–1.2 cm tall. The DB merged the two sightings into one object.
+- Before the self mask, the jaws were reported as a 4.4 cm-tall "cube"; with it, they are not.
+
+**Object DB v1** (`memory/db.py`): SQLite in `data/objects.db`, with the plan's `objects` and
+`observations` tables.
+- Association: same label, same colour, within 3 cm.
+- Status:
+  - `present`: seen in the latest round.
+  - `remembered`: out of view, hidden, or missed once.
+  - `gone`: missed twice while it should have been visible. "Should have been visible" means it
+    projects inside the image and nothing nearer the camera covers it.
+- Queries such as "the red strawberry" match noun words (with plurals) and colour.
+- No CLIP embeddings: the cut list drops them, and colour comes from HSV.
+
+**Reach:** a gripper-down hover (view → above → hover, all through the safety layer) reaches 8–16 cm
+from the base axis, in front (IK scan). `touch.reach_r_m: [0.09, 0.155]`. The live view draws that band.
+The camera sees far more of the table than the arm can reach.
+
+**Commands:**
+- `self-mask`: read-only.
+- `observe [--prompt P] [--backend B] [--view --real] [--watch] [--rerun]`: from where the arm is now,
+  or from the view pose. The live annotated view is on :8073.
+- `objects [query] [--all] [--clear]`.
+- `touch <id | query> [--real]`: lift-over, above the object at view height, then down to 2 cm over
+  its top.
+- `touch-test --real --prompt P [--n 5]`: the acceptance test.
+  - Per trial: view pose → place the object → observe → hover → you measure (horizontal offset and gap,
+    in cm) → lift.
+  - Results go to `data/touch_test.csv`. Pass = 5 trials, each ≤ 2 cm.
+
+Tests: 73 passing.
+- A ray-cast scene with a cube, the table and jaws: the cube is located to ≤ 2.5 mm, and the jaws are
+  not taken for an object.
+- DB association and status, query parsing, the colour backend, the backend switch, the CLI, and the
+  left-strip depth mask.
+
+**Acceptance (touch test): not run yet.** It needs the real arm and someone measuring.
