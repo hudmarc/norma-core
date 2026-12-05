@@ -15,6 +15,8 @@ set -euo pipefail
 VOICE_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 IK_DIR="$VOICE_DIR/../elrobot-ik-api"
 STATION_DIR="${STATION_DIR:-$HOME/hackathon/station}"
+# Fall back to the station built in this repo (cargo build --release).
+[ -x "$STATION_DIR/station" ] || { R="$VOICE_DIR/../../../../target/release"; [ -x "$R/station" ] && STATION_DIR="$(cd "$R" && pwd -P)"; }
 PIDS=()
 trap 'kill ${PIDS[@]+"${PIDS[@]}"} 2>/dev/null' EXIT
 
@@ -41,5 +43,9 @@ if [ "$TABLE_DETECTOR" = yolo ]; then
   EXTRA=(--with ultralytics)
   # On Linux, the plain torch download includes GPU libraries (GBs); take the CPU-only build.
   [ "$(uname)" = Linux ] && EXTRA+=(--index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match)
+  # Intel Macs: the last PyTorch (2.2) needs Python <= 3.12 and NumPy 1.x.
+  [ "$(uname -sm)" = "Darwin x86_64" ] && EXTRA+=(--python 3.12 --with "numpy<2")
 fi
-uv run --with httpx --with opencv-python-headless ${EXTRA[@]+"${EXTRA[@]}"} python "$VOICE_DIR/actions_server.py"
+# Its own environment (it talks to the arm API over HTTP): the API's pins numpy>=2.
+uv run --no-project --with httpx --with fastapi --with uvicorn --with numpy --with opencv-python-headless \
+  ${EXTRA[@]+"${EXTRA[@]}"} python "$VOICE_DIR/actions_server.py"

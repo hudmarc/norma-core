@@ -12,5 +12,7 @@ export TABLE_DETECTOR="${TABLE_DETECTOR:-yolo}"
 export TABLE_CALIB="${TABLE_CALIB:-$VOICE_DIR/table_calib_real.json}"
 EXTRA=(--with ultralytics)
 [ "$(uname)" = Linux ] && EXTRA+=(--index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match)
-cd "$VOICE_DIR/../elrobot-ik-api"  # its environment has numpy
-exec uv run --with opencv-python-headless ${EXTRA[@]+"${EXTRA[@]}"} python "$VOICE_DIR/table_vision.py" "$@"
+# Intel Macs: the last PyTorch (2.2) needs Python <= 3.12 and NumPy 1.x.
+[ "$(uname -sm)" = "Darwin x86_64" ] && EXTRA+=(--python 3.12 --with "numpy<2")
+# Its own environment: the arm API's pins numpy>=2, which Intel-Mac PyTorch can't use.
+exec uv run --no-project --with numpy --with opencv-python-headless ${EXTRA[@]+"${EXTRA[@]}"} python "$VOICE_DIR/table_vision.py" "$@"
