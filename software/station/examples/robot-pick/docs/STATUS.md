@@ -279,24 +279,32 @@ model time only (`scripts/compare_depth_models.py`).
 
 ## P3: hand-eye + touch test (in progress)
 
-- `perception/hand_eye.py`: eye-in-hand calibration with the board flat on the table.
+- `perception/hand_eye.py`: eye-in-hand calibration with a board flat on the table.
   - The arm visits 12 poses around (13, 0, 7) cm: shifts, yaw ±25°, and the tilts it can reach there
     (sideways ±15°, backwards 15°; forwards runs joint 6 into its limit).
   - At each pose it stores the encoder tool pose and the board corners in the rectified left image.
   - `cv2.calibrateRobotWorldHandEye` solves the camera-in-tool transform and the board-on-table
     transform together.
-  - Quality numbers: spread of the board corners in BASE over all views (mm), board height above the
-    table, and reprojection error.
-- First real run (2026-12-05): the centre move forced the jaws to yaw 0 and turned joint 7 by 85°, so the
-  board left the left camera's view. The board had been in view at the arm's own yaw, −84.5°. Fixed:
-  every capture pose now keeps the arm's current yaw (`--yaw-deg` overrides). At yaw −84.5° joint 7
-  stays within ±29° of where it started.
+  - Quality numbers: spread of each view's corners in BASE around the solved board (mm), board
+    height above the table, and reprojection error.
+- **Real runs (2026-12-05), two problems found and fixed:**
+  1. The centre move forced the jaws to yaw 0 and turned joint 7 by 85°, so the board left the view.
+     The board had been in view at the arm's own yaw, −84.5°. Every pose now keeps the arm's current
+     yaw (`--yaw-deg` overrides). At −84.5° joint 7 stays within ±29° of where it started.
+  2. From 7 cm the cameras see only part of an A4 sheet, and a plain checkerboard has to be seen whole.
+     Switched to a **ChArUco board**: 12 × 17 squares of 15 mm with 5×5 ArUco markers, in
+     `calib/hand_eye_board.pdf` (A4). Any patch with ≥ 10 corners over ≥ 3 rows and columns counts.
+     Poses that see too little are skipped, not fatal. Uses `cv2.aruco`, which is already in OpenCV 4.11.
 - "Torque off" in `arm-status` was only the gripper motor (8): joints 1–7 had torque on. The API's
   `torque_enabled` is true only when all 8 motors are on.
 - In simulation, all 12 poses pass the safety layer (largest joint change 54°, ≥ 5.8 cm clearance).
-- Synthetic test: 0.5 px corner noise gives a 0.1 mm mount error.
+- Synthetic tests use partial views only. With 0.5 px noise, the mount error is 0.03 mm.
 - CLI:
-  - `hand-eye-capture --real [--fresh]`: stops early if the board is not visible from the centre pose.
-  - `hand-eye-solve --square-mm 25`: writes `calib/hand_eye.npz`.
-- Tests: 33 passing.
-- **Next:** run the capture on the real arm, then detection, object DB v1 and the touch test.
+  - `hand-eye-board`: writes the PDF.
+  - `hand-eye-view`: read-only live view on :8072 with the corners drawn, for placing the board.
+  - `hand-eye-capture --real [--fresh] [--yaw-deg D]`: same live view; skips poses that miss the board;
+    without `--fresh` it adds to the earlier samples.
+  - `hand-eye-solve --square-mm <measured>`: writes `calib/hand_eye.npz`.
+- Tests: 37 passing.
+- **Next:** print the board, run the capture on the real arm, then detection, object DB v1 and the
+  touch test.

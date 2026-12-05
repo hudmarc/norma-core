@@ -187,6 +187,13 @@ def _arm(cfg: dict, args) -> int:
 
 def _hand_eye(cfg: dict, args) -> int:
     from robot_pick.perception import hand_eye as he
+
+    if args.cmd == "hand-eye-board":
+        path = he.write_board()
+        print(f"wrote {path}: print it on A4 at 100 % / actual size (no 'fit to page'), lay it flat and")
+        print(f"tape it down. Check the 100 mm line, then measure 10 squares and divide by 10 (nominal {he.SQUARE_MM:g} mm).")
+        return 0
+    from robot_pick.app.web import LatestImageServer
     from robot_pick.perception.stereo_calib import Rectifier
 
     rect = Rectifier.load()
@@ -197,24 +204,39 @@ def _hand_eye(cfg: dict, args) -> int:
         print(json.dumps({k: v for k, v in res.items() if not k.startswith("T_")}, indent=2))
         print(f"saved {he.HAND_EYE_FILE}")
         return 0
-    from robot_pick.arm.driver import RealArm, down
-    from robot_pick.arm.safety import SafeArm
-    from robot_pick.kin.urdf_model import RobotModel
     from robot_pick.perception.camera import StereoCamera
-    from robot_pick.perception.stereo_calib import find_corners
 
-    api, arm_id = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1"), cfg["arm_api"]["arm_id"]
-    model = RobotModel.from_api(api.rsplit("/api/", 1)[0])
-    arm = RealArm(api, arm_id)
-    safe = SafeArm(arm, model, cfg, real=True)
-    if args.fresh:
-        for f in he.SAMPLES_DIR.glob("*"):
-            f.unlink()
+    server = LatestImageServer(8072, title="hand-eye: left camera")
+    print("live view of the left camera with the board corners: http://localhost:8072")
     cam = StereoCamera.from_config(cfg)
     try:
-        if args.yaw_deg is None:  # keep the jaw turn the arm has now: the camera turns with it
-            from robot_pick.kin.urdf_model import rpy_of
+        if args.cmd == "hand-eye-view":  # read-only: place the board, the arm does not move
+            print("green = corners found (need >= 10 over 3+ rows and columns). Ctrl+C stops.")
+            last = None
+            try:
+                while True:
+                    L, _ = rect.rectify(*cam.read()[:2])
+                    found = he.detect(L)
+                    server.update(he.draw(L, found))
+                    n = 0 if found is None else len(found[0])
+                    if n != last:
+                        print(f"  corners: {n}")
+                        last = n
+            except KeyboardInterrupt:
+                return 0
 
+        from robot_pick.arm.driver import RealArm, down
+        from robot_pick.arm.safety import SafeArm
+        from robot_pick.kin.urdf_model import RobotModel, rpy_of
+
+        api, arm_id = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1"), cfg["arm_api"]["arm_id"]
+        model = RobotModel.from_api(api.rsplit("/api/", 1)[0])
+        arm = RealArm(api, arm_id)
+        safe = SafeArm(arm, model, cfg, real=True)
+        if args.fresh:
+            for f in he.SAMPLES_DIR.glob("*"):
+                f.unlink()
+        if args.yaw_deg is None:  # keep the jaw turn the arm has now: the camera turns with it
             R = arm.state().tcp[:3, :3]
             if R[2, 1] > -0.9:  # tcp +Y (approach) is not pointing down
                 print("The gripper is not pointing down now, so its yaw is undefined: pass --yaw-deg.")
@@ -223,25 +245,15 @@ def _hand_eye(cfg: dict, args) -> int:
         else:
             yaw = math.radians(args.yaw_deg)
         print(f"capture yaw {math.degrees(yaw):.1f} deg (jaw turn kept for every pose; --yaw-deg overrides)")
-        name, T0 = he.capture_poses(yaw=yaw)[0]
-        r = safe.move_to(T0, label="hand-eye centre (check the board is in view)")
-        if not r.get("ok"):
-            print(f"stopped: {r.get('status')}")
-            return 1
-        time.sleep(0.8)
-        L, _ = rect.rectify(*cam.read()[:2])
-        if find_corners(L) is None:
-            import cv2
-
-            path = he.ROOT / "calib" / "hand_eye_view.jpg"
-            cv2.imwrite(str(path), L)
-            print(f"The board is NOT fully visible in the left camera from here. See {path}:")
-            print("move the board so all of it shows (the arm stays put), then run this command again.")
-            return 1
-        n = he.capture(safe, cam, rect, yaw=yaw)
-        print(f"{n} samples in {he.SAMPLES_DIR}. Next: hand-eye-solve --square-mm <size>")
+        n = he.capture(safe, cam, rect, yaw=yaw, show=server.update)
+        print(f"{n} samples in {he.SAMPLES_DIR}.")
+        if n < 8:
+            print("Fewer than 8: move the board so more of it is under the camera (hand-eye-view helps), "
+                  "then run hand-eye-capture again without --fresh to add views.")
+        else:
+            print("Next: hand-eye-solve --square-mm <measured>")
         h = cfg["poses"]["home"]
-        r = safe.move_to(down(h[0], h[1], h[2], yaw), label="back home (same yaw)")
+        safe.move_to(down(h[0], h[1], h[2], yaw), label="back home (same yaw)")
     finally:
         cam.close()
     return 0
@@ -278,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
     gr.add_argument("open", type=float)
     gr.add_argument("--real", action="store_true")
     sub.add_parser("arm-hold", help="emergency stop: every servo holds where it is (torque stays on)")
-    he = sub.add_parser("hand-eye-capture", help="REAL arm visits ~12 poses over the board on the table; saves samples")
+    sub.add_parser("hand-eye-board", help="write calib/hand_eye_board.pdf: the ChArUco board to print on A4")
+    sub.add_parser("hand-eye-view", help="live left camera + board corners on :8072 (read-only) to place the board")
+    he = sub.add_parser("hand-eye-capture", help="REAL arm visits ~12 poses over the board on the table; saves the views that see it")
     he.add_argument("--real", action="store_true", required=True, help="required: this moves the real arm")
     he.add_argument("--fresh", action="store_true", help="delete earlier samples first")
     he.add_argument("--yaw-deg", type=float, default=None,
