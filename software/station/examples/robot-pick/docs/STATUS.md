@@ -406,4 +406,30 @@ Tests: 73 passing.
 - DB association and status, query parsing, the colour backend, the backend switch, the CLI, and the
   left-strip depth mask.
 
-**Acceptance (touch test): not run yet.** It needs the real arm and someone measuring.
+**First real touch-test trial (2026-12-05, red clay, Grounding DINO):**
+- Seen at (13.7, −0.9) cm, top 2.0 cm, 5.2 × 3.6 cm.
+- Hover target (13.7, −0.9, 4.0) cm; the arm reached (13.3, −0.8, 3.6) cm, sagging 4 mm.
+- Hand measurement: 1 cm horizontal, 1.5 cm gap. That is within the 2 cm limit, and the gap matches
+  the sag. Trial 2 was not finished.
+
+**Team feedback: no hand measurements, and it must pick.** Changes:
+- **Look again from above.** Before descending, the arm moves straight above the first estimate and
+  observes again: closer, and in nearly the pose it will act from.
+- **Touch test measures itself:**
+  - Recorded per trial: (a) how far the close-up estimate moved from the first one, (b) how far the
+    arm missed its target (encoders), (c) from the hover pose, where the camera sees the object relative
+    to the jaws.
+  - Estimated error = (c), or the close estimate vs the reached tool point when the object is hidden
+    under the jaws.
+  - `--measure` still asks for a hand measurement. The CSV has every number.
+- **`pick <query>`** (`planning/grasp.py`):
+  - The jaws close along tool X (from the URDF), so the jaws turn to close across the footprint's
+    narrow side (PCA long axis + 90°). Of the two equivalent turns, it takes the one nearer the current
+    yaw. Roundish objects (length/width < 1.25) keep the current yaw.
+  - Opens to the object's width + 1.5 cm, goes to 2 cm above it, then down until the tips are 1.5 cm
+    below the top (at most half its height; never lower than 1.2 cm), closes, and lifts.
+  - Holding check: the jaws stopped ≥ 3 mm apart (closing on nothing ends at ~0), both after closing
+    and after lifting.
+  - Results go to `data/picks.csv`. Refused if wider than the jaws open, or flatter than 6 mm.
+
+Tests: 80 passing (grasp turn/height/opening/holding, footprint axis).

@@ -80,6 +80,16 @@ touch:                                # P3 touch test
   reach_r_m: [0.09, 0.155]            # gripper-down hover reach, from the base axis (IK scan 2026-12-05,
                                       # yaw -84 deg, view -> above -> hover all pass the safety layer)
 
+grasp:                                # planning/grasp.py: top-down pick
+  max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
+  open_margin_m: 0.015                # open this much wider than the object before descending
+  hover_m: 0.02                       # pre-grasp: tool point this far above the object's top
+  depth_m: 0.015                      # close with the jaw tips this far below the top (at most half its height)
+  min_tip_z_m: 0.012                  # never close with the tips lower than this (table clearance is 1 cm)
+  holding_min_mm: 3                   # jaws stopped at least this far apart = holding something
+  refine: true                        # look again from straight above before descending
+  max_refine_shift_m: 0.04            # a re-observation further than this from the first is another object
+
 compute:
   device: mps                         # Intel Mac + AMD Radeon Pro 5300M via Metal; no CUDA here
 

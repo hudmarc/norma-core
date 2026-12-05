@@ -34,7 +34,7 @@ class ObjectObs:
     centroid: np.ndarray  # (3,) m, BASE
     top_z: float  # m, BASE
     size: tuple[float, float, float]  # footprint length, width, height (m)
-    yaw: float  # footprint rectangle angle about +Z (rad)
+    yaw: float  # direction of the footprint's long axis about +Z (rad, mod pi)
     hsv_mean: tuple[float, float, float]
     colour: str | None
     n_points: int
@@ -84,8 +84,7 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
     # centre toward the camera (6 mm for a 3 cm cube in the test scene; with the band, 2-3 mm)
     band = pts[pts[:, 2] >= top - max(0.005, 0.2 * (top - table))]
     cxy = np.median((band if len(band) >= 10 else pts)[:, :2], axis=0)
-    (_, _), (rl, rw), ang = cv2.minAreaRect((pts[:, :2] * 1000).astype(np.float32))
-    length, width = max(rl, rw) / 1000, min(rl, rw) / 1000
+    length, width, ang = footprint(pts[:, :2])
     centroid = np.array([cxy[0], cxy[1], float(np.median(pts[:, 2]))])
     # colour from the image pixels of the patch
     patch = img_bgr[v[sel], u[sel]].reshape(-1, 1, 3)
@@ -97,8 +96,19 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
             colour, best_frac = name, frac
     sub = pts[:: max(1, len(pts) // 2000)]
     return ObjectObs(det.label, det.score, det.box, centroid, top, (length, width, top - table),
-                     math.radians(ang), tuple(_circular_hsv_mean(hsv)), colour, int(sel.sum()), points=sub,
+                     ang, tuple(_circular_hsv_mean(hsv)), colour, int(sel.sum()), points=sub,
                      table_z=table)
+
+
+def footprint(xy: np.ndarray) -> tuple[float, float, float]:
+    """(length, width, long-axis angle) of a set of table points: principal axes, extents from the
+    2nd-98th percentiles (robust to stray depth points)."""
+    c = xy - np.median(xy, axis=0)
+    w, V = np.linalg.eigh(np.cov(c.T))
+    major = V[:, int(np.argmax(w))]
+    minor = np.array([-major[1], major[0]])
+    span = lambda a: float(np.diff(np.percentile(c @ a, [2, 98]))[0])
+    return span(major), span(minor), float(math.atan2(major[1], major[0]))
 
 
 def _base_points(u, v, depth, K, T_base_cam, ignore=None):

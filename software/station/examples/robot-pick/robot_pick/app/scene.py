@@ -1,12 +1,15 @@
-"""P3 commands: observe the table, list the object DB, hover over an object, and the touch test.
+"""P3/P5 commands: observe the table, list the object DB, hover over an object, the touch test, pick.
 
   observe      stereo pair -> depth -> detect (config detect.backend) -> localize in BASE -> object DB
   objects      list the object DB
   touch        hover 2 cm above an object (DB id or a query like "red strawberry"); simulated unless --real
-  touch-test   the P3 acceptance: 5 placements, each observed, hovered over and measured by hand
+  touch-test   P3 acceptance, measured by the system itself (optionally also by hand, --measure)
+  pick         observe, look again from straight above, grasp across the narrow side, lift
 
 All motion goes through SafeArm. Moves to an object are "lift-over": above it at the view height
-first, then straight down to the hover height.
+first, then straight down. Before descending, the object is observed again from straight above it
+(closer, and with the arm in nearly the pose it will grasp from, so arm and calibration errors that
+depend on the pose mostly cancel): the "visual correction near the target" of PLAN.md.
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ from robot_pick import ROOT
 
 LIVE_PORT = 8073
 TOUCH_CSV = ROOT / "data" / "touch_test.csv"
+PICK_CSV = ROOT / "data" / "picks.csv"
 
 
 def _yaw(cfg: dict) -> float:
@@ -303,9 +307,66 @@ def cmd_touch(cfg: dict, args) -> int:
     return 0 if r.get("ok") else 1
 
 
+def _nearest(r: dict, query: str | None, xy: np.ndarray, radius: float):
+    """The located observation matching the query nearest to xy (within radius), with its id."""
+    from robot_pick.perception.detect import split_query
+
+    colours, noun = split_query(query or "")
+    best, best_d = (None, None), radius
+    for i, o in r["objects"]:
+        if o is None:
+            continue
+        if noun and noun not in o.label and not (colours and o.colour in colours):
+            continue
+        d = float(np.hypot(*(o.centroid[:2] - xy)))
+        if d < best_d:
+            best, best_d = (i, o), d
+    return best
+
+
+def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool) -> dict:
+    """Observe from where the arm is; pick the best match; move above it (at the view height, jaws at
+    yaw_for(obs) or the view yaw); observe again from there and keep the close estimate.
+    Returns {ok, first, close, shift_m, yaw, reason}."""
+    from robot_pick.arm.driver import down
+
+    prompts = _prompts(cfg, [query])
+    r1 = scene.observe(prompts)
+    print_observation(r1)
+    oid, o1 = _pick(r1, query)
+    if o1 is None:
+        return {"ok": False, "reason": f"no {query!r} located (see the live view)"}
+    print(f"first sighting #{oid}: {o1.describe()}")
+    lo, hi = cfg["touch"]["reach_r_m"]
+    rad = math.hypot(o1.centroid[0], o1.centroid[1])
+    if not lo <= rad <= hi:
+        return {"ok": False, "first": o1, "reason": f"{rad * 100:.1f} cm from the base axis, outside the reachable "
+                f"band {lo * 100:.0f}-{hi * 100:.0f} cm (light blue arcs in the live view)"}
+    yaw = yaw_for(o1) if yaw_for else _yaw(cfg)
+    z_view = cfg["poses"]["view"][2]
+    m = safe.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), label="above it, to look again")
+    if not m.get("ok"):
+        return {"ok": False, "first": o1, "reason": f"could not move above it: {m.get('status')}"}
+    if not (real and cfg["grasp"].get("refine", True)):
+        return {"ok": True, "first": o1, "close": o1, "shift_m": 0.0, "yaw": yaw}
+    r2 = scene.observe(prompts)
+    print_observation(r2)
+    _, o2 = _nearest(r2, query, o1.centroid[:2], cfg["grasp"]["max_refine_shift_m"])
+    if o2 is None:
+        print("  not found again from above: keeping the first estimate")
+        return {"ok": True, "first": o1, "close": o1, "shift_m": math.nan, "yaw": yaw}
+    shift = float(np.hypot(*(o2.centroid[:2] - o1.centroid[:2])))
+    print(f"close look: {o2.describe()}\n  moved the estimate {shift * 100:.1f} cm")
+    return {"ok": True, "first": o1, "close": o2, "shift_m": shift, "yaw": yaw}
+
+
 def cmd_touch_test(cfg: dict, args) -> int:
-    """P3 acceptance. Per trial: view pose -> you place the object -> observe -> hover 2 cm above it ->
-    you measure -> lift. Pass: every horizontal error <= 2 cm."""
+    """P3 acceptance, measured at run time. Per trial: view pose -> you place the object -> observe ->
+    above it -> observe again close up -> hover 2 cm above the close estimate -> observe from the hover
+    pose (where the camera now sees the object, relative to the jaws) -> lift. Pass: every trial's
+    estimated horizontal error <= 2 cm. --measure also asks for a hand measurement."""
+    from robot_pick.arm.driver import down
+
     if not args.real:
         print("the touch test moves the real arm: add --real")
         return 1
@@ -314,58 +375,60 @@ def cmd_touch_test(cfg: dict, args) -> int:
     TOUCH_CSV.parent.mkdir(parents=True, exist_ok=True)
     new_file = not TOUCH_CSV.exists()
     rows = []
+    clearance = cfg["touch"]["clearance_m"]
     try:
         with open(TOUCH_CSV, "a", newline="") as f:
             w = csv.writer(f)
             if new_file:
-                w.writerow(["time", "backend", "query", "trial", "object_id", "label", "x_cm", "y_cm", "top_cm",
-                            "hover_target_z_cm", "reached_x_cm", "reached_y_cm", "reached_z_cm",
-                            "measured_horizontal_cm", "measured_gap_cm"])
+                w.writerow(["time", "backend", "query", "trial", "label", "first_x_cm", "first_y_cm", "close_x_cm",
+                            "close_y_cm", "top_cm", "view_shift_cm", "reached_x_cm", "reached_y_cm", "reached_z_cm",
+                            "arm_miss_cm", "hover_seen_offset_cm", "estimated_error_cm", "measured_horizontal_cm",
+                            "measured_gap_cm"])
             for trial in range(1, args.n + 1):
                 print(f"\n=== trial {trial}/{args.n} ===")
                 if not go_view(cfg, safe).get("ok"):
                     print("could not reach the view pose; stopping")
                     break
-                _, T_bc = scene.camera_pose()
-                from robot_pick.perception.objects import table_footprint
-
-                fp = table_footprint(T_bc, scene.depth.rect.K, (1080, 1920)) * 100
                 lo, hi = cfg["touch"]["reach_r_m"]
                 print(f"put it {lo * 100:.0f}-{hi * 100:.0f} cm from the base's rotation axis, in front "
-                      "(between the light blue arcs in the live view)")
-                print(f"the camera sees the table between {', '.join(f'({x:.0f}, {y:.0f})' for x, y in fp)} cm "
-                      f"(x forward, y left). Live view: http://localhost:{LIVE_PORT}")
-                if input(f"Place the {args.prompt} at a new spot in view, hands clear, then Enter (q quits): ").strip() == "q":
+                      f"(between the light blue arcs in the live view http://localhost:{LIVE_PORT})")
+                if input(f"Place the {args.prompt} at a new spot, hands clear, then Enter (q quits): ").strip() == "q":
                     break
-                r = scene.observe(_prompts(cfg, [args.prompt]))
-                print_observation(r)
-                oid, o = _pick(r, args.prompt)
-                if o is None:
-                    print(f"no {args.prompt!r} located; trial skipped (move it, or check the live view)")
+                fr = find_and_refine(cfg, safe, scene, args.prompt, real=True)
+                if not fr["ok"]:
+                    print(f"trial skipped: {fr['reason']}")
                     continue
-                print(f"target #{oid}: {o.describe()}")
-                r_obj = math.hypot(o.centroid[0], o.centroid[1])
-                lo, hi = cfg["touch"]["reach_r_m"]
-                if not lo <= r_obj <= hi:
-                    print(f"  it is {r_obj * 100:.1f} cm from the base axis, outside the hover band "
-                          f"{lo * 100:.0f}-{hi * 100:.0f} cm (light blue arcs in the live view): move it closer in")
-                    continue
-                clearance = cfg["touch"]["clearance_m"]
-                h = hover_over(cfg, safe, np.array([o.centroid[0], o.centroid[1], o.top_z]), clearance)
+                o = fr["close"]
+                target = np.array([o.centroid[0], o.centroid[1], o.top_z + clearance])
+                h = safe.move_to(down(*target, fr["yaw"]), label=f"hover {clearance * 100:.0f} cm above it")
                 if not h.get("ok"):
                     print(f"hover not reached ({h.get('status')}); trial skipped")
                     lift(cfg, safe)
                     continue
                 time.sleep(0.5)
                 reached = safe.arm.state().tcp[:3, 3]
-                print(f"tool reached ({reached[0] * 100:.1f}, {reached[1] * 100:.1f}, {reached[2] * 100:.1f}) cm "
-                      f"(target ({o.centroid[0] * 100:.1f}, {o.centroid[1] * 100:.1f}, {(o.top_z + clearance) * 100:.1f}))")
-                print("Measure from the point midway between the jaw tips:")
-                dxy = _ask_float("  horizontal distance to the object's centre, cm (Enter = skip): ")
-                gap = _ask_float("  vertical gap down to the object's top, cm (Enter = skip): ")
-                row = [time.strftime("%Y-%m-%d %H:%M:%S"), scene.cfg["detect"]["backend"], args.prompt, trial, oid,
-                       o.label, *(round(v * 100, 1) for v in (o.centroid[0], o.centroid[1], o.top_z, o.top_z + clearance)),
-                       *(round(v * 100, 1) for v in reached), dxy, gap]
+                arm_miss = float(np.hypot(*(reached[:2] - target[:2])))
+                # from the hover pose: where is the object relative to the jaws now?
+                r3 = scene.observe(_prompts(cfg, [args.prompt]))
+                _, o3 = _nearest(r3, args.prompt, o.centroid[:2], 0.04)
+                seen = float(np.hypot(*(o3.centroid[:2] - reached[:2]))) if o3 is not None else math.nan
+                est = seen if o3 is not None else float(np.hypot(*(o.centroid[:2] - reached[:2])))
+                print(f"tool reached ({reached[0] * 100:.1f}, {reached[1] * 100:.1f}, {reached[2] * 100:.1f}) cm, "
+                      f"target ({target[0] * 100:.1f}, {target[1] * 100:.1f}, {target[2] * 100:.1f}): arm missed by "
+                      f"{arm_miss * 100:.1f} cm")
+                print(f"  first vs close-up estimate: {fr['shift_m'] * 100:.1f} cm apart")
+                print("  seen from the hover pose: object centre " + (f"{seen * 100:.1f} cm from the jaw centre"
+                                                                       if o3 is not None else "not visible (under the jaws)"))
+                print(f"  => estimated horizontal error {est * 100:.1f} cm ({'ok' if est <= 0.02 else 'TOO BIG'})")
+                dxy = gap = ""
+                if args.measure:
+                    print("Measure from the point midway between the jaw tips:")
+                    dxy = _ask_float("  horizontal distance to the object's centre, cm (Enter = skip): ")
+                    gap = _ask_float("  vertical gap down to the object's top, cm (Enter = skip): ")
+                c = lambda v: round(v * 100, 1)
+                row = [time.strftime("%Y-%m-%d %H:%M:%S"), scene.cfg["detect"]["backend"], args.prompt, trial, o.label,
+                       c(fr["first"].centroid[0]), c(fr["first"].centroid[1]), c(o.centroid[0]), c(o.centroid[1]),
+                       c(o.top_z), c(fr["shift_m"]), *(c(v) for v in reached), c(arm_miss), c(seen), c(est), dxy, gap]
                 w.writerow(row)
                 f.flush()
                 rows.append(row)
@@ -377,7 +440,7 @@ def cmd_touch_test(cfg: dict, args) -> int:
 
 def _ask_float(prompt: str):
     while True:
-        s = input(prompt).strip().replace(",", ".")
+        s = input(prompt).strip().lower().replace(",", ".").removesuffix("cm").strip()
         if not s:
             return ""
         try:
@@ -388,16 +451,87 @@ def _ask_float(prompt: str):
 
 def _touch_summary(rows: list) -> int:
     print(f"\n=== touch test: {len(rows)} trials (saved to {TOUCH_CSV}) ===")
-    meas = [r[13] for r in rows if r[13] != ""]
     for r in rows:
-        print(f"  trial {r[3]}: object at ({r[6]}, {r[7]}) cm, top {r[8]} cm -> horizontal {r[13]} cm, gap {r[14]} cm")
-    if not meas:
-        print("no measurements entered: not judged")
+        extra = f", measured by hand {r[17]} cm" if r[17] != "" else ""
+        print(f"  trial {r[3]}: object at ({r[7]}, {r[8]}) cm, top {r[9]} cm -> estimated error {r[16]} cm "
+              f"(views {r[10]} cm apart, arm missed {r[14]} cm){extra}")
+    if not rows:
+        print("no trials completed: not judged")
         return 1
-    ok = len(meas) >= 5 and max(meas) <= 2.0
-    print(f"horizontal error: mean {np.mean(meas):.1f} cm, max {max(meas):.1f} cm over {len(meas)} measured -> "
-          f"{'PASS' if ok else 'NOT PASSED'} (need 5 trials, each <= 2 cm)")
+    est = [r[16] for r in rows]
+    meas = [r[17] for r in rows if r[17] != ""]
+    ok = len(rows) >= 5 and max(est) <= 2.0 and (not meas or max(meas) <= 2.0)
+    print(f"estimated error: mean {np.mean(est):.1f} cm, max {max(est):.1f} cm"
+          + (f"; by hand: mean {np.mean(meas):.1f}, max {max(meas):.1f} cm" if meas else "")
+          + f" -> {'PASS' if ok else 'NOT PASSED'} (need 5 trials, each <= 2 cm)")
     return 0 if ok else 1
+
+
+def cmd_pick(cfg: dict, args) -> int:
+    """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
+    from robot_pick.arm.driver import down
+    from robot_pick.planning.grasp import grasp_yaw, holding, plan_grasp
+
+    g = cfg["grasp"]
+    safe = _safe(cfg, args.real)
+    scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
+    try:
+        if args.real:
+            if not go_view(cfg, safe).get("ok"):
+                return 1
+        else:
+            print("SIMULATED pick: observing from where the real arm is now; moves only in the twin")
+        fr = find_and_refine(cfg, safe, scene, args.query, real=args.real,
+                             yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
+        if not fr["ok"]:
+            print(f"pick stopped: {fr['reason']}")
+            return 1
+        o = fr["close"]
+        plan = plan_grasp(o, fr["yaw"], g)
+        print(plan.describe())
+        if not plan.ok:
+            return 1
+        if abs(math.remainder(plan.yaw - fr["yaw"], math.pi)) > math.radians(10):
+            r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
+            if not r.get("ok"):
+                return 1
+        steps = [
+            ("open", lambda: safe.gripper(plan.open_frac)),
+            ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
+            ("descend", lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="down to grasp height")),
+            ("close", lambda: safe.gripper(0.0)),
+        ]
+        for name, step in steps:
+            r = step()
+            if not r.get("ok"):
+                print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
+                if name in ("descend", "close"):
+                    lift(cfg, safe)
+                return 1
+        time.sleep(0.4)
+        held, mm = holding(safe.arm.state().gripper, g)
+        print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
+        safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
+        time.sleep(0.4)
+        still, mm2 = holding(safe.arm.state().gripper, g)
+        ok = held and still
+        print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
+        PICK_CSV.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not PICK_CSV.exists()
+        with open(PICK_CSV, "a", newline="") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(["time", "real", "backend", "query", "x_cm", "y_cm", "top_cm", "yaw_deg", "width_cm",
+                            "view_shift_cm", "closed_mm", "after_lift_mm", "picked"])
+            w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), args.real, scene.cfg["detect"]["backend"], args.query,
+                        round(plan.x * 100, 1), round(plan.y * 100, 1), round(o.top_z * 100, 1),
+                        round(math.degrees(plan.yaw)), round(plan.width_m * 100, 1),
+                        round(fr["shift_m"] * 100, 1), round(mm), round(mm2), ok])
+        if ok:
+            print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
+        return 0 if ok else 1
+    finally:
+        scene.close()
 
 
 def add_commands(sub) -> None:
@@ -418,12 +552,18 @@ def add_commands(sub) -> None:
     t.add_argument("target", help="object id, or a query like 'red strawberry'")
     t.add_argument("--clearance", type=float, default=None, help="cm above the object's top (default config touch.clearance_m)")
     t.add_argument("--real", action="store_true")
-    tt = sub.add_parser("touch-test", help="P3 acceptance: 5 placements, observe, hover 2 cm above, measure by hand")
+    tt = sub.add_parser("touch-test", help="P3 acceptance: 5 placements, observe, hover 2 cm above, error estimated at run time")
     tt.add_argument("--prompt", required=True, help="what to look for, e.g. 'red strawberry'")
     tt.add_argument("--n", type=int, default=5)
     tt.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    tt.add_argument("--measure", action="store_true", help="also ask for a hand measurement each trial")
     tt.add_argument("--real", action="store_true")
     tt.add_argument("--rerun", action="store_true")
+    pk = sub.add_parser("pick", help="find an object, look again from above, grasp it, lift. Simulated unless --real")
+    pk.add_argument("query", help="e.g. 'red clay'")
+    pk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    pk.add_argument("--real", action="store_true")
+    pk.add_argument("--rerun", action="store_true")
 
 
-COMMANDS = {"self-mask": cmd_self_mask, "observe": cmd_observe, "objects": cmd_objects, "touch": cmd_touch, "touch-test": cmd_touch_test}
+COMMANDS = {"self-mask": cmd_self_mask, "observe": cmd_observe, "objects": cmd_objects, "touch": cmd_touch, "touch-test": cmd_touch_test, "pick": cmd_pick}

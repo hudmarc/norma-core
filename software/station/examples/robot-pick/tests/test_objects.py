@@ -104,3 +104,15 @@ def test_located_anywhere_in_view(shift):
     o = localize(Box2D("cube", 0.9, _box_of(cube)), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01)
     assert o is not None
     assert np.linalg.norm(o.centroid[:2] - (cube[0][:2] + cube[1][:2] / 2)) < 0.0035
+
+
+def test_footprint_long_axis_and_size():
+    from robot_pick.perception.objects import footprint
+
+    rng = np.random.default_rng(0)
+    pts = rng.uniform([-0.03, -0.01], [0.03, 0.01], (4000, 2))  # 6 x 2 cm
+    a = math.radians(30)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    length, width, ang = footprint(pts @ R.T + [0.12, 0.03])
+    assert abs(length - 0.06) < 0.004 and abs(width - 0.02) < 0.002
+    assert abs(math.remainder(ang - a, math.pi)) < math.radians(2)
