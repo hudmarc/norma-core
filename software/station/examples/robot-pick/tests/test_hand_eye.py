@@ -15,11 +15,11 @@ T_TOOL_CAM = make_T(rot_rpy(-math.pi / 2, 0, 0) @ rot_rpy(0.05, -0.04, 0.03), [0
 T_BASE_BOARD = make_T(rot_rpy(0, 0, math.radians(8)), [0.07, -0.08, 0.0])
 
 
-def _views(noise_px=0.0, seed=0):
+def _views(noise_px=0.0, seed=0, yaw=0.0):
     rng = np.random.default_rng(seed)
     obj = board_points(SQUARE)
     samples = []
-    for _, T_bt in capture_poses((0.13, 0.0), 0.07):
+    for _, T_bt in capture_poses((0.13, 0.0), 0.07, yaw):
         T_cb = np.linalg.inv(T_bt @ T_TOOL_CAM) @ T_BASE_BOARD
         if np.any((T_cb @ np.c_[obj, np.ones(len(obj))].T)[2] <= 0):
             continue
@@ -46,3 +46,17 @@ def test_with_half_pixel_noise_errors_stay_millimetric():
 def test_too_few_views_is_an_error():
     with pytest.raises(ValueError):
         solve(_views()[:3], K, SQUARE)
+
+
+def test_yaw_keeps_the_approach_down_and_turns_only_the_jaws():
+    yaw = math.radians(-84.5)
+    poses = dict(capture_poses((0.13, 0.0), 0.07, yaw))
+    R = poses["centre"][:3, :3]
+    assert np.allclose(R[:, 1], [0, 0, -1], atol=1e-9)  # approach axis (tcp +Y) straight down
+    assert math.isclose(math.atan2(R[1, 0], R[0, 0]), yaw, abs_tol=1e-9)
+    assert np.allclose(poses["left"][:3, 3], [0.13, 0.03, 0.07])  # shifts stay along BASE axes
+
+
+def test_recovers_mount_at_a_turned_yaw():
+    res = solve(_views(yaw=math.radians(-84.5)), K, SQUARE)
+    assert np.allclose(np.array(res["T_tool_cam"]), T_TOOL_CAM, atol=1e-4)

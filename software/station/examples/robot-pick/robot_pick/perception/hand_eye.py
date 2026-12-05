@@ -34,11 +34,12 @@ def board_points(square_mm: float) -> np.ndarray:
     return obj
 
 
-def capture_poses(center=(0.13, 0.0), z: float = 0.07) -> list[tuple[str, np.ndarray]]:
-    """~12 tool poses around `center`: shifts, yaw turns and the tilts the arm can reach there
-    (sideways +-15 deg, backwards 15 deg; forwards runs joint 6 into its limit)."""
+def capture_poses(center=(0.13, 0.0), z: float = 0.07, yaw: float = 0.0) -> list[tuple[str, np.ndarray]]:
+    """~12 tool poses around `center`, gripper down with the jaws at `yaw` (rad): shifts, yaw turns
+    and the tilts the arm can reach there (sideways +-15 deg, backwards 15 deg; forwards runs
+    joint 6 into its limit). Shifts and tilts are along BASE axes, so they do not depend on yaw."""
     cx, cy = center
-    down = rot_rpy(-math.pi / 2, 0, 0)
+    down = rot_rpy(-math.pi / 2, 0, yaw)
     out = []
     for name, dx, dy, dz, tilt_x, tilt_y, yaw in [
         ("centre", 0, 0, 0, 0, 0, 0),
@@ -114,11 +115,11 @@ def load_T_tool_cam(path: Path = HAND_EYE_FILE) -> np.ndarray:
     return np.load(path)["T_tool_cam"]
 
 
-def capture(safe, cam, rect, *, center=(0.13, 0.0), z=0.07, settle_s: float = 0.8, out=print) -> int:
+def capture(safe, cam, rect, *, center=(0.13, 0.0), z=0.07, yaw=0.0, settle_s: float = 0.8, out=print) -> int:
     """Visit capture_poses through SafeArm; save (encoder tool pose, rectified left image) per pose."""
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     n = 0
-    for name, T in capture_poses(center, z):
+    for name, T in capture_poses(center, z, yaw):
         r = safe.move_to(T, label=f"hand-eye {name}")
         if r.get("status") in ("cancelled", "held"):
             out(f"stopped at {name}: {r.get('status')}")

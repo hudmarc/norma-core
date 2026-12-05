@@ -287,10 +287,16 @@ model time only (`scripts/compare_depth_models.py`).
     transform together.
   - Quality numbers: spread of the board corners in BASE over all views (mm), board height above the
     table, and reprojection error.
+- First real run (2026-12-05): the centre move forced the jaws to yaw 0 and turned joint 7 by 85°, so the
+  board left the left camera's view. The board had been in view at the arm's own yaw, −84.5°. Fixed:
+  every capture pose now keeps the arm's current yaw (`--yaw-deg` overrides). At yaw −84.5° joint 7
+  stays within ±29° of where it started.
+- "Torque off" in `arm-status` was only the gripper motor (8): joints 1–7 had torque on. The API's
+  `torque_enabled` is true only when all 8 motors are on.
 - In simulation, all 12 poses pass the safety layer (largest joint change 54°, ≥ 5.8 cm clearance).
 - Synthetic test: 0.5 px corner noise gives a 0.1 mm mount error.
 - CLI:
   - `hand-eye-capture --real [--fresh]`: stops early if the board is not visible from the centre pose.
   - `hand-eye-solve --square-mm 25`: writes `calib/hand_eye.npz`.
-- Tests: 31 passing.
+- Tests: 33 passing.
 - **Next:** run the capture on the real arm, then detection, object DB v1 and the touch test.

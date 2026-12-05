@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import socket
 import time
 import urllib.error
@@ -211,7 +212,18 @@ def _hand_eye(cfg: dict, args) -> int:
             f.unlink()
     cam = StereoCamera.from_config(cfg)
     try:
-        name, T0 = he.capture_poses()[0]
+        if args.yaw_deg is None:  # keep the jaw turn the arm has now: the camera turns with it
+            from robot_pick.kin.urdf_model import rpy_of
+
+            R = arm.state().tcp[:3, :3]
+            if R[2, 1] > -0.9:  # tcp +Y (approach) is not pointing down
+                print("The gripper is not pointing down now, so its yaw is undefined: pass --yaw-deg.")
+                return 1
+            yaw = rpy_of(R)[2]
+        else:
+            yaw = math.radians(args.yaw_deg)
+        print(f"capture yaw {math.degrees(yaw):.1f} deg (jaw turn kept for every pose; --yaw-deg overrides)")
+        name, T0 = he.capture_poses(yaw=yaw)[0]
         r = safe.move_to(T0, label="hand-eye centre (check the board is in view)")
         if not r.get("ok"):
             print(f"stopped: {r.get('status')}")
@@ -226,9 +238,10 @@ def _hand_eye(cfg: dict, args) -> int:
             print(f"The board is NOT fully visible in the left camera from here. See {path}:")
             print("move the board so all of it shows (the arm stays put), then run this command again.")
             return 1
-        n = he.capture(safe, cam, rect)
+        n = he.capture(safe, cam, rect, yaw=yaw)
         print(f"{n} samples in {he.SAMPLES_DIR}. Next: hand-eye-solve --square-mm <size>")
-        r = safe.move_to(down(*cfg["poses"]["home"][:3], cfg["poses"]["home"][3]), label="back home")
+        h = cfg["poses"]["home"]
+        r = safe.move_to(down(h[0], h[1], h[2], yaw), label="back home (same yaw)")
     finally:
         cam.close()
     return 0
@@ -268,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     he = sub.add_parser("hand-eye-capture", help="REAL arm visits ~12 poses over the board on the table; saves samples")
     he.add_argument("--real", action="store_true", required=True, help="required: this moves the real arm")
     he.add_argument("--fresh", action="store_true", help="delete earlier samples first")
+    he.add_argument("--yaw-deg", type=float, default=None,
+                    help="jaw turn for every pose (deg); default: keep the arm's current one")
     hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> calib/hand_eye.npz")
     hs.add_argument("--square-mm", type=float, required=True)
     args = ap.parse_args(argv)
