@@ -116,6 +116,12 @@ def build_mcp(get_service: Callable[[], ArmService]) -> MCPServer:
     async def set_torque(arm_id: str, enabled: bool) -> dict[str, Any]:
         return await get_service().set_torque(arm_id, enabled)
 
+    @tool(description=(
+        "Emergency stop: every motor's goal becomes its present position, so a move in flight stops where it is. "
+        "Torque stays on, so the arm does not drop (unlike set_torque enabled=false)."))
+    async def hold(arm_id: str) -> dict[str, Any]:
+        return await get_service().hold(arm_id)
+
     @tool(description="Cameras on the station: id (for get_camera_image), name and frame size.")
     async def list_cameras() -> dict[str, Any]:
         return {"cameras": await get_service().list_cameras()}

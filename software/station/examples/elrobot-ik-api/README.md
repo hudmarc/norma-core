@@ -52,6 +52,7 @@ The tool point is the center of the closed jaws' tip edge, 0.104 beyond the wris
 | POST | `/arms/{id}/move-to` | `{position, orientation: {rpy | quaternion}, gripper?, execute=false, speed?, accel?}` full pose |
 | POST | `/arms/{id}/gripper` | `{open, speed?, accel?}` open (1) or close (0) the jaws |
 | POST | `/arms/{id}/torque` | `{enabled}` hold or release all motors |
+| POST | `/arms/{id}/hold` | Emergency stop: every motor's goal becomes its present position; torque stays on, the arm does not drop |
 | GET | `/cameras` | Cameras with `id`, name and frame size |
 | GET | `/cameras/{id}/image` | Newest frame as JPEG (decoded from the station's VP8 chain, or stored JPEG) |
 | GET | `/urdf` | The robot's URDF XML (`?variant=model` adds the tool frame and table box); meshes under `/urdf/assets/` |
@@ -75,7 +76,7 @@ Add `"execute": true` to move; `motor_steps` in the solve-only response is exact
 
 ## For AI agents: AGENTS.md and the MCP endpoint
 
-`AGENTS.md` is the operating guide for agents: coordinate frame, safety rules, reach limits, endpoint semantics, a pick sequence, and repository conventions. The same operations are exposed as MCP tools at `http://localhost:8020/mcp` (Streamable HTTP, stateless): `health`, `list_arms`, `move_to`, `set_gripper`, `set_torque`, `list_cameras`, `get_camera_image`, and the resource `elrobot://guide` (AGENTS.md). Register in Claude Code:
+`AGENTS.md` is the operating guide for agents: coordinate frame, safety rules, reach limits, endpoint semantics, a pick sequence, and repository conventions. The same operations are exposed as MCP tools at `http://localhost:8020/mcp` (Streamable HTTP, stateless): `health`, `list_arms`, `move_to`, `set_gripper`, `set_torque`, `hold`, `list_cameras`, `get_camera_image`, and the resource `elrobot://guide` (AGENTS.md). Register in Claude Code:
 
 ```bash
 claude mcp add --transport http elrobot http://localhost:8020/mcp

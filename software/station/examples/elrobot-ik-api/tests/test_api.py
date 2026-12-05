@@ -160,7 +160,7 @@ def test_all_api_routes_are_async_and_documented(model, solver):
     from elrobot_ik.api.routes import router
 
     api_routes = [r for r in router.routes if getattr(r, "path", "").startswith("/api/v1")]
-    assert len(api_routes) == 8
+    assert len(api_routes) == 9
     assert [r.path for r in api_routes if not inspect.iscoroutinefunction(r.endpoint)] == []
     c, _ = make_client(model, solver, FRAME)
     spec = c.get("/openapi.json").json()

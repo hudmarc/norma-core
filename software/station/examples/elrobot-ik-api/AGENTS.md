@@ -24,9 +24,10 @@ Start it with `IK_PORT=8020 uv run elrobot-ik` from this directory. The station 
 5. **Plan the path yourself.** The collision check knows the robot and the table, not the objects, so never send one straight move through where objects may stand. The usual shape is a pre-pose a few cm short of the target along the gripper's approach axis, a short straight move in, and the same short move out before going elsewhere. The approach direction is yours to choose for the scene: from above with a vertical gripper (pre-pose 0.03–0.05 higher, straight down, lift before any lateral move) is the common case; from the side with a horizontal gripper suits a tall object or a bin edge.
 6. **Stop conditions are honest.** `motion.status` is `reached`, `stalled` (servos stopped short, often the gripper closing on something, or a blocked arm), `timeout` (still moving after 8 s) or `unknown` (the service stopped watching before the move ended: station data or the arm's bus lost, or a newer command for this arm took over). Treat `stalled` on an arm move as a problem (stop, look at a camera image); `timeout` and `unknown` mean read `GET /arms` before doing anything else. On a gripper close, `stalled` means the jaws met an object and `reached` after `open: 0` means they closed fully: nothing was gripped. A stalled close means the servo is still pushing against the object (overload, it heats up): right away send the gripper again about 0.05 wider than the opening it stopped at (`gripper` in `GET /arms`), which keeps the hold without the strain.
 7. **Releasing torque drops the arm.** `POST /torque {"enabled": false}` lets the arm fall under gravity. Only do it when the user asks and the arm is low or supported.
-8. **The newest command wins.** An execute, gripper or torque request sent while the arm is moving is not rejected: it stops the motion in flight (that earlier call returns `motion.status: unknown`) and runs instead. Do not fire commands in a loop; send one, wait for it to return, then decide.
-9. **Drive the follower, never the leader.** `GET /arms` gives each arm's `role`. Executing a move releases that arm from the station's leader→follower mirroring (teleoperation); re-enable mirroring in the station UI afterwards if the user wants it back.
-10. **Do not calibrate, write EEPROM, or change station settings from here.** Calibration is done in the station UI (Calibration page, Auto Calibrate, Freeze). This service only reads the result.
+8. **To stop a move, use `POST /hold`.** It overwrites every servo's goal with its present position; torque stays on. A newer move only stops the service *watching* the old one: the servos would otherwise keep driving to their last goals.
+9. **The newest command wins.** An execute, gripper or torque request sent while the arm is moving is not rejected: it stops the motion in flight (that earlier call returns `motion.status: unknown`) and runs instead. Do not fire commands in a loop; send one, wait for it to return, then decide.
+10. **Drive the follower, never the leader.** `GET /arms` gives each arm's `role`. Executing a move releases that arm from the station's leader→follower mirroring (teleoperation); re-enable mirroring in the station UI afterwards if the user wants it back.
+11. **Do not calibrate, write EEPROM, or change station settings from here.** Calibration is done in the station UI (Calibration page, Auto Calibrate, Freeze). This service only reads the result.
 
 ## Coordinate frame
 
@@ -51,6 +52,7 @@ The wrist pitch limit (101°) bounds how far a vertical gripper reaches: about *
 | POST | `/arms/{id}/move-to` | `{position:{x,y,z}, orientation:{rpy:{roll,pitch,yaw}} or {quaternion:{x,y,z,w}}, gripper?, execute=false, speed?, accel?}` | full 6-DOF pose; `rpy {roll: -1.5708, pitch: 0, yaw}` is a vertical gripper |
 | POST | `/arms/{id}/gripper` | `{open: 0..1, speed?, accel?}` | jaws only, arm stays |
 | POST | `/arms/{id}/torque` | `{enabled}` | hold / release all motors |
+| POST | `/arms/{id}/hold` | — | emergency stop: goals := present positions, torque stays on |
 | GET | `/cameras` | — | `[{id, name, unique_id, width, height}]` |
 | GET | `/cameras/{camera_id}/image` | — | newest frame as `image/jpeg` |
 | GET | `/urdf` (alias `/api/v1/urdf`) | `?variant=raw\|model` | the robot's URDF XML; meshes under `/urdf/assets/` |

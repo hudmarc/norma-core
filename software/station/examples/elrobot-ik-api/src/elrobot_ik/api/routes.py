@@ -17,6 +17,7 @@ from elrobot_ik.api.schemas import (
     CameraInfo,
     GripperRequest,
     GripperResponse,
+    HoldResponse,
     MotionOut,
     MoveToRequest,
     PoseOut,
@@ -107,6 +108,16 @@ async def torque(arm_id: str, body: TorqueRequest, request: Request) -> dict:
     gravity). `enabled: true` holds the arm where it is and releases it from leader mirroring.
     """
     return await get_service(request).set_torque(arm_id, body.enabled)
+
+
+@router.post("/arms/{arm_id}/hold", tags=["motion"], summary="Stop the arm where it is (emergency stop)",
+             response_model=HoldResponse)
+async def hold(arm_id: str, request: Request) -> dict:
+    """Writes every motor's present position as its goal, so a move in flight stops where it is.
+    Torque is left on: unlike `torque {enabled: false}`, the arm does not drop. Any request still
+    watching a motion returns `motion.status: unknown`.
+    """
+    return await get_service(request).hold(arm_id)
 
 
 @router.get("/cameras", tags=["cameras"], summary="Cameras on the station", response_model=list[CameraInfo])

@@ -9,7 +9,7 @@ from elrobot_ik.config import Settings
 from elrobot_ik.kinematics.ik import IKResult
 from elrobot_ik.kinematics.transforms import make_transform, rpy_to_rotation
 from elrobot_ik.service import ServiceError
-from elrobot_ik.station.arms import parse_frame
+from elrobot_ik.station.arms import find_arm, parse_frame
 from elrobot_ik.station.cameras import decode_vp8_chain
 from elrobot_ik.station.client import StationError
 from elrobot_ik.station.proto import mirroring_pb2, st3215_pb2
@@ -267,6 +267,29 @@ async def test_set_torque(model, solver):
     client.sent.clear()
     await svc.set_torque("F1", True)
     assert client.driver_types == [1, 0]  # holding the arm first releases it from leader mirroring
+
+
+async def test_hold_writes_present_positions_as_goals(model, solver):
+    svc, client = make_service(model, solver, calibrated_frame())
+    present = find_arm(client.buses(), "F1").steps()
+    res = await svc.hold("F1")
+    assert res["id"] == "F1" and res["held"] is True
+    assert addresses(client) == [GOAL]  # goals only: no torque, speed or accel writes
+    written = {m.motor_id: int.from_bytes(m.value, "little") for m in client.st3215_commands[0].sync_write.motors}
+    assert sorted(written) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [written[i] for i in range(1, 9)] == res["goal_steps"] == present
+    assert client.driver_types[0] == 1  # releases leader mirroring first
+
+
+async def test_hold_stops_the_running_motion(model, solver):
+    svc, client = make_service(model, solver, calibrated_frame(), settings=Settings(**SLOW))
+    first = asyncio.create_task(point(svc, 0.21, 0.05, 0.05, execute=True))
+    await goal_sent(client)
+    res = await svc.hold("F1")
+    assert (await first).motion.status == "unknown"
+    assert addresses(client)[-1] == GOAL
+    last = {m.motor_id: int.from_bytes(m.value, "little") for m in client.st3215_commands[-1].sync_write.motors}
+    assert [last[i] for i in range(1, 9)] == res["goal_steps"]
 
 
 async def test_station_error_becomes_503(model, solver):

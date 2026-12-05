@@ -124,6 +124,12 @@ class TorqueResponse(BaseModel):
     torque_enabled: bool
 
 
+class HoldResponse(BaseModel):
+    id: str
+    held: bool
+    goal_steps: list[int] = Field(description="goal written per motor 1-8 (its present position); -1 = motor missing")
+
+
 class CameraInfo(BaseModel):
     id: str = Field(description="use it in /cameras/{camera_id}/image")
     name: str

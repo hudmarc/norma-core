@@ -344,6 +344,20 @@ class ArmService:
             await self._send([torque_command(bus.serial, ELROBOT_MOTOR_IDS, enabled)])
         return {"id": bus.serial, "torque_enabled": enabled}
 
+    async def hold(self, arm_id: str) -> dict:
+        """Stop every motor where it is now: its goal becomes its present position.
+
+        Torque stays as it is, so a held arm does not drop. Takes the newest ticket, so a motion in
+        flight stops being watched (it reports `unknown`); its old goals are overwritten here.
+        """
+        bus = self.resolve(arm_id)
+        async with self._exclusive(bus.serial):
+            now = self.resolve(arm_id)  # the freshest snapshot, taken after any queued request
+            goals = {i: s for i, s in zip(ELROBOT_MOTOR_IDS, now.steps()) if s >= 0}
+            await self._send([mirroring_stop_command(bus.serial)])
+            await self._send([goal_command(bus.serial, goals)])
+        return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
+
     # -- motion internals ----------------------------------------------------------
 
     def _collision_free(self, angles: list[float]) -> bool:

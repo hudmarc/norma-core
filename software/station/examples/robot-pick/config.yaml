@@ -17,10 +17,19 @@ arm:
   joints: [rev_motor_01, rev_motor_02, rev_motor_03, rev_motor_04, rev_motor_05, rev_motor_06, rev_motor_07]
   gripper_joint: rev_motor_08         # 0..126.2 deg; elrobot-ik maps it to 0 (closed) .. 1 (open, 50 mm)
 
-safety:                               # TODO(P1): enforce in arm/safety.py
-  joint_margin_deg: 5
-  speed_fraction: 0.2
-  workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.0, 0.30]}
+safety:                               # enforced by arm/safety.py (SafeArm): every motion goes through it
+  joint_margin_deg: 5                 # stay this far inside each URDF joint limit
+  speed_fraction: 0.2                 # of the API's max servo speed 1500 -> 300 steps/s (~26 deg/s)
+  workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.01, 0.30]}   # tool point, BASE frame, m
+  min_clearance_m: 0.01               # tool and every link origin above the table along the path
+  max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
+
+poses:                                # named tool poses, gripper pointing down: [x, y, z, yaw] (m, rad)
+  # IK scan (2026-12-05): with the gripper vertical, the tool reaches z <= ~0.10 m (x 0.10-0.16);
+  # 0.12 m and higher is unreachable, also tilted +-20/40 deg.
+  home: [0.16, 0.0, 0.06, 0.0]        # = voice-pick's ready pose
+  above_table: [0.16, 0.0, 0.10, 0.0]
+  view: [0.12, 0.0, 0.10, 0.0]        # highest reachable; the cameras sit above the gripper
 
 cameras:                              # two separate USB webcams (not a rectified stereo module)
   left: {index: 1}                    # calib-solve checks this and swaps if it is the other way round

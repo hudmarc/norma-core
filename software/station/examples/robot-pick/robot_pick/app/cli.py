@@ -124,6 +124,62 @@ def _depth(cfg: dict, args) -> int:
         cam.close()
 
 
+def _arm(cfg: dict, args) -> int:
+    import numpy as np
+
+    from robot_pick.arm.driver import RealArm, SimArm, down
+    from robot_pick.arm.safety import SafeArm
+    from robot_pick.kin.urdf_model import RobotModel, rpy_of
+
+    api, arm_id = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1"), cfg["arm_api"]["arm_id"]
+    real = RealArm(api, arm_id)
+    if args.cmd == "arm-hold":
+        print(real.hold())
+        return 0
+    model = RobotModel.from_api(api.rsplit("/api/", 1)[0])
+    if args.cmd == "arm-status":
+        s = real.state()
+        p = s.tcp[:3, 3] * 100
+        r = np.degrees(rpy_of(s.tcp[:3, :3]))
+        print(f"tool at x {p[0]:.1f}  y {p[1]:.1f}  z {p[2]:.1f} cm   rpy {r[0]:.0f} {r[1]:.0f} {r[2]:.0f} deg   "
+              f"gripper {s.gripper:.2f}   torque {'on' if s.torque else 'OFF'}")
+        print("joints (deg):", " ".join(f"{a:6.1f}" for a in np.degrees(s.q)))
+        lim = np.degrees(model.limits())
+        for i, (a, (lo, hi)) in enumerate(zip(np.degrees(s.q[:7]), lim)):
+            if not lo <= a <= hi:
+                print(f"  joint {i + 1} at {a:.1f} deg is OUTSIDE its URDF limit [{lo:.1f}, {hi:.1f}]")
+        if p[2] < 0:
+            print("  the tool reads BELOW the table: is the arm lying down or hanging off the edge?")
+        return 0
+    if args.cmd == "arm-twin":
+        from robot_pick.app import viz
+
+        viz.init(cfg["viz"]["rerun_app_id"], spawn=True, save=None)
+        viz.hello()
+        twin = viz.ArmTwin(model, api.rsplit("/api/", 1)[0])
+        print("twin running in Rerun (Ctrl+C stops)")
+        try:
+            while True:
+                s = real.state()
+                twin.log(s.q, f"z {s.tcp[2, 3] * 100:.1f} cm")
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            return 0
+    arm = real if getattr(args, "real", False) else SimArm(api, arm_id, model)
+    safe = SafeArm(arm, model, cfg, real=getattr(args, "real", False))
+    if args.cmd == "arm-gripper":
+        r = safe.gripper(args.open)
+    else:
+        if args.pose in cfg["poses"]:
+            x, y, z, yaw = cfg["poses"][args.pose]
+        else:
+            vals = [float(v) for v in args.pose.split(",")]
+            x, y, z, yaw = (vals + [0.0])[:4]
+        r = safe.move_to(down(x, y, z, yaw), label=args.pose)
+    print({k: v for k, v in r.items() if k != "check"})
+    return 0 if r.get("ok") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="robot_pick", description="Language-driven zero-shot pick with the ElRobot.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -145,8 +201,20 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("depth-check", help="hold the board in view: stereo depth vs true board geometry, in mm")
     k.add_argument("--square-mm", type=float, required=True)
     k.add_argument("--n", type=int, default=5, help="measurements")
+    for name, hlp in (("arm-status", "print the arm's joints and tool pose (read-only)"),
+                      ("arm-twin", "live Rerun twin of the real arm from its joint readback (read-only)")):
+        sub.add_parser(name, help=hlp)
+    gt = sub.add_parser("arm-goto", help="move to a named pose (config poses). Simulated unless --real")
+    gt.add_argument("pose", help="home | above_table | view | x,y,z[,yaw] (m, rad)")
+    gt.add_argument("--real", action="store_true", help="move the REAL arm (asks you to type 'go')")
+    gr = sub.add_parser("arm-gripper", help="open (1) .. close (0) the jaws. Simulated unless --real")
+    gr.add_argument("open", type=float)
+    gr.add_argument("--real", action="store_true")
+    sub.add_parser("arm-hold", help="emergency stop: every servo holds where it is (torque stays on)")
     args = ap.parse_args(argv)
     cfg = load_config()
+    if args.cmd.startswith("arm-"):
+        return _arm(cfg, args)
 
     if args.cmd == "calib-board":
         from robot_pick.perception.stereo_calib import write_board

@@ -1,0 +1,179 @@
+"""The ONE safety layer: every arm motion goes through SafeArm.move_to / gripper.
+
+Checks, before anything moves (all numbers printed by check.describe()):
+  - target tool position inside the workspace box (config safety.workspace_box)
+  - IK found by the arm API (which also checks self/table collision at the target and on the path)
+  - every arm joint inside its URDF limit minus joint_margin_deg
+  - lowest point of the tool and of every link along the joint path above the table by
+    min_clearance_m (sampled with our own FK; the arm API's check is the second opinion)
+  - per-joint change (max), and duration at the capped speed
+Real motion also needs real=True (the --real flag) AND a typed confirmation, unless auto=True.
+While the real arm moves, SPACE (or Ctrl+C) sends HOLD: every servo's goal := its present position,
+torque stays on (the arm does not drop). 't' then releases torque (the arm WILL fall: support it).
+"""
+from __future__ import annotations
+
+import math
+import select
+import sys
+import termios
+import threading
+import tty
+from dataclasses import dataclass
+
+import numpy as np
+
+from robot_pick.arm.driver import Plan
+from robot_pick.kin.urdf_model import ARM_JOINTS, RobotModel
+
+STEPS_PER_RAD = 4096 / (2 * math.pi)
+SPEED_MAX = 1500  # arm API clamp (steps/s)
+
+
+@dataclass
+class Check:
+    plan: Plan
+    ok: bool
+    problems: list[str]
+    max_delta_deg: float
+    max_delta_joint: int
+    duration_s: float
+    min_clearance_m: float
+    lowest_link: str
+    speed: int
+
+    def describe(self) -> str:
+        p = self.plan.target[:3, 3] * 100
+        lines = [f"target tool ({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) cm   "
+                 f"max joint change {self.max_delta_deg:.1f} deg (joint {self.max_delta_joint})   "
+                 f"~{self.duration_s:.1f} s at speed {self.speed}   "
+                 f"min clearance {self.min_clearance_m * 100:.1f} cm ({self.lowest_link})"]
+        lines += [f"  BLOCKED: {x}" for x in self.problems]
+        return "\n".join(lines)
+
+
+class SafeArm:
+    def __init__(self, arm, model: RobotModel, cfg: dict, *, real: bool = False, auto: bool = False,
+                 confirm=input, out=print):
+        if not arm.simulated and not real:
+            raise ValueError("a real arm needs real=True (the --real flag)")
+        s = cfg["safety"]
+        self.arm, self.model, self.real, self.auto = arm, model, real and not arm.simulated, auto
+        self.box = {k: tuple(v) for k, v in s["workspace_box"].items()}
+        self.margin = math.radians(s.get("joint_margin_deg", 5))
+        self.min_clearance = s.get("min_clearance_m", 0.01)
+        self.speed = int(round(s.get("speed_fraction", 0.2) * SPEED_MAX))
+        self.max_delta_deg = s.get("max_joint_delta_deg", 120)
+        self.confirm, self.out = confirm, out
+        lim = model.limits(ARM_JOINTS)
+        self.lo, self.hi = lim[:, 0] + self.margin, lim[:, 1] - self.margin
+
+    # -- checks ------------------------------------------------------------------------------
+
+    def _path_clearance(self, q0: np.ndarray, q1: np.ndarray, n: int = 24) -> tuple[float, str]:
+        """Lowest z of the tcp and of every moving link origin along the straight joint path."""
+        best, name = math.inf, ""
+        for a in np.linspace(0, 1, n):
+            poses = self.model.fk_all(q0 + a * (q1 - q0))
+            for link, T in poses.items():
+                if link in ("base_link", "table_surface") or link.startswith("ST3215_1") or link == "Joint_01_1":
+                    continue  # the base sits on the table by design
+                if T[2, 3] < best:
+                    best, name = T[2, 3], link
+        return best, name
+
+    def check(self, plan: Plan) -> Check:
+        problems = []
+        x, y, z = plan.target[:3, 3]
+        for k, v in zip("xyz", (x, y, z)):
+            lo, hi = self.box[k]
+            if not lo <= v <= hi:
+                problems.append(f"target {k} = {v * 100:.1f} cm outside the workspace box [{lo * 100:.0f}, {hi * 100:.0f}] cm")
+        if not plan.ok:
+            problems.append(f"arm API refused: {plan.reason}")
+            return Check(plan, False, problems, 0.0, 0, 0.0, math.nan, "", self.speed)
+        q7 = plan.q_goal[:7]
+        for i in np.flatnonzero((q7 < self.lo) | (q7 > self.hi)):
+            problems.append(f"joint {i + 1} goal {math.degrees(q7[i]):.1f} deg within {math.degrees(self.margin):.0f} deg "
+                            f"of its limit [{math.degrees(self.lo[i] - self.margin):.1f}, {math.degrees(self.hi[i] + self.margin):.1f}]")
+        d = np.abs(plan.q_goal[:7] - plan.q_start[:7])
+        j = int(np.argmax(d))
+        dmax = math.degrees(d[j])
+        if dmax > self.max_delta_deg:
+            problems.append(f"joint {j + 1} would turn {dmax:.0f} deg (> {self.max_delta_deg} deg): go via an intermediate pose")
+        clearance, link = self._path_clearance(plan.q_start, plan.q_goal)
+        start_clear, _ = self._path_clearance(plan.q_start, plan.q_start, n=1)
+        if clearance < self.min_clearance and not (start_clear < self.min_clearance and clearance >= start_clear - 1e-4):
+            problems.append(f"{link} passes {clearance * 100:.1f} cm above the table (min {self.min_clearance * 100:.0f} cm)")
+        duration = float(d.max() * STEPS_PER_RAD / self.speed) if self.speed else math.inf
+        return Check(plan, not problems, problems, dmax, j + 1, duration, clearance, link, self.speed)
+
+    # -- motion ------------------------------------------------------------------------------
+
+    def move_to(self, T: np.ndarray, gripper: float | None = None, *, label: str = "") -> dict:
+        """Plan, check, confirm (real arm), execute with the E-stop armed. Returns a result dict."""
+        plan = self.arm.plan(T, gripper)
+        c = self.check(plan)
+        self.out(("[SIM] " if not self.real else "[REAL] ") + (f"{label}: " if label else "") + c.describe())
+        if not c.ok:
+            return {"ok": False, "status": "blocked", "problems": c.problems}
+        if self.real and not self.auto:
+            ans = self.confirm("Type 'go' to move the REAL arm (anything else cancels): ").strip().lower()
+            if ans != "go":
+                return {"ok": False, "status": "cancelled"}
+        motion = self._run_with_estop(lambda: self.arm.execute(plan, self.speed))
+        st = motion.get("status")
+        return {"ok": st == "reached", "status": st, "motion": motion, "check": c}
+
+    def gripper(self, open_: float) -> dict:
+        if not 0.0 <= open_ <= 1.0:
+            return {"ok": False, "status": "blocked", "problems": ["gripper must be 0..1"]}
+        if self.real and not self.auto:
+            if self.confirm(f"Type 'go' to set the REAL gripper to {open_:.2f}: ").strip().lower() != "go":
+                return {"ok": False, "status": "cancelled"}
+        motion = self._run_with_estop(lambda: self.arm.set_gripper(open_, self.speed))
+        return {"ok": motion.get("status") in ("reached", "stalled"), "status": motion.get("status"), "motion": motion}
+
+    def _run_with_estop(self, fn) -> dict:
+        """Run fn in a thread; SPACE or Ctrl+C sends hold. Simulated arms just run."""
+        if not self.real:
+            return fn()
+        result: dict = {}
+
+        def worker():
+            try:
+                result["motion"] = fn()
+            except Exception as e:  # report, never leave the arm unwatched silently
+                result["motion"] = {"status": "error", "detail": str(e)}
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.out("  moving... SPACE = stop (hold)")
+        held = False
+        fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        old = termios.tcgetattr(fd) if fd is not None else None
+        try:
+            if fd is not None:
+                tty.setcbreak(fd)
+            while t.is_alive():
+                if fd is not None and select.select([sys.stdin], [], [], 0.05)[0]:
+                    ch = sys.stdin.read(1)
+                    if ch == " " and not held:
+                        held = True
+                        self.out("  HOLD sent: " + str(self.arm.hold()))
+                        self.out("  press 't' to release torque (the arm WILL drop), anything else to keep holding")
+                    elif ch == "t" and held:
+                        self.out("  torque OFF: " + str(self.arm.set_torque(False)))
+                else:
+                    t.join(0.05)
+        except KeyboardInterrupt:
+            self.out("  HOLD sent: " + str(self.arm.hold()))
+            held = True
+        finally:
+            if old is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        t.join(1.0)
+        m = result.get("motion", {"status": "unknown"})
+        if held:
+            m = {**m, "status": "held"}
+        return m

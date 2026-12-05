@@ -1,0 +1,176 @@
+"""ArmInterface over the elrobot-ik HTTP API, as a real arm or a simulated twin.
+
+Both plan the same way: the API's IK solve-only mode (execute=false), which also checks self- and
+table collisions at the target and along a straight joint path. RealArm then executes on the
+servos; SimArm only updates its in-memory joints. Nothing here bypasses arm/safety.py: callers go
+through SafeArm.
+
+Poses are 4x4 transforms of the tool point (tcp) in BASE. "Gripper down" = rpy(-pi/2, 0, yaw).
+"""
+from __future__ import annotations
+
+import json
+import math
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+import numpy as np
+
+from robot_pick.kin.urdf_model import make_T, rot_rpy, rpy_of
+
+
+def down(x: float, y: float, z: float, yaw: float = 0.0) -> np.ndarray:
+    """Tool pose with the gripper pointing straight down, jaws turned `yaw` about the vertical."""
+    return make_T(rot_rpy(-math.pi / 2, 0.0, yaw), [x, y, z])
+
+
+@dataclass
+class ArmState:
+    q: np.ndarray  # (8,) motor angles in rad: joints 1-7 + gripper gear
+    tcp: np.ndarray  # 4x4 tool pose in BASE
+    gripper: float  # 0 closed .. 1 open
+    torque: bool
+    calibrated: bool
+    t: float
+
+
+@dataclass
+class Plan:
+    target: np.ndarray  # 4x4 requested tool pose
+    q_start: np.ndarray  # (8,)
+    q_goal: np.ndarray  # (8,)
+    gripper: float | None
+    ok: bool
+    reason: str  # "" when ok; else the API error code/detail
+    raw: dict
+
+
+class ApiError(RuntimeError):
+    def __init__(self, status: int, body: dict):
+        self.status, self.body = status, body
+        super().__init__(f"{status} {body.get('error')}: {body.get('detail')}")
+
+
+class _Http:
+    def __init__(self, base: str, arm_id: str):
+        self.base, self.arm_id = base.rstrip("/"), arm_id
+
+    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> dict | list:
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(f"{self.base}{path}", data=data, method=method,
+                                     headers={"content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.load(e)
+            except Exception:
+                payload = {"error": "http_error", "detail": str(e)}
+            raise ApiError(e.code, payload) from None
+
+    def state(self) -> ArmState:
+        arms = self.call("GET", "/arms")
+        a = next((a for a in arms if a["id"] == self.arm_id), None)
+        if a is None:
+            raise RuntimeError(f"arm {self.arm_id} not on the station: {[x['id'] for x in arms]}")
+        if not a["calibrated"]:
+            raise RuntimeError(f"arm {self.arm_id} is not calibrated (start the station from software/station/bin/station)")
+        p, r = a["pose"]["position"], a["pose"]["rpy"]
+        return ArmState(np.array([j["angle_rad"] for j in a["joints"]]),
+                        make_T(rot_rpy(r["roll"], r["pitch"], r["yaw"]), [p["x"], p["y"], p["z"]]),
+                        a["gripper"], a["torque_enabled"], a["calibrated"], time.time())
+
+    def solve(self, T: np.ndarray, gripper: float | None, q_start: np.ndarray, execute: bool = False,
+              speed: int | None = None, accel: int | None = None) -> tuple[Plan, dict]:
+        roll, pitch, yaw = rpy_of(T[:3, :3])
+        body = {"position": dict(zip("xyz", map(float, T[:3, 3]))),
+                "orientation": {"rpy": {"roll": roll, "pitch": pitch, "yaw": yaw}}, "execute": execute}
+        if gripper is not None:
+            body["gripper"] = float(gripper)
+        if speed is not None:
+            body["speed"], body["accel"] = int(speed), int(accel or 10)
+        try:
+            r = self.call("POST", f"/arms/{self.arm_id}/move-to", body)
+        except ApiError as e:
+            if e.status in (409, 422, 500):
+                return Plan(T, q_start, q_start, gripper, False, f"{e.body.get('error')}: {e.body.get('detail')}", e.body), {}
+            raise
+        q = np.array(r["joint_angles_rad"])
+        return Plan(T, q_start, q, gripper, bool(r["reachable"]), "" if r["reachable"] else "unreachable", r), r
+
+
+class RealArm:
+    """The physical arm. Construct only via SafeArm (or tests)."""
+
+    simulated = False
+
+    def __init__(self, api_url: str, arm_id: str):
+        self.http = _Http(api_url, arm_id)
+
+    def state(self) -> ArmState:
+        return self.http.state()
+
+    def plan(self, T: np.ndarray, gripper: float | None = None) -> Plan:
+        return self.http.solve(T, gripper, self.state().q)[0]
+
+    def execute(self, plan: Plan, speed: int, accel: int = 10) -> dict:
+        """Moves the arm. Re-solves with execute=true from the live joints (the API's own path check)."""
+        _, r = self.http.solve(plan.target, plan.gripper, plan.q_start, execute=True, speed=speed, accel=accel)
+        return r.get("motion", {}) or {"status": "not_executed"}
+
+    def set_gripper(self, open_: float, speed: int = 300) -> dict:
+        return self.http.call("POST", f"/arms/{self.http.arm_id}/gripper", {"open": float(open_), "speed": speed})["motion"]
+
+    def hold(self) -> dict:
+        return self.http.call("POST", f"/arms/{self.http.arm_id}/hold", {}, timeout=5.0)
+
+    def set_torque(self, enabled: bool) -> dict:
+        return self.http.call("POST", f"/arms/{self.http.arm_id}/torque", {"enabled": bool(enabled)})
+
+
+class SimArm:
+    """A kinematic twin: plans with the real API's IK (solve-only), "moves" instantly in memory.
+
+    Starts at the real arm's joints if the API is up (start_q overrides).
+    """
+
+    simulated = True
+
+    def __init__(self, api_url: str, arm_id: str, model, start_q: np.ndarray | None = None):
+        self.http, self.model = _Http(api_url, arm_id), model
+        self.q = np.array(start_q if start_q is not None else self.http.state().q, dtype=float)
+        self.torque = True
+
+    def _gripper_fraction(self) -> float:
+        lo, hi = 0.0, 2.2026  # rev_motor_08 range (rad); gear angle 0 = open
+        return float(np.clip(1 - (self.q[7] - lo) / (hi - lo), 0, 1))
+
+    def state(self) -> ArmState:
+        return ArmState(self.q.copy(), self.model.tcp(self.q), self._gripper_fraction(), self.torque, True, time.time())
+
+    def plan(self, T: np.ndarray, gripper: float | None = None) -> Plan:
+        # The API seeds IK from the real arm's joints; the solution is still a valid one for T.
+        p, _ = self.http.solve(T, gripper, self.q.copy())
+        if gripper is None and p.ok:
+            p.q_goal[7] = self.q[7]
+        return p
+
+    def execute(self, plan: Plan, speed: int, accel: int = 10) -> dict:
+        if not plan.ok:
+            return {"status": "not_executed"}
+        self.q = plan.q_goal.copy()
+        return {"status": "reached", "duration_ms": 0, "simulated": True}
+
+    def set_gripper(self, open_: float, speed: int = 300) -> dict:
+        self.q[7] = (1 - float(open_)) * 2.2026
+        return {"status": "reached", "simulated": True}
+
+    def hold(self) -> dict:
+        return {"held": True, "simulated": True}
+
+    def set_torque(self, enabled: bool) -> dict:
+        self.torque = bool(enabled)
+        return {"torque_enabled": self.torque, "simulated": True}

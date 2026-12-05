@@ -10,7 +10,7 @@ from tests import helpers
 from tests.helpers import camera_queues, make_elrobot_bus, make_frame
 
 FRAME = make_frame(make_elrobot_bus("F1"))
-TOOL_NAMES = {"health", "list_arms", "move_to", "set_gripper", "set_torque", "list_cameras", "get_camera_image"}
+TOOL_NAMES = {"health", "list_arms", "move_to", "set_gripper", "set_torque", "hold", "list_cameras", "get_camera_image"}
 DOWN = {"rpy": {"roll": -1.5708, "pitch": 0, "yaw": 0}}
 
 

@@ -138,6 +138,50 @@ a browser page I haven't read further. **Needed from the team:**
    are visible at the bottom of both views. Camera pose in BASE = tool pose (`GET /arms`) · T_tool_cam
    (hand-eye calibration, P3).
 
+## P1: arm I/O + safety (code done; real-arm acceptance waiting on the team)
+
+**Works (simulated and read-only):**
+- `kin/urdf_model.py`: numpy FK from the arm API's model URDF, in BASE. It matches the API's tool pose
+  for the live joints to **0.000 mm**.
+- `arm/driver.py`: `RealArm` (HTTP to elrobot-ik) and `SimArm` (twin: same IK solve-only, moves in
+  memory), behind one interface.
+- `arm/safety.py` `SafeArm`: the only path to motion. It checks, in order:
+  - the workspace box,
+  - the API's IK and collision verdict,
+  - joint limits minus 5°,
+  - table clearance of the tool and every link along the path (our FK),
+  - a per-move joint change ≤ 120°.
+
+  It caps speed at 20 % (300 steps/s). Real moves need `--real` plus typing `go`. During a real move,
+  SPACE or Ctrl+C sends **hold**; then `t` releases torque (the arm drops).
+- **arm API extended:** `POST /api/v1/arms/{id}/hold` (also the MCP tool `hold`) writes every servo's
+  present position as its goal, with torque left on. Before this, the only stop was torque off, because
+  a newer command only stops the API *watching* a move: the servos keep driving to their last goals.
+  2 new tests; the elrobot-ik suite is 134 passed, 1 failing (it fails without this change too:
+  `test_new_execute_stops_the_running_motion_and_runs_instead`).
+- CLI commands:
+  - `arm-status`: joints, tool pose, warnings.
+  - `arm-twin`: live STL meshes in Rerun.
+  - `arm-goto <pose>`: simulated unless `--real`.
+  - `arm-gripper`.
+  - `arm-hold`.
+- Tests: 28 passing, including 11 safety-rule tests on a fake arm.
+
+**Findings:**
+- **Reach:** with the gripper vertical, the tool reaches only z ≤ ~0.10 m (x 0.10–0.16). Above that is
+  unreachable, also tilted ±20/40°. The named poses were lowered to fit: `home` (16, 0, 6) cm,
+  `above_table` (16, 0, 10) cm, `view` (12, 0, 10) cm.
+- **The arm's state on 2026-12-05 ~18:00:**
+  - torque **off**,
+  - tool reading **14 cm below the table**,
+  - joint 2 at −93.1°, past its −92.4° limit.
+
+  The API refuses every path from there (collision), and the safety layer reports it. **The arm has to
+  be put into a normal upright pose by hand before any real move.**
+
+**Acceptance (P1):** move the real arm slowly between home, view and above_table, with the twin following
+and the E-stop working. **Not run yet:** it needs the arm repositioned and the team's go-ahead.
+
 ## P2: cameras → depth → point cloud: done on real hardware (2026-12-05)
 
 **Real-camera results**
