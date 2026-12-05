@@ -41,6 +41,9 @@ listens on 127.0.0.1 only and runs one tool at a time.
 - `POST /tools/<name>` runs a tool; the body is its JSON arguments.
 - `GET /objects` returns the object memory.
 - `GET /frame.jpg` returns the last labelled camera frame.
+- `POST /rerun` opens the Rerun 3D viewer on the computer running the server, or reuses an open one.
+  It shows the table, the last and every later observation (point cloud, objects), and the arm
+  twin following the real arm.
 - `GET /depth.jpg` returns the last depth map in colour (near red, far blue, no depth black).
 - `GET /anaglyph.jpg` returns the last rectified pair overlaid: left in blue, right in red.
 
@@ -66,6 +69,7 @@ The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
   runs it.
 - A form for every tool that `GET /tools` lists, built from its input schema, so new tools appear
   without frontend changes. A list field takes comma-separated values.
+- **Open Rerun** in the header: the Rerun viewer opens on the computer running `robot-pick serve`.
 - The call log, with each full JSON result.
 
 `robot-pick serve` must be running; the API address can be changed in the header (default

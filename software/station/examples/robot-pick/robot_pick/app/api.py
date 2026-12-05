@@ -4,6 +4,7 @@
   GET  /status        mode (real or simulated), detector, what the jaws hold, the last frame
   GET  /tools         the tool list: names, descriptions, JSON input schemas
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
+  POST /rerun         open the Rerun 3D viewer on this computer: point cloud, objects, live arm twin
   GET  /objects       the object memory (same as find_objects with query "")
   GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
   GET  /depth.jpg     the last depth map in colour (near red, far blue, no depth black)
@@ -117,6 +118,16 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
             if not self._cors_ok():
                 return
             path = self.path.split("?", 1)[0]
+            if path == "/rerun":
+                print("\n[api] open Rerun")
+                with lock:
+                    try:
+                        result = tools.launch_rerun()
+                    except Exception as e:
+                        result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                print(f"[api] rerun -> {result}")
+                self._json(200, result)
+                return
             if not path.startswith("/tools/"):
                 self._json(404, {"ok": False, "error": f"no {path}; see GET /"})
                 return

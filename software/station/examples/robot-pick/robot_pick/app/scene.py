@@ -66,6 +66,7 @@ class Scene:
             self.server = LatestImageServer(LIVE_PORT, title="robot_pick: observe")
             print(f"last observation, annotated: http://localhost:{LIVE_PORT}")
         self.rerun = rerun
+        self.last_log = None
         if rerun:
             from robot_pick.app import viz
 
@@ -170,6 +171,7 @@ class Scene:
         cv2.imwrite(str(stereo_img), cv2.resize(anaglyph(L, R), None, **half))
         if self.server:
             self.server.update(both)
+        self.last_log = (L, depth, K, T_bc, pairs)  # for a Rerun viewer opened later
         if self.rerun:
             self._log_rerun(L, depth, K, T_bc, pairs)
         return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,

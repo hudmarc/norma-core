@@ -145,6 +145,42 @@ class RobotTools:
             self._db = ObjectDB()
         return self._db
 
+    def launch_rerun(self) -> dict:
+        """Open the Rerun viewer on this computer (or reuse an open one) and fill it: table, reach, the last
+        observation, every later one, and the arm twin following the real arm. Not an agent tool."""
+        import threading
+
+        from robot_pick.app import viz
+
+        was_open = viz._viewer_running()
+        viz.init(self.cfg["viz"]["rerun_app_id"], spawn=True, save=None)
+        viz.hello()
+        scene = self.scene
+        scene.rerun = True
+        if scene.last_log is not None:
+            scene._log_rerun(*scene.last_log)
+        if getattr(self, "_twin_thread", None) is None or not self._twin_thread.is_alive():
+            from robot_pick.kin.urdf_model import RobotModel
+
+            api = self.cfg["arm_api"]["url"].replace("localhost", "127.0.0.1")
+            base = api.rsplit("/api/", 1)[0]
+            twin = viz.ArmTwin(RobotModel.from_api(base), base)
+
+            def follow():
+                while True:
+                    try:
+                        s = scene.arm.state()
+                        twin.log(s.q, f"z {s.tcp[2, 3] * 100:.1f} cm")
+                    except Exception:
+                        pass  # arm API briefly away: keep trying
+                    time.sleep(0.1)
+
+            self._twin_thread = threading.Thread(target=follow, daemon=True, name="rerun-arm-twin")
+            self._twin_thread.start()
+        return {"ok": True, "viewer": "already open" if was_open else "opened",
+                "observation_logged": scene.last_log is not None, "arm_twin": True,
+                "note": "the viewer runs on the computer that runs robot-pick serve"}
+
     def close(self) -> None:
         if self._scene is not None:
             self._scene.close()

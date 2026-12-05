@@ -143,3 +143,24 @@ def test_api_refuses_foreign_web_pages(tools):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_api_rerun_launch_is_local_only(tools, monkeypatch):
+    from robot_pick.app.api import make_server
+
+    opened = []
+    monkeypatch.setattr(tools, "launch_rerun", lambda: opened.append(1) or {"ok": True, "viewer": "opened"})
+    httpd = make_server(tools, 0)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(f"{base}/rerun", data=b"{}", method="POST",
+                                     headers={"Origin": "http://localhost:5173", "content-type": "application/json"})
+        assert json.load(urllib.request.urlopen(req))["viewer"] == "opened" and opened == [1]
+        bad = urllib.request.Request(f"{base}/rerun", data=b"{}", method="POST", headers={"Origin": "https://evil.example"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(bad)
+        assert e.value.code == 403 and opened == [1]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
