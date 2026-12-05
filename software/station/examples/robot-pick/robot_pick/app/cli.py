@@ -184,6 +184,56 @@ def _arm(cfg: dict, args) -> int:
     return 0 if r.get("ok") else 1
 
 
+def _hand_eye(cfg: dict, args) -> int:
+    from robot_pick.perception import hand_eye as he
+    from robot_pick.perception.stereo_calib import Rectifier
+
+    rect = Rectifier.load()
+    if args.cmd == "hand-eye-solve":
+        samples = he.load_samples()
+        res = he.solve(samples, rect.K, args.square_mm)
+        he.save(res)
+        print(json.dumps({k: v for k, v in res.items() if not k.startswith("T_")}, indent=2))
+        print(f"saved {he.HAND_EYE_FILE}")
+        return 0
+    from robot_pick.arm.driver import RealArm, down
+    from robot_pick.arm.safety import SafeArm
+    from robot_pick.kin.urdf_model import RobotModel
+    from robot_pick.perception.camera import StereoCamera
+    from robot_pick.perception.stereo_calib import find_corners
+
+    api, arm_id = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1"), cfg["arm_api"]["arm_id"]
+    model = RobotModel.from_api(api.rsplit("/api/", 1)[0])
+    arm = RealArm(api, arm_id)
+    safe = SafeArm(arm, model, cfg, real=True)
+    if args.fresh:
+        for f in he.SAMPLES_DIR.glob("*"):
+            f.unlink()
+    cam = StereoCamera.from_config(cfg)
+    try:
+        name, T0 = he.capture_poses()[0]
+        r = safe.move_to(T0, label="hand-eye centre (check the board is in view)")
+        if not r.get("ok"):
+            print(f"stopped: {r.get('status')}")
+            return 1
+        time.sleep(0.8)
+        L, _ = rect.rectify(*cam.read()[:2])
+        if find_corners(L) is None:
+            import cv2
+
+            path = he.ROOT / "calib" / "hand_eye_view.jpg"
+            cv2.imwrite(str(path), L)
+            print(f"The board is NOT fully visible in the left camera from here. See {path}:")
+            print("move the board so all of it shows (the arm stays put), then run this command again.")
+            return 1
+        n = he.capture(safe, cam, rect)
+        print(f"{n} samples in {he.SAMPLES_DIR}. Next: hand-eye-solve --square-mm <size>")
+        r = safe.move_to(down(*cfg["poses"]["home"][:3], cfg["poses"]["home"][3]), label="back home")
+    finally:
+        cam.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="robot_pick", description="Language-driven zero-shot pick with the ElRobot.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -215,10 +265,17 @@ def main(argv: list[str] | None = None) -> int:
     gr.add_argument("open", type=float)
     gr.add_argument("--real", action="store_true")
     sub.add_parser("arm-hold", help="emergency stop: every servo holds where it is (torque stays on)")
+    he = sub.add_parser("hand-eye-capture", help="REAL arm visits ~12 poses over the board on the table; saves samples")
+    he.add_argument("--real", action="store_true", required=True, help="required: this moves the real arm")
+    he.add_argument("--fresh", action="store_true", help="delete earlier samples first")
+    hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> calib/hand_eye.npz")
+    hs.add_argument("--square-mm", type=float, required=True)
     args = ap.parse_args(argv)
     cfg = load_config()
     if args.cmd.startswith("arm-"):
         return _arm(cfg, args)
+    if args.cmd.startswith("hand-eye-"):
+        return _hand_eye(cfg, args)
 
     if args.cmd == "calib-board":
         from robot_pick.perception.stereo_calib import write_board

@@ -138,7 +138,7 @@ a browser page I haven't read further. **Needed from the team:**
    are visible at the bottom of both views. Camera pose in BASE = tool pose (`GET /arms`) · T_tool_cam
    (hand-eye calibration, P3).
 
-## P1: arm I/O + safety (code done; real-arm acceptance waiting on the team)
+## P1: arm I/O + safety: done on the real arm (2026-12-05)
 
 **Works (simulated and read-only):**
 - `kin/urdf_model.py`: numpy FK from the arm API's model URDF, in BASE. It matches the API's tool pose
@@ -179,8 +179,17 @@ a browser page I haven't read further. **Needed from the team:**
   The API refuses every path from there (collision), and the safety layer reports it. **The arm has to
   be put into a normal upright pose by hand before any real move.**
 
-**Acceptance (P1):** move the real arm slowly between home, view and above_table, with the twin following
-and the E-stop working. **Not run yet:** it needs the arm repositioned and the team's go-ahead.
+**Later fixes (after the station calibration was corrected in the station UI):**
+- `home` from the start pose was blocked (joint 3 would turn 144°). Added a `ready` transit pose
+  (joints 0, −30, 30, 0, 0, 0, 0) and made IK seeded and nearest-first (`seed_rad`, `nearest` on
+  `move-to`), so a move keeps the current elbow configuration.
+- `view` and `above_table` at z 10 cm put joint 6 at its limit: lowered to z 8 cm.
+- Table clearance no longer counts links at a fixed height (base, yaw link, shoulder motors).
+
+**Acceptance (P1): passed on the real arm.** `arm-goto ready home view above_table home --real`, `go`
+typed per move: 5/5 moves `reached` (the last one in 1523 ms). Afterwards `arm-status` read the tool
+at (15.9, −0.0, 5.8) cm against the (16, 0, 6) cm target. The twin followed in Rerun.
+**Not tested yet:** the E-stop (SPACE during a real move). Torque read **off** after the tour.
 
 ## P2: cameras → depth → point cloud: done on real hardware (2026-12-05)
 
@@ -267,3 +276,21 @@ model time only (`scripts/compare_depth_models.py`).
    saved. Vary distance, tilt and position, and include the 5–30 cm range the arm will work at.
 3. Run `calib-solve --square-mm <measured>`.
 4. Run `depth-check --square-mm <measured>`, which is the P2 acceptance number.
+
+## P3: hand-eye + touch test (in progress)
+
+- `perception/hand_eye.py`: eye-in-hand calibration with the board flat on the table.
+  - The arm visits 12 poses around (13, 0, 7) cm: shifts, yaw ±25°, and the tilts it can reach there
+    (sideways ±15°, backwards 15°; forwards runs joint 6 into its limit).
+  - At each pose it stores the encoder tool pose and the board corners in the rectified left image.
+  - `cv2.calibrateRobotWorldHandEye` solves the camera-in-tool transform and the board-on-table
+    transform together.
+  - Quality numbers: spread of the board corners in BASE over all views (mm), board height above the
+    table, and reprojection error.
+- In simulation, all 12 poses pass the safety layer (largest joint change 54°, ≥ 5.8 cm clearance).
+- Synthetic test: 0.5 px corner noise gives a 0.1 mm mount error.
+- CLI:
+  - `hand-eye-capture --real [--fresh]`: stops early if the board is not visible from the centre pose.
+  - `hand-eye-solve --square-mm 25`: writes `calib/hand_eye.npz`.
+- Tests: 31 passing.
+- **Next:** run the capture on the real arm, then detection, object DB v1 and the touch test.

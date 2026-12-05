@@ -4,3 +4,5 @@ __pycache__/
 *.rrd
 models/
 calib/pairs/
+calib/hand_eye_samples/
+calib/hand_eye_view.jpg
