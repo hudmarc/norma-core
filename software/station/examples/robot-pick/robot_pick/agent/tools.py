@@ -115,6 +115,8 @@ class RobotTools:
         self.plans: dict[str, _Plan] = {}
         self.held: dict | None = None  # what the jaws hold and where it was picked: for put_down
         self.last_frame: str | None = None
+        self.last_depth: str | None = None  # colour depth map of the last look
+        self.last_anaglyph: str | None = None  # left (blue) + right (red) of the last look
 
     # -- plumbing ------------------------------------------------------------------------------
 
@@ -206,6 +208,7 @@ class RobotTools:
 
         print_observation(r)
         self.last_frame = str(r["frame"])
+        self.last_depth, self.last_anaglyph = str(r["depth_image"]), str(r["anaglyph_image"])
         now = time.time()
         after = {o["id"]: o for o in self.db.list(include_gone=True)}
         seen = sorted({oid for oid, _ in r["objects"]})

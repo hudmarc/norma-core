@@ -6,6 +6,8 @@
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
   GET  /objects       the object memory (same as find_objects with query "")
   GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
+  GET  /depth.jpg     the last depth map in colour (near red, far blue, no depth black)
+  GET  /anaglyph.jpg  the last rectified pair overlaid: left in blue, right in red
 
 Only 127.0.0.1. Browsers may call it only from a page served by this machine (localhost / 127.0.0.1 /
 [::1], any port: the station viewer's Robot Pick page); any other web page gets 403, so a site open in
@@ -23,6 +25,12 @@ from robot_pick.agent.tools import TOOL_SPECS
 
 HELP = __doc__
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+DATA = Path(__file__).resolve().parents[2] / "data"
+IMAGES = {  # path -> (RobotTools attribute with the latest file, file from an earlier run)
+    "/frame.jpg": ("last_frame", "observe_last.jpg"),
+    "/depth.jpg": ("last_depth", "depth_last.jpg"),
+    "/anaglyph.jpg": ("last_anaglyph", "anaglyph_last.jpg"),
+}
 
 
 def origin_allowed(origin: str | None) -> bool:
@@ -95,12 +103,13 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
             elif path == "/objects":
                 with lock:
                     self._json(200, tools.call("find_objects", {"query": ""}))
-            elif path == "/frame.jpg":
-                f = tools.last_frame or str(Path(__file__).resolve().parents[2] / "data" / "observe_last.jpg")
+            elif path in IMAGES:
+                attr, fallback = IMAGES[path]
+                f = getattr(tools, attr, None) or str(DATA / fallback)
                 if Path(f).exists():
                     self._send(200, Path(f).read_bytes(), "image/jpeg")
                 else:
-                    self._json(404, {"ok": False, "error": "no frame yet: POST /tools/refresh_view"})
+                    self._json(404, {"ok": False, "error": "no picture yet: POST /tools/refresh_view"})
             else:
                 self._json(404, {"ok": False, "error": f"no {path}; see GET /"})
 

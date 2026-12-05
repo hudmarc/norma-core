@@ -41,6 +41,8 @@ listens on 127.0.0.1 only and runs one tool at a time.
 - `POST /tools/<name>` runs a tool; the body is its JSON arguments.
 - `GET /objects` returns the object memory.
 - `GET /frame.jpg` returns the last labelled camera frame.
+- `GET /depth.jpg` returns the last depth map in colour (near red, far blue, no depth black).
+- `GET /anaglyph.jpg` returns the last rectified pair overlaid: left in blue, right in red.
 
 ```
 curl -X POST http://127.0.0.1:8030/tools/refresh_view -d '{"look_for": ["red ball"]}'
@@ -58,6 +60,8 @@ The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
 - Header: whether motion is real or simulated, the detector, what the jaws hold, and when a call is
   waiting for `go` in the terminal.
 - The last labelled frame from both cameras, with a **Look again** button (`refresh_view`).
+- The depth map and the stereo overlay of the same look. In the overlay, sideways gaps between blue
+  and red show distance (wider = nearer); vertical gaps mean the stereo calibration is off.
 - The objects in memory. **Plan grasp** on a row runs `plan_grasp`; when a plan is ready, **Execute**
   runs it.
 - A form for every tool that `GET /tools` lists, built from its input schema, so new tools appear

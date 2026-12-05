@@ -161,13 +161,21 @@ class Scene:
         frame = frame_dir / f"observe_{stamp}.jpg"
         cv2.imwrite(str(frame), both)
         cv2.imwrite(str(ROOT / "data" / "observe_last.jpg"), both)
+        from robot_pick.perception.views import anaglyph, depth_colour
+
+        half = dict(fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        depth_img = ROOT / "data" / "depth_last.jpg"  # latest only: these are for looking, not keeping
+        stereo_img = ROOT / "data" / "anaglyph_last.jpg"
+        cv2.imwrite(str(depth_img), cv2.resize(depth_colour(depth), None, **half))
+        cv2.imwrite(str(stereo_img), cv2.resize(anaglyph(L, R), None, **half))
         if self.server:
             self.server.update(both)
         if self.rerun:
             self._log_rerun(L, depth, K, T_bc, pairs)
         return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,
                 "detections": [(cam, d, o) for (cam, d), o in zip(dets, det_obj)], "cameras": cams,
-                "near": near, "min_score": min_score, "frame": frame,
+                "near": near, "min_score": min_score, "frame": frame, "depth_image": depth_img,
+                "anaglyph_image": stereo_img,
                 "objects": pairs, "footprint": table_footprint(T_bc, K, depth.shape), "moved_m": moved,
                 "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000, **{f"detect_{c}": v for c, v in det_ms.items()}}}
 

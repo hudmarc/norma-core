@@ -130,3 +130,19 @@ def test_end_to_end_depth_on_synthetic_pair(synthetic, dist):
     print(dist, res)
     assert res is not None and res["corners"] > 40
     assert abs(res["median_err_mm"]) < 15  # plan: < 15 mm after filtering
+
+
+def test_debug_views_depth_colours_and_anaglyph_channels():
+    from robot_pick.perception.views import anaglyph, depth_colour
+
+    d = np.full((100, 200), np.nan)
+    d[:, :100] = 0.10  # near half
+    d[:, 100:180] = 0.30  # far half; the last 20 columns have no depth
+    img = depth_colour(d)
+    near, far, none = img[50, 50], img[50, 150], img[50, 190]
+    assert near[2] > near[0] and far[0] > far[2]  # near is red, far is blue (BGR)
+    assert not none.any()  # no depth: black
+    L = np.zeros((10, 10, 3), np.uint8); L[:, :5] = 255
+    R = np.zeros((10, 10, 3), np.uint8); R[:, 5:] = 255
+    a = anaglyph(L, R)
+    assert tuple(a[0, 0]) == (255, 0, 0) and tuple(a[0, 9]) == (0, 0, 255)  # left blue, right red
