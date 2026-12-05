@@ -8,7 +8,7 @@ import pytest
 from robot_pick.arm.driver import down
 from robot_pick.kin.urdf_model import make_T, rot_rpy
 from robot_pick.perception.detect import Box2D
-from robot_pick.perception.objects import localize, project, should_be_visible, table_footprint
+from robot_pick.perception.objects import localize, merge_views, project, should_be_visible, table_footprint
 
 W, H = 960, 540
 K = np.array([[379.0, 0, 480], [0, 379.0, 270], [0, 0, 1]])  # the real rectified K at half size
@@ -27,11 +27,15 @@ def _aabb_hit(o, d, lo, hi):
     return np.where((tmax >= tmin) & (tmax > 0), np.maximum(tmin, 0), np.inf)
 
 
-def render(cube=CUBE, jaws=True):
+BASELINE = 0.0697
+T_BC_RIGHT = T_BC @ make_T(np.eye(3), [BASELINE, 0, 0])  # rectified right camera: +baseline along x
+
+
+def render(cube=CUBE, jaws=True, T=T_BC):
     """Depth along the camera z (m) and a BGR image: grey table, red cube, dark jaws."""
     v, u = np.mgrid[0:H, 0:W]
     rays_c = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)], -1)
-    R, o = T_BC[:3, :3], T_BC[:3, 3]
+    R, o = T[:3, :3], T[:3, 3]
     d = rays_c @ R.T
     t_table = np.where(d[..., 2] < 0, -o[2] / d[..., 2], np.inf)
     lo, size = cube
@@ -46,11 +50,11 @@ def render(cube=CUBE, jaws=True):
     return t, img  # t is the ray length with z_cam = 1, i.e. the camera-z depth
 
 
-def _box_of(cube=CUBE, pad=8):
+def _box_of(cube=CUBE, pad=8, T=T_BC):
     lo, size = cube
     corners = np.array([[x, y, z] for x in (lo[0], lo[0] + size[0]) for y in (lo[1], lo[1] + size[1])
                         for z in (lo[2], lo[2] + size[2])])
-    px = np.array([project(c, T_BC, K)[0] for c in corners])
+    px = np.array([project(c, T, K)[0] for c in corners])
     return (*(px.min(0) - pad), *(px.max(0) + pad))
 
 
@@ -116,3 +120,45 @@ def test_footprint_long_axis_and_size():
     length, width, ang = footprint(pts @ R.T + [0.12, 0.03])
     assert abs(length - 0.06) < 0.004 and abs(width - 0.02) < 0.002
     assert abs(math.remainder(ang - a, math.pi)) < math.radians(2)
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (-0.03, 0.0), (0.02, -0.03)])
+def test_right_camera_box_locates_the_same_object(shift):
+    """A box found in the right image, localized through the left depth map, lands on the same cube."""
+    cube = (CUBE[0] + np.array([*shift, 0.0]), CUBE[1])
+    depth, img = render(cube)
+    box_r = _box_of(cube, T=T_BC_RIGHT)
+    box_l = _box_of(cube)
+    assert abs(box_r[0] - box_l[0]) > 20  # the views really differ: the cube sits elsewhere in the right image
+    o = localize(Box2D("cube", 0.8, box_r), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01, camera="R",
+                 baseline_m=BASELINE)
+    assert o is not None and o.cameras == "R"
+    centre = cube[0][:2] + cube[1][:2] / 2
+    assert np.linalg.norm(o.centroid[:2] - centre) < 0.0035
+    assert abs(o.top_z - 0.03) < 0.002 and o.colour == "red"
+    # the left image's box, read as if it came from the right camera, is in the wrong place
+    wrong = localize(Box2D("cube", 0.8, box_l), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01, camera="R",
+                     baseline_m=BASELINE)
+    assert wrong is None or np.linalg.norm(wrong.centroid[:2] - centre) > 0.01 or wrong.n_points < o.n_points / 2
+
+
+def test_both_cameras_merge_into_one_object():
+    depth, img = render()
+    kw = dict(max_z=TOOL[2, 3] - 0.01, baseline_m=BASELINE)
+    left = localize(Box2D("cube", 0.6, _box_of()), img, depth, K, T_BC, camera="L", **kw)
+    right = localize(Box2D("cube", 0.9, _box_of(T=T_BC_RIGHT)), img, depth, K, T_BC, camera="R", **kw)
+    other = localize(Box2D("cube", 0.5, _box_of()), img, depth, K, T_BC, camera="L", **kw)
+    other = type(other)(**{**other.__dict__, "label": "ball"})  # a different label is never merged
+    merged, where = merge_views([left, right, other])
+    assert len(merged) == 2 and where == [0, 0, 1]
+    assert merged[0].cameras == "LR" and merged[0].score == 0.9
+    assert merged[1].cameras == "L"
+
+
+def test_right_only_object_is_kept():
+    """Seen only by the right camera (the left one's detector missed it): still an object."""
+    depth, img = render()
+    right = localize(Box2D("cube", 0.7, _box_of(T=T_BC_RIGHT)), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01,
+                     camera="R", baseline_m=BASELINE)
+    merged, where = merge_views([right])
+    assert len(merged) == 1 and where == [0] and merged[0].cameras == "R"

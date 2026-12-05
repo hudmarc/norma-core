@@ -433,3 +433,18 @@ Tests: 73 passing.
   - Results go to `data/picks.csv`. Refused if wider than the jaws open, or flatter than 6 mm.
 
 Tests: 80 passing (grasp turn/height/opening/holding, footprint axis).
+
+**Both cameras are searched (2026-12-05).** Until now only the rectified left image went to the
+detector; the right image was used only for depth. Now (`detect.cameras: [left, right]`, any backend):
+- The detector runs on both rectified images.
+- A right-image box is localized through the one depth map: the left pixels whose point lands in the
+  box in the right image (same row, u_right = u_left − fx·B/depth).
+- `merge_views`: same label within 3 cm = one object. It keeps the geometry with more 3D points, the
+  higher score, and which cameras saw it (`L`, `R`, `LR`). Only merged objects go to the DB.
+- The live view (:8073) and `data/observe_last.jpg` show left and right side by side.
+- Cost: detection runs twice. Grounding DINO goes from ~25 s to ~50 s per observation on the Intel Mac;
+  YOLO-World ~1 s. `cameras: [left]` restores the old behaviour.
+- The touch test only hovers above the object (it checks localization, never closes the jaws);
+  `pick` is the command that grasps.
+
+Tests: 85 passing (right-camera box on the ray-cast scene, merge of both views, right-only objects).

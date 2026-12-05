@@ -61,6 +61,8 @@ detect:                               # zero-shot detection from text: perceptio
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
   backend: grounding_dino
   prompts: [strawberry, cube, ball, cup, toy]   # always looked for, plus the query's own words
+  cameras: [left, right]              # detect in both rectified images and merge the objects (3D from the one
+                                      # depth map); [left] halves the detection time
   min_score: 0.1                      # drop boxes below this
   max_box_frac: 0.4                   # and boxes over 40 % of the image (whole-scene boxes)
   yolo_world:

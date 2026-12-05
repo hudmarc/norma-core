@@ -81,7 +81,8 @@ class Scene:
         import cv2
 
         from robot_pick.perception.detect import nms
-        from robot_pick.perception.objects import annotate, draw_reach, localize, should_be_visible, table_footprint
+        from robot_pick.perception.objects import (annotate, draw_reach, localize, merge_views, should_be_visible,
+                                                   table_footprint)
 
         time.sleep(settle_s)
         for _ in range(3):  # drop frames buffered while the arm was moving
@@ -92,32 +93,54 @@ class Scene:
         moved = np.linalg.norm(s1.tcp[:3, 3] - s0.tcp[:3, 3])
         t0 = time.perf_counter()
         L, depth, K = self.depth.compute(a, b)
+        R = self.depth.last_right
         t1 = time.perf_counter()
-        dets = nms(self.detector.detect(L, prompts))
-        t2 = time.perf_counter()
+        images = {"L": L, "R": R}
+        cams = [c[0].upper() for c in self.cfg["detect"].get("cameras", ["left", "right"])]
         min_score = self.cfg["detect"].get("min_score", 0.1)
         max_frac = self.cfg["detect"].get("max_box_frac", 0.4)  # Grounding DINO sometimes boxes the whole scene
         area = L.shape[0] * L.shape[1]
-        dets = [d for d in dets if d.score >= min_score
-                and (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]) <= max_frac * area]
+        dets: list[tuple[str, object]] = []  # (camera, Box2D)
+        det_ms = {}
+        for cam in cams:
+            td = time.perf_counter()
+            found = nms(self.detector.detect(images[cam], prompts))
+            det_ms[cam] = (time.perf_counter() - td) * 1000
+            dets += [(cam, d) for d in found if d.score >= min_score
+                     and (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]) <= max_frac * area]
+        t2 = time.perf_counter()
         max_z = s0.tcp[2, 3] - 0.01  # below the jaw tips: the jaws hang into the view
         if self.self_mask is not None and abs(s0.gripper - self.mask_gripper) > 0.15:
             print(f"  note: gripper at {s0.gripper:.2f}, the self mask was made at {self.mask_gripper:.2f}: "
                   "the jaws may be outside the mask")
-        located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask) for d in dets]
-        obs = [o for o in located if o is not None]
-        ids = iter(self.db.record(obs, should_see=lambda p: should_be_visible(p, T_bc, K, depth), camera=T_bc))
-        pairs = [(next(ids), o) if o is not None else (None, None) for o in located]
-        img = annotate(L, dets, pairs)
-        draw_reach(img, T_bc, K, *self.cfg["touch"]["reach_r_m"])
-        cv2.imwrite(str(ROOT / "data" / "observe_last.jpg"), img)
+        located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask, camera=cam,
+                            baseline_m=self.depth.rect.baseline_m) for cam, d in dets]
+        idx = [i for i, o in enumerate(located) if o is not None]
+        merged, where = merge_views([located[i] for i in idx])
+        ids = self.db.record(merged, should_see=lambda p: should_be_visible(p, T_bc, K, depth), camera=T_bc)
+        det_obj = [None] * len(dets)  # per detection: (db id, merged object) or None
+        for k, i in enumerate(idx):
+            det_obj[i] = (ids[where[k]], merged[where[k]])
+        pairs = list(zip(ids, merged))
+        views = []
+        for cam in ("L", "R"):
+            sel = [i for i, (c, _) in enumerate(dets) if c == cam]
+            img = annotate(images[cam], [dets[i][1] for i in sel], [det_obj[i] or (None, None) for i in sel])
+            if cam == "L":
+                draw_reach(img, T_bc, K, *self.cfg["touch"]["reach_r_m"])
+            cv2.putText(img, "LEFT" if cam == "L" else "RIGHT" + ("" if "R" in cams else " (not searched)"),
+                        (30, img.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 5)
+            views.append(cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+        both = np.hstack(views)
+        cv2.imwrite(str(ROOT / "data" / "observe_last.jpg"), both)
         if self.server:
-            self.server.update(img)
+            self.server.update(both)
         if self.rerun:
             self._log_rerun(L, depth, K, T_bc, pairs)
-        return {"image": L, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp, "detections": dets,
+        return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,
+                "detections": [(cam, d, o) for (cam, d), o in zip(dets, det_obj)], "cameras": cams,
                 "objects": pairs, "footprint": table_footprint(T_bc, K, depth.shape), "moved_m": moved,
-                "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000}}
+                "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000, **{f"detect_{c}": v for c, v in det_ms.items()}}}
 
     def _log_rerun(self, L, depth, K, T_bc, pairs) -> None:
         import cv2
@@ -142,18 +165,20 @@ class Scene:
 
 def print_observation(r: dict) -> None:
     fp = r["footprint"] * 100
+    per_cam = ", ".join(f"{c} {r['ms'][f'detect_{c}']:.0f}" for c in r["cameras"])
     print(f"camera sees the table between ({', '.join(f'({x:.0f}, {y:.0f})' for x, y in fp)}) cm   "
-          f"depth {r['ms']['depth']:.0f} ms, detect {r['ms']['detect']:.0f} ms")
+          f"depth {r['ms']['depth']:.0f} ms, detect {r['ms']['detect']:.0f} ms ({per_cam})")
     if r["moved_m"] > 0.002:
         print(f"  WARNING: the arm moved {r['moved_m'] * 1000:.0f} mm during the capture")
-    if not r["detections"]:
-        print("  nothing detected")
-    for d, (oid, o) in zip(r["detections"], r["objects"]):
+    n = {c: sum(1 for cam, _, _ in r["detections"] if cam == c) for c in r["cameras"]}
+    print("  detections: " + ", ".join(f"{'left' if c == 'L' else 'right'} {n[c]}" for c in r["cameras"])
+          + f" -> {len(r['objects'])} objects after merging")
+    for oid, o in r["objects"]:
+        print(f"  #{oid:<3d} {o.describe()}")
+    for cam, d, o in r["detections"]:
         if o is None:
-            print(f"  {d.label:18s} {d.score:4.2f}  box {[int(v) for v in d.box]}: no 3D points above the table "
-                  "(flat, on the jaws, or out of depth range), not stored")
-        else:
-            print(f"  #{oid:<3d} {o.describe()}")
+            print(f"  ({'left' if cam == 'L' else 'right'}) {d.label} {d.score:.2f} box {[int(v) for v in d.box]}: "
+                  "no 3D points above the table (flat, on the jaws, or no depth there), not stored")
 
 
 def _prompts(cfg: dict, extra: list[str] | None) -> list[str]:

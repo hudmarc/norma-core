@@ -26,6 +26,7 @@ class StereoDepth:
         t2 = time.perf_counter()
         depth = depth_from_disparity(disp, self.rect.K[0, 0], self.rect.baseline_m)
         self.timings = {"rectify_ms": (t1 - t0) * 1000, "model_ms": (t2 - t1) * 1000}
+        self.last_right = R  # rectified right image: same K, camera at +baseline along x of the left one
         return L, depth, self.rect.K
 
 

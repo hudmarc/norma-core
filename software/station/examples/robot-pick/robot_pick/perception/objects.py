@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -41,6 +41,7 @@ class ObjectObs:
     t: float = field(default_factory=time.time)
     points: np.ndarray | None = None  # (N,3) BASE, subsampled, for the viewer
     table_z: float = 0.0  # local table height under it (m, BASE)
+    cameras: str = "L"  # which cameras' detections it came from: "L", "R" or "LR"
 
     def hover(self, clearance: float = 0.02) -> np.ndarray:
         """Tool point `clearance` above the object's top, over its centroid."""
@@ -50,26 +51,52 @@ class ObjectObs:
         c = self.centroid * 100
         l, w, h = (v * 100 for v in self.size)
         return (f"{self.label:18s} {self.score:4.2f}  at ({c[0]:5.1f}, {c[1]:5.1f}) cm  top {self.top_z * 100:4.1f} cm  "
-                f"size {l:.1f} x {w:.1f} x {h:.1f} cm  colour {self.colour or '-':6s} ({self.n_points} pts)")
+                f"size {l:.1f} x {w:.1f} x {h:.1f} cm  colour {self.colour or '-':6s} cameras {self.cameras:2s} "
+                f"({self.n_points} pts)")
 
 
 def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, T_base_cam: np.ndarray, *,
              table_z: float = 0.0, min_height: float = 0.005, max_z: float = 0.25, shrink: float = 0.1,
-             stride: int = 2, min_points: int = 30, ignore: np.ndarray | None = None) -> ObjectObs | None:
-    """ignore: (H, W) bool, pixels never to use (the self mask: jaws and other parts of the gripper).
+             stride: int = 2, min_points: int = 30, ignore: np.ndarray | None = None,
+             camera: str = "L", baseline_m: float | None = None) -> ObjectObs | None:
+    """det: a box in the rectified LEFT image (camera "L") or the rectified RIGHT image (camera "R").
+    All 3D comes from the one depth map, in left pixels: for a right-image box, the left pixels used are
+    those whose point projects into the box in the right image (same row, u_right = u_left - disparity,
+    disparity = fx * baseline / depth). img_bgr, depth, ignore and T_base_cam are always the left ones.
+    ignore: (H, W) bool, left pixels never to use (the self mask: jaws and other parts of the gripper).
     Heights are measured from the local table: the median height of a ring of pixels around the box
     (the stereo depth's table error varies by up to ~1 cm across the view)."""
     H, W = depth.shape
     x0, y0, x1, y1 = det.box
     dx, dy = shrink * (x1 - x0) / 2, shrink * (y1 - y0) / 2
-    u0, v0 = int(max(0, x0 + dx)), int(max(0, y0 + dy))
-    u1, v1 = int(min(W, x1 - dx)), int(min(H, y1 - dy))
-    if u1 - u0 < 2 * stride or v1 - v0 < 2 * stride:
-        return None
-    table = local_table_z(det.box, depth, K, T_base_cam, table_z=table_z, ignore=ignore)
-    v, u = np.mgrid[v0:v1:stride, u0:u1:stride]
+    bx0, by0, bx1, by1 = x0 + dx, y0 + dy, x1 - dx, y1 - dy
+    v0, v1 = int(max(0, by0)), int(min(H, by1))
+    if camera == "L":
+        u0, u1 = int(max(0, bx0)), int(min(W, bx1))
+        if u1 - u0 < 2 * stride or v1 - v0 < 2 * stride:
+            return None
+        v, u = np.mgrid[v0:v1:stride, u0:u1:stride]
+        inside = np.ones(v.shape, bool)
+        ring_box = det.box
+    elif camera == "R":
+        if baseline_m is None:
+            raise ValueError("a right-camera box needs baseline_m")
+        if bx1 - bx0 < 2 * stride or v1 - v0 < 2 * stride:
+            return None
+        # a point at u_left lands at u_left - disparity >= ... in the right image: scan from the box's left edge
+        v, u = np.mgrid[v0:v1:stride, int(max(0, bx0)):W:stride]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u_right = u - K[0, 0] * baseline_m / depth[v, u]
+        inside = np.isfinite(u_right) & (u_right >= bx0) & (u_right < bx1)
+        if inside.sum() < min_points:
+            return None
+        cols = u[inside]
+        ring_box = (float(cols.min()), y0, float(cols.max()), y1)  # the same region, in left pixels
+    else:
+        raise ValueError(f"camera {camera!r}: L or R")
+    table = local_table_z(ring_box, depth, K, T_base_cam, table_z=table_z, ignore=ignore)
     P, ok = _base_points(u, v, depth, K, T_base_cam, ignore)
-    keep = ok & (P[..., 2] > table + min_height) & (P[..., 2] < max_z)
+    keep = inside & ok & (P[..., 2] > table + min_height) & (P[..., 2] < max_z)
     m = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
     if n < 2:
@@ -86,7 +113,7 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
     cxy = np.median((band if len(band) >= 10 else pts)[:, :2], axis=0)
     length, width, ang = footprint(pts[:, :2])
     centroid = np.array([cxy[0], cxy[1], float(np.median(pts[:, 2]))])
-    # colour from the image pixels of the patch
+    # colour from the (left) image pixels of the patch
     patch = img_bgr[v[sel], u[sel]].reshape(-1, 1, 3)
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(float)
     colour, best_frac = None, 0.3  # needs 30 % of the pixels
@@ -97,7 +124,31 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
     sub = pts[:: max(1, len(pts) // 2000)]
     return ObjectObs(det.label, det.score, det.box, centroid, top, (length, width, top - table),
                      ang, tuple(_circular_hsv_mean(hsv)), colour, int(sel.sum()), points=sub,
-                     table_z=table)
+                     table_z=table, cameras=camera)
+
+
+def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[ObjectObs], list[int]]:
+    """One object per physical thing seen by either camera: observations with the same label whose
+    centroids are within `radius` (xy) are merged. The merged one keeps the geometry of the sighting
+    with more 3D points, the higher score, and every camera that saw it ("LR"). Returns the merged list
+    and, for each input, the index of its merged object."""
+    order = sorted(range(len(obs)), key=lambda i: -obs[i].score)
+    merged: list[ObjectObs] = []
+    where = [0] * len(obs)
+    for i in order:
+        o = obs[i]
+        j = next((k for k, m in enumerate(merged) if m.label == o.label
+                  and float(np.hypot(*(m.centroid[:2] - o.centroid[:2]))) < radius), None)
+        if j is None:
+            merged.append(replace(o))
+            where[i] = len(merged) - 1
+            continue
+        m = merged[j]
+        base = o if o.n_points > m.n_points else m
+        cams = "".join(c for c in "LR" if c in m.cameras + o.cameras)
+        merged[j] = replace(base, score=max(m.score, o.score), cameras=cams)
+        where[i] = j
+    return merged, where
 
 
 def footprint(xy: np.ndarray) -> tuple[float, float, float]:
