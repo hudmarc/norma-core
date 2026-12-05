@@ -128,8 +128,8 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
 
 
 def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[ObjectObs], list[int]]:
-    """One object per physical thing seen by either camera: observations with the same label whose
-    centroids are within `radius` (xy) are merged. The merged one keeps the geometry of the sighting
+    """One object per physical thing seen by either camera: observations of the same thing ("ball" and
+    "red ball" alike; colours, where measured, must agree) whose centroids are within `radius` (xy) are merged. The merged one keeps the geometry of the sighting
     with more 3D points, the higher score, and every camera that saw it ("LR"). Returns the merged list
     and, for each input, the index of its merged object."""
     order = sorted(range(len(obs)), key=lambda i: -obs[i].score)
@@ -137,7 +137,7 @@ def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[Object
     where = [0] * len(obs)
     for i in order:
         o = obs[i]
-        j = next((k for k, m in enumerate(merged) if m.label == o.label
+        j = next((k for k, m in enumerate(merged) if _same_kind(m, o)
                   and float(np.hypot(*(m.centroid[:2] - o.centroid[:2]))) < radius), None)
         if j is None:
             merged.append(replace(o))
@@ -146,9 +146,17 @@ def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[Object
         m = merged[j]
         base = o if o.n_points > m.n_points else m
         cams = "".join(c for c in "LR" if c in m.cameras + o.cameras)
-        merged[j] = replace(base, score=max(m.score, o.score), cameras=cams)
+        merged[j] = replace(base, label=m.label, score=max(m.score, o.score), cameras=cams)
         where[i] = j
     return merged, where
+
+
+def _same_kind(a: ObjectObs, b: ObjectObs) -> bool:
+    from robot_pick.perception.detect import split_query
+
+    if a.colour and b.colour and a.colour != b.colour:
+        return False
+    return a.label == b.label or split_query(a.label)[1] == split_query(b.label)[1]
 
 
 def footprint(xy: np.ndarray) -> tuple[float, float, float]:
@@ -258,17 +266,25 @@ def table_footprint(T_base_cam: np.ndarray, K: np.ndarray, shape: tuple[int, int
     return np.array(out)
 
 
-def annotate(img_bgr: np.ndarray, dets: list[Box2D], objs: list[tuple[int | None, ObjectObs | None]]) -> np.ndarray:
-    """Boxes with label/score, plus the DB id and position for the ones that were located."""
+def annotate(img_bgr: np.ndarray, dets: list[Box2D], objs: list[tuple[int | None, ObjectObs | None]],
+             near: list[tuple[Box2D, str]] = ()) -> np.ndarray:
+    """Boxes with label/score, plus the DB id and position for the ones that were located. Green: located
+    (in the DB). Red: detected but no 3D object there. Grey, thin: near misses (below the score cut or
+    too big), with the reason."""
     out = img_bgr.copy()
+    for det, why in near:
+        x0, y0, x1, y1 = (int(v) for v in det.box)
+        cv2.rectangle(out, (x0, y0), (x1, y1), (160, 160, 160), 3)
+        cv2.putText(out, f"{det.phrase or det.label} {det.score:.2f} ({why})", (x0 + 5, min(out.shape[0] - 10, y1 + 50)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.4, (90, 90, 90), 3)
     for det, (oid, o) in zip(dets, objs):
         x0, y0, x1, y1 = (int(v) for v in det.box)
         col = (0, 200, 0) if o is not None else (0, 0, 220)
-        cv2.rectangle(out, (x0, y0), (x1, y1), col, 3)
+        cv2.rectangle(out, (x0, y0), (x1, y1), col, 5)
         txt = f"{det.label} {det.score:.2f}"
         if o is not None:
             txt = f"#{oid} " + txt + f"  ({o.centroid[0] * 100:.1f}, {o.centroid[1] * 100:.1f}) cm"
-        cv2.putText(out, txt, (x0, max(30, y0 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, col, 3)
+        cv2.putText(out, txt, (x0, max(50, y0 - 15)), cv2.FONT_HERSHEY_SIMPLEX, 1.6, col, 4)
     return out
 
 

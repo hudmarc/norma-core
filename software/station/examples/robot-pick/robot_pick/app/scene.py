@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import csv
 import math
+import subprocess
+import sys
 import time
 
 import numpy as np
@@ -101,13 +103,20 @@ class Scene:
         max_frac = self.cfg["detect"].get("max_box_frac", 0.4)  # Grounding DINO sometimes boxes the whole scene
         area = L.shape[0] * L.shape[1]
         dets: list[tuple[str, object]] = []  # (camera, Box2D)
+        near: dict[str, list] = {"L": [], "R": []}  # (Box2D, why) near misses, for the picture and the log
         det_ms = {}
         for cam in cams:
             td = time.perf_counter()
             found = nms(self.detector.detect(images[cam], prompts))
             det_ms[cam] = (time.perf_counter() - td) * 1000
-            dets += [(cam, d) for d in found if d.score >= min_score
-                     and (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]) <= max_frac * area]
+            for d in found:
+                if (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]) > max_frac * area:
+                    near[cam].append((d, "too big"))
+                elif d.score < min_score:
+                    near[cam].append((d, f"< {min_score:.2f}"))
+                else:
+                    dets.append((cam, d))
+            near[cam] = sorted(near[cam], key=lambda dw: -dw[0].score)[:5]
         t2 = time.perf_counter()
         max_z = s0.tcp[2, 3] - 0.01  # below the jaw tips: the jaws hang into the view
         if self.self_mask is not None and abs(s0.gripper - self.mask_gripper) > 0.15:
@@ -125,13 +134,28 @@ class Scene:
         views = []
         for cam in ("L", "R"):
             sel = [i for i, (c, _) in enumerate(dets) if c == cam]
-            img = annotate(images[cam], [dets[i][1] for i in sel], [det_obj[i] or (None, None) for i in sel])
+            img = annotate(images[cam], [dets[i][1] for i in sel], [det_obj[i] or (None, None) for i in sel],
+                           near=near[cam])
             if cam == "L":
                 draw_reach(img, T_bc, K, *self.cfg["touch"]["reach_r_m"])
             cv2.putText(img, "LEFT" if cam == "L" else "RIGHT" + ("" if "R" in cams else " (not searched)"),
                         (30, img.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 5)
             views.append(cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
         both = np.hstack(views)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        lines = [f"{time.strftime('%H:%M:%S')}  {self.cfg['detect']['backend']}  min score {min_score:.2f}  "
+                 f"prompts: {', '.join(prompts)}",
+                 "green = object stored   red = detected, no 3D object there   grey = near miss (reason)"]
+        scale = both.shape[1] / 1920
+        bar = np.zeros((int(70 * scale) + 10, both.shape[1], 3), np.uint8)
+        for k, line in enumerate(lines):
+            cv2.putText(bar, line[:110], (10, int((28 + 34 * k) * scale) + 4), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8 * scale, (255, 255, 255), max(1, int(2 * scale)))
+        both = np.vstack([bar, both])
+        frame_dir = ROOT / "data" / "observations"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        frame = frame_dir / f"observe_{stamp}.jpg"
+        cv2.imwrite(str(frame), both)
         cv2.imwrite(str(ROOT / "data" / "observe_last.jpg"), both)
         if self.server:
             self.server.update(both)
@@ -139,6 +163,7 @@ class Scene:
             self._log_rerun(L, depth, K, T_bc, pairs)
         return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,
                 "detections": [(cam, d, o) for (cam, d), o in zip(dets, det_obj)], "cameras": cams,
+                "near": near, "min_score": min_score, "frame": frame,
                 "objects": pairs, "footprint": table_footprint(T_bc, K, depth.shape), "moved_m": moved,
                 "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000, **{f"detect_{c}": v for c, v in det_ms.items()}}}
 
@@ -175,10 +200,18 @@ def print_observation(r: dict) -> None:
           + f" -> {len(r['objects'])} objects after merging")
     for oid, o in r["objects"]:
         print(f"  #{oid:<3d} {o.describe()}")
+    if not r["objects"]:
+        best = sorted(((d, why, c) for c in r["cameras"] for d, why in r["near"][c]), key=lambda t: -t[0].score)[:3]
+        if best:
+            print("  nearest misses: " + ", ".join(f"{'left' if c == 'L' else 'right'} {d.phrase or d.label} "
+                                                   f"{d.score:.2f} ({why})" for d, why, c in best))
+        else:
+            print("  the detector returned nothing at all for these prompts")
     for cam, d, o in r["detections"]:
         if o is None:
             print(f"  ({'left' if cam == 'L' else 'right'}) {d.label} {d.score:.2f} box {[int(v) for v in d.box]}: "
                   "no 3D points above the table (flat, on the jaws, or no depth there), not stored")
+    print(f"  frame: {r['frame']}")
 
 
 def _prompts(cfg: dict, extra: list[str] | None) -> list[str]:
@@ -241,12 +274,14 @@ def cmd_observe(cfg: dict, args) -> int:
     if args.view and not args.real:
         print("--view moves the arm: add --real")
         return 1
-    scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
+    scene = Scene(cfg, backend=args.backend, rerun=args.rerun, live=args.watch)
     try:
         if args.view and not go_view(cfg, _safe(cfg, True)).get("ok"):
             return 1
         r = scene.observe(_prompts(cfg, args.prompt))
         print_observation(r)
+        if not args.no_open and sys.platform == "darwin":
+            subprocess.run(["open", str(r["frame"])], check=False)
         if args.watch:
             print("observing every few seconds; Ctrl+C stops")
             try:
@@ -565,7 +600,8 @@ def add_commands(sub) -> None:
     o.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"], help="override detect.backend")
     o.add_argument("--view", action="store_true", help="first move to the view pose (needs --real)")
     o.add_argument("--real", action="store_true")
-    o.add_argument("--watch", action="store_true", help="keep observing until Ctrl+C")
+    o.add_argument("--watch", action="store_true", help="keep observing until Ctrl+C (live page on :8073)")
+    o.add_argument("--no-open", action="store_true", help="do not open the annotated frame (saved in data/observations/)")
     o.add_argument("--rerun", action="store_true", help="also log cloud, image and object boxes to Rerun")
     sm = sub.add_parser("self-mask", help="read-only: over a clear table, mask the pixels the gripper itself covers")
     sm.add_argument("--frames", type=int, default=3)

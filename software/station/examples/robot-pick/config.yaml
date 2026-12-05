@@ -57,7 +57,7 @@ depth:                                # pretrained stereo nets (ONNX, CPU); see 
   size: 240x320                       # model input HxW: 240x320 ~1.5 s on this Mac's CPU, 360x640 ~4 s
 
 detect:                               # zero-shot detection from text: perception/detect/
-  # grounding_dino (~20 s/frame here) | yolo_world (~0.5 s) | colour (no model). On the gripper camera's
+  # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
   backend: grounding_dino
   prompts: [strawberry, cube, ball, cup, toy]   # always looked for, plus the query's own words
@@ -68,7 +68,8 @@ detect:                               # zero-shot detection from text: perceptio
   yolo_world:
     weights: yolov8s-worldv2.pt       # downloaded to models/yolo_world/ on first use; l/x variants are better, slower
     imgsz: 640
-    conf: 0.05
+    conf: 0.02                        # model cut; boxes between this and min_score are drawn grey as near misses
+    colour_prompts: true              # also ask "red ball", "blue ball"...: a bare "ball" scored 0.04, "red ball" 0.43
   grounding_dino:
     model: IDEA-Research/grounding-dino-tiny   # Hugging Face id; downloaded on first use (~700 MB)
     box_threshold: 0.25

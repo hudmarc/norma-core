@@ -47,3 +47,17 @@ def test_grounding_dino_phrases_map_back_to_prompts():
     assert _best_class("strawberry", classes) == "red strawberry"
     assert _best_class("cube cup", classes) in {"cube", "cup"}
     assert _best_class("table", classes) is None
+
+
+def test_yolo_world_asks_coloured_prompts_and_reports_the_plain_one():
+    from robot_pick.perception.detect.yolo_world import EXPAND_COLOURS, YoloWorld
+
+    yw = YoloWorld.__new__(YoloWorld)  # no model needed for the class list
+    yw.colour_prompts = True
+    src = yw.classes_for(["red ball", "Ball", "cube"])
+    assert list(src)[:3] == ["red ball", "ball", "cube"]  # explicit prompts first
+    assert src["red ball"] == "red ball"  # asked for explicitly: reported as asked
+    assert src["orange ball"] == "ball" and src["blue cube"] == "cube"
+    assert "red red ball" not in src and len(src) == 3 + 2 * len(EXPAND_COLOURS) - 1
+    yw.colour_prompts = False
+    assert list(yw.classes_for(["ball"])) == ["ball"]

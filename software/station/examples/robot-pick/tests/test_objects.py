@@ -162,3 +162,16 @@ def test_right_only_object_is_kept():
                      camera="R", baseline_m=BASELINE)
     merged, where = merge_views([right])
     assert len(merged) == 1 and where == [0] and merged[0].cameras == "R"
+
+
+def test_ball_and_red_ball_merge_but_other_colours_do_not():
+    from dataclasses import replace
+
+    depth, img = render()
+    kw = dict(max_z=TOOL[2, 3] - 0.01, baseline_m=BASELINE)
+    left = localize(Box2D("red cube", 0.9, _box_of()), img, depth, K, T_BC, camera="L", **kw)
+    right = localize(Box2D("cube", 0.5, _box_of(T=T_BC_RIGHT)), img, depth, K, T_BC, camera="R", **kw)
+    merged, where = merge_views([left, right])
+    assert len(merged) == 1 and merged[0].label == "red cube" and merged[0].cameras == "LR"
+    merged, _ = merge_views([left, replace(right, colour="blue")])
+    assert len(merged) == 2

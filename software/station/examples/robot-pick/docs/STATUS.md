@@ -448,3 +448,19 @@ detector; the right image was used only for depth. Now (`detect.cameras: [left, 
   `pick` is the command that grasps.
 
 Tests: 85 passing (right-camera box on the ray-cast scene, merge of both views, right-only objects).
+
+**YOLO-World saw nothing on a red ball (2026-12-05).** It boxed the ball correctly but scored it 0.04
+as "ball", below the 0.1 cut. Asked as "red ball" it scored 0.43 (0.59 at 1280 px). Fix
+(`detect.yolo_world.colour_prompts`): every prompt without a colour word is also asked as
+"<colour> <prompt>" for red, orange, yellow, green, blue and purple. On that frame: 0.43 left, 0.33 right,
+~0.3 s per image after a one-time ~9 s CLIP load per run. Hits are reported under the plain prompt;
+the model's colour word is not trusted (it said "orange" in one camera, "red" in the other). Colour still
+comes from the pixels. `merge_views` now merges "ball" with "red ball" (same noun, colours agree).
+
+**Frames are saved.** Every observation writes `data/observations/observe_<time>.jpg`: left and right side
+by side, a caption with backend, cut and prompts, green boxes for stored objects, red for detections
+with no 3D object, grey for near misses with the reason. The log prints the path and, when nothing was
+found, the best near misses. `observe` opens the picture (macOS; `--no-open` to skip). The :8073 live
+page is only started for `observe --watch`, `touch-test` and `pick`.
+
+Tests: 87 passing.
