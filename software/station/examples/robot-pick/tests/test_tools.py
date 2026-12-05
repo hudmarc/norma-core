@@ -227,3 +227,84 @@ def test_move_waiting_for_go_is_visible_while_the_terminal_asks(tools, monkeypat
     safe.out("[REAL] home: target tool (16.0, 0.0, 6.0) cm")
     assert safe.confirm("Type 'go' to move the REAL arm: ") == "go"
     assert seen["during"]["move"].startswith("[REAL] home") and tools.awaiting_go is None
+
+
+def _counting_look(tools, ms=20, fail=False):
+    calls = []
+
+    def look(prompts):
+        calls.append(time.monotonic())
+        time.sleep(ms / 1000)
+        if fail:
+            raise RuntimeError("station not connected")
+        tools.n_looks += 1
+        return {}
+    tools._look = look
+    return calls
+
+
+def test_autolook_paces_stops_and_yields_to_tools(tools):
+    from robot_pick.app.api import AutoLook, Gate
+
+    gate = Gate()
+    calls = _counting_look(tools)
+    al = AutoLook(tools, gate)
+    al.set(True)  # as fast as it can
+    time.sleep(0.6)
+    fast = len(calls)
+    assert fast >= 5 and al.state()["count"] >= 5
+    al.set(True, interval_s=0.25)
+    n0 = len(calls)
+    time.sleep(1.0)
+    assert 2 <= len(calls) - n0 <= 6  # ~4 in a second at 0.25 s
+    t0 = time.monotonic()
+    with gate.request("go_home"):  # a tool call gets in within about one look
+        assert time.monotonic() - t0 < 0.5
+        n1 = len(calls)
+        time.sleep(0.3)
+        assert len(calls) == n1  # and nothing looks while it holds the arm
+    al.set(False)
+    time.sleep(0.3)
+    n2 = len(calls)
+    time.sleep(0.4)
+    assert len(calls) == n2
+
+
+def test_autolook_reports_errors_and_keeps_going(tools):
+    from robot_pick.app.api import AutoLook, Gate
+
+    calls = _counting_look(tools, fail=True)
+    al = AutoLook(tools, Gate())
+    al.set(True)
+    time.sleep(0.3)
+    assert "station not connected" in al.state()["error"] and al._thread.is_alive() and len(calls) == 1
+    al.set(False)
+    with pytest.raises(ValueError):
+        al.set(True, interval_s=-1)
+
+
+def test_autolook_endpoint(tools):
+    from robot_pick.app.api import make_server
+
+    _counting_look(tools)
+    httpd = make_server(tools, 0)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def post(body):
+        req = urllib.request.Request(f"{base}/autolook", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Origin": "http://localhost:5173", "content-type": "application/json"})
+        return json.load(urllib.request.urlopen(req))
+    try:
+        assert post({"enabled": True, "interval_s": None})["enabled"]
+        time.sleep(0.3)
+        st = json.load(urllib.request.urlopen(f"{base}/status"))
+        assert st["autolook"]["count"] > 0 and st["n_looks"] > 0 and st["busy"] is False  # auto-look is not "busy"
+        with pytest.raises(urllib.error.HTTPError) as e:
+            post({"interval_s": 1})
+        assert e.value.code == 400
+        assert post({"enabled": False})["enabled"] is False
+    finally:
+        httpd.autolook.set(False)
+        httpd.shutdown()
+        httpd.server_close()

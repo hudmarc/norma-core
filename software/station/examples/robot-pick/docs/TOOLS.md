@@ -43,6 +43,11 @@ listens on 127.0.0.1 only and runs one tool at a time.
 - `POST /tools/<name>` runs a tool; the body is its JSON arguments.
 - `GET /objects` returns the object memory.
 - `GET /frame.jpg` returns the last labelled camera frame.
+- `POST /autolook` with `{"enabled": true, "interval_s": 1}` looks again and again from where the arm
+  is; it never moves the arm. `interval_s` null (or left out) means as fast as it can: about one look
+  every 4-6 s on the Intel Mac with YOLO-World, since stereo depth takes most of it. `{"enabled": false}`
+  stops it. Tool calls, Reset and Rerun always go first. `GET /status` reports it under `autolook`
+  (count, last duration, error).
 - `POST /reset` forgets every object, observation and open plan, and clears the Rerun view. The arm
   does not move. It is not an agent tool.
 - `POST /rerun` opens the Rerun 3D viewer on the computer running the server, or reuses an open one.
@@ -75,6 +80,8 @@ The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
   without frontend changes. A list field takes comma-separated values.
 - An action bar: **Look**, **Scan work area**, **Home**, **Open Rerun** (the Rerun viewer opens on the
   computer running `robot-pick serve`) and **Reset memory** (asks for confirmation first).
+- **Auto-look** switch with an interval in seconds (blank = as fast as possible). While it runs, the
+  pictures and the object list refresh after every look, and the other buttons keep working.
 - With simulated motion, a banner says the physical arm does not move and how to restart with `--real`.
 - When a real move waits for `go`, a banner shows that move (target, largest joint change, time,
   clearance) until you answer in the terminal.

@@ -133,6 +133,7 @@ class RobotTools:
         self.plans: dict[str, _Plan] = {}
         self.held: dict | None = None  # what the jaws hold and where it was picked: for put_down
         self.last_frame: str | None = None
+        self.n_looks = 0  # observations so far: the viewer reloads its pictures when this changes
         self.last_move: str | None = None  # SafeArm's description of the last planned move
         self.awaiting_go: dict | None = None  # a real move waiting for 'go' in the terminal (shown by the API)
         self.last_depth: str | None = None  # colour depth map of the last look
@@ -289,6 +290,7 @@ class RobotTools:
         from robot_pick.app.scene import print_observation
 
         r = self.scene.observe(prompts)
+        self.n_looks += 1
         print_observation(r)
         self.last_frame = str(r["frame"])
         self.last_depth, self.last_anaglyph = str(r["depth_image"]), str(r["anaglyph_image"])
