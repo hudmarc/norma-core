@@ -2,10 +2,19 @@
 
 A ChArUco board (a checkerboard with ID markers in the white squares) lies flat on the table, still.
 Every corner it shows is identified by the markers, so a view needs only a patch of the board: the
-A4 sheet is bigger than what the gripper cameras see from 7 cm. The arm visits poses around the
-centre; at each we record the tool pose from the encoders (T_base_tool) and the identified corners
-in the rectified left image. Views with too few corners are skipped. OpenCV's robot-world/hand-eye
-solver then gives both T_tool_cam (camera in the tool frame) and T_base_board (board on the table).
+board is bigger than what the gripper cameras see from 7 cm. The board is described in config.yaml
+(hand_eye_board). The arm visits poses around the centre; at each we record the tool pose from the
+encoders (T_base_tool) and the identified corners in the rectified left image. Views with too few
+corners are skipped. OpenCV's robot-world/hand-eye solver then gives both T_tool_cam (camera in the
+tool frame) and T_base_board (board on the table).
+
+Board layout: boards made before OpenCV 4.6 (and "legacy" prints) place the markers differently
+when the row count is even. Read with the other layout, a view is still self-consistent but every
+corner is labelled one square over (measured: always the same shift, anywhere on the board). One
+shift for every view only moves the board's origin, which T_tool_cam does not depend on; views read
+with different layouts would disagree, though. So each detection keeps its layout, and solve()
+expresses legacy-read corners in the new layout's frame (legacy_shift()) before anything else.
+board_origin_cm may therefore be one square off the printed first corner; nothing uses it.
 
 Quality numbers:
   - spread: every view maps its corners into BASE through its own chain (encoders, mount, PnP); RMS
@@ -17,9 +26,11 @@ Camera pose in BASE at any time: T_base_cam = T_base_tool(from GET /arms) @ T_to
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -30,71 +41,108 @@ from robot_pick.kin.urdf_model import make_T, rot_rpy
 
 HAND_EYE_FILE = ROOT / "calib" / "hand_eye.npz"
 SAMPLES_DIR = ROOT / "calib" / "hand_eye_samples"
-BOARD_FILE = ROOT / "calib" / "hand_eye_board.pdf"
 
-SQUARES = (12, 17)  # columns x rows of squares: 11 x 16 = 176 inner corners
-SQUARE_MM = 15.0  # as printed at 100 % ("actual size"); measure it and pass --square-mm
-MARKER_RATIO = 11.0 / 15.0  # marker side / square side
-DICTIONARY = cv2.aruco.DICT_5X5_250
-MIN_CORNERS = 10  # per view; they must also span at least 3 columns and 3 rows
+MIN_CORNERS = 6  # per view; they must also span at least 2 columns and 2 rows (not on one line)
 
 
-def board(square_mm: float = SQUARE_MM) -> cv2.aruco.CharucoBoard:
+@dataclass(frozen=True)
+class BoardSpec:
+    squares: tuple[int, int]  # columns x rows of squares
+    square_mm: float
+    marker_mm: float
+    dictionary: str = "DICT_5X5_100"
+    legacy: bool | None = None  # None = auto
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> "BoardSpec":
+        b = cfg["hand_eye_board"]
+        lg = b.get("legacy", "auto")
+        return cls(tuple(b["squares"]), float(b["square_mm"]), float(b["marker_mm"]), b.get("dictionary", "DICT_5X5_100"),
+                   None if lg in (None, "auto") else bool(lg))
+
+    def board(self, squares: tuple[int, int] | None = None, legacy: bool = False) -> cv2.aruco.CharucoBoard:
+        s = self.square_mm / 1000.0
+        b = cv2.aruco.CharucoBoard(tuple(squares or self.squares), s, self.marker_mm / 1000.0,
+                                   cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dictionary)))
+        b.setLegacyPattern(legacy)
+        return b
+
+
+@dataclass
+class Detection:
+    ids: np.ndarray  # (N,) corner ids
+    corners: np.ndarray  # (N, 2) px
+    squares: tuple[int, int]  # the orientation that matched
+    legacy: bool  # the layout it was read with
+
+
+def board_points(squares: tuple[int, int], square_mm: float, ids: np.ndarray | None = None,
+                 legacy: bool = False, dictionary: str = "DICT_5X5_100") -> np.ndarray:
+    """Inner-corner positions on the board (m, z = 0), all or only `ids` (row-major, as OpenCV numbers
+    them), in the new layout's frame: corners read with the legacy layout are shifted into it."""
+    cols = squares[0] - 1
+    ids = np.arange(cols * (squares[1] - 1)) if ids is None else np.asarray(ids).ravel()
     s = square_mm / 1000.0
-    return cv2.aruco.CharucoBoard(SQUARES, s, s * MARKER_RATIO, cv2.aruco.getPredefinedDictionary(DICTIONARY))
+    pts = np.c_[(ids % cols + 1) * s, (ids // cols + 1) * s, np.zeros(len(ids))]
+    if legacy:
+        pts[:, :2] += np.array(legacy_shift(tuple(squares), dictionary)) * s
+    return pts
 
 
-def board_points(square_mm: float, ids: np.ndarray | None = None) -> np.ndarray:
-    """Inner-corner positions on the board (m, z = 0), all or only `ids`."""
-    pts = np.asarray(board(square_mm).getChessboardCorners(), np.float64)
-    return pts if ids is None else pts[np.asarray(ids).ravel()]
+@functools.lru_cache(maxsize=None)
+def legacy_shift(squares: tuple[int, int], dictionary: str) -> tuple[int, int]:
+    """(dx, dy) in squares to add to a legacy-read corner to put it in the new layout's frame.
+    Measured once: render the board in the new layout, read it with the legacy one, compare labels."""
+    spec = BoardSpec(squares, 20.0, 15.0, dictionary)
+    q = 80  # px per square
+    full = spec.board(squares, False).generateImage((squares[0] * q, squares[1] * q), marginSize=0, borderBits=1)
+    # an interior patch, as a camera sees it (a whole board read with the wrong layout does not decode)
+    m = q // 2
+    img = np.full_like(full, 255)
+    img[q:-q, m:-m] = full[q:-q, m:-m]
+    shifts = []
+    for legacy in (False, True):
+        c, ids, _, _ = cv2.aruco.CharucoDetector(spec.board(squares, legacy)).detectBoard(img)
+        if ids is None or len(ids) < 4:
+            raise RuntimeError(f"cannot read a rendered {squares} board with legacy={legacy}")
+        cols = squares[0] - 1
+        lab = np.c_[ids.ravel() % cols + 1, ids.ravel() // cols + 1].astype(float)
+        shifts.append(c.reshape(-1, 2) / q - lab)  # true square coordinate - label, in squares
+    d = shifts[1]
+    if np.abs(d - d.mean(0)).max() > 0.05 or np.abs(shifts[0]).max() > 0.05:
+        raise RuntimeError(f"legacy reading of {squares} is not a pure shift: cannot mix layouts")
+    return tuple(int(v) for v in np.round(d.mean(0)))
 
 
-def write_board(path: Path = BOARD_FILE, dpi: int = 300) -> Path:
-    """A4 portrait PDF with the board at true size, plus a 100 mm line to check the print scale."""
-    from PIL import Image
-
-    mm = dpi / 25.4
-    W, H = int(round(210 * mm)), int(round(297 * mm))
-    sq = int(round(SQUARE_MM * mm))
-    bw, bh = SQUARES[0] * sq, SQUARES[1] * sq
-    img = board().generateImage((bw, bh), marginSize=0, borderBits=1)
-    page = np.full((H, W), 255, np.uint8)
-    x0, y0 = (W - bw) // 2, int(round(12 * mm))
-    page[y0:y0 + bh, x0:x0 + bw] = img
-    y = y0 + bh + int(round(8 * mm))
-    page[y:y + 4, x0:x0 + int(round(100 * mm))] = 0
-    for x in (x0, x0 + int(round(100 * mm)) - 4):
-        page[y - 20:y + 24, x:x + 4] = 0
-    cv2.putText(page, f"100 mm line. Square = {SQUARE_MM:g} mm if printed at 100 % / actual size: measure it.",
-                (x0, y + int(round(9 * mm))), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 0, 3)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(page).save(path, resolution=dpi)
-    return path
-
-
-def detect(img_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """(ids (N,), corners (N, 2) px) of the board corners visible in the image, or None when there
-    are too few (or they lie on one line) for a pose."""
+def detect(img_bgr: np.ndarray, spec: BoardSpec) -> Detection | None:
+    """The board corners visible in the image, identified, or None when there are too few (or they
+    lie on one line) for a pose. Tries both board orientations and (with legacy auto) both layouts;
+    keeps the reading with the most corners (the right layout never finds fewer)."""
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
-    corners, ids, _, _ = cv2.aruco.CharucoDetector(board()).detectBoard(gray)
-    if ids is None or len(ids) < MIN_CORNERS:
-        return None
-    ids = ids.ravel().astype(int)
-    cols, rows = ids % (SQUARES[0] - 1), ids // (SQUARES[0] - 1)
-    if len(set(cols)) < 3 or len(set(rows)) < 3:
-        return None
-    return ids, corners.reshape(-1, 2).astype(np.float64)
+    best = None
+    for squares in (spec.squares, spec.squares[::-1]):
+        for legacy in ((False, True) if spec.legacy is None else (spec.legacy,)):
+            corners, ids, _, _ = cv2.aruco.CharucoDetector(spec.board(squares, legacy)).detectBoard(gray)
+            if ids is None or len(ids) < MIN_CORNERS:
+                continue
+            ids = ids.ravel().astype(int)
+            cols = squares[0] - 1
+            if len(set(ids % cols)) < 2 or len(set(ids // cols)) < 2:
+                continue
+            if best is None or len(ids) > len(best.ids):
+                best = Detection(ids, corners.reshape(-1, 2).astype(np.float64), tuple(squares), legacy)
+    return best
 
 
-def draw(img_bgr: np.ndarray, found) -> np.ndarray:
+def draw(img_bgr: np.ndarray, found: Detection | None) -> np.ndarray:
     out = img_bgr.copy()
     if found is None:
         cv2.putText(out, "board: too few corners", (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 255), 4)
         return out
-    ids, c = found
-    cv2.aruco.drawDetectedCornersCharuco(out, c.reshape(-1, 1, 2).astype(np.float32), ids.reshape(-1, 1), (0, 255, 0))
-    cv2.putText(out, f"board: {len(ids)} corners", (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 0), 4)
+    cv2.aruco.drawDetectedCornersCharuco(out, found.corners.reshape(-1, 1, 2).astype(np.float32),
+                                         found.ids.reshape(-1, 1), (0, 255, 0))
+    cv2.putText(out, f"board: {len(found.ids)} corners  {found.squares[0]}x{found.squares[1]}"
+                     f"{' legacy' if found.legacy else ''}", (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 255, 0), 4)
     return out
 
 
@@ -119,12 +167,15 @@ def capture_poses(center=(0.13, 0.0), z: float = 0.07, yaw: float = 0.0) -> list
     return out
 
 
-def solve(samples: list[tuple[np.ndarray, np.ndarray, np.ndarray]], K: np.ndarray, square_mm: float) -> dict:
-    """samples: (T_base_tool 4x4, corner ids (N,), corners (N,2) in the rectified left image).
-    Returns the result dict with T_tool_cam / T_base_board as nested lists plus quality numbers."""
+def solve(samples: list[tuple], K: np.ndarray, square_mm: float, dictionary: str = "DICT_5X5_100") -> dict:
+    """samples: (T_base_tool 4x4, corner ids (N,), corners (N,2) in the rectified left image, board
+    squares as detected, legacy layout read). Returns the result dict with T_tool_cam / T_base_board
+    as nested lists plus quality numbers."""
+    if len({tuple(int(v) for v in sm[3]) for sm in samples}) > 1:
+        raise ValueError("samples disagree about the board orientation: recapture with --fresh")
     R_w2c, t_w2c, R_b2g, t_b2g, used = [], [], [], [], []
-    for T_bt, ids, corners in samples:
-        obj = board_points(square_mm, ids)
+    for T_bt, ids, corners, squares, legacy in samples:
+        obj = board_points(tuple(int(v) for v in squares), square_mm, ids, bool(legacy), dictionary)
         ok, rvec, tvec = cv2.solvePnP(obj, corners.astype(np.float64), K, None, flags=cv2.SOLVEPNP_IPPE)
         if not ok:
             continue
@@ -177,7 +228,7 @@ def load_T_tool_cam(path: Path = HAND_EYE_FILE) -> np.ndarray:
     return np.load(path)["T_tool_cam"]
 
 
-def capture(safe, cam, rect, *, center=(0.13, 0.0), z=0.07, yaw=0.0, settle_s: float = 0.8,
+def capture(safe, cam, rect, spec: BoardSpec, *, center=(0.13, 0.0), z=0.07, yaw=0.0, settle_s: float = 0.8,
             out=print, show=None) -> int:
     """Visit capture_poses through SafeArm; save (encoder tool pose, corner ids, corners, rectified
     left image) per pose. Poses where the board is not seen enough are skipped, not fatal."""
@@ -195,20 +246,21 @@ def capture(safe, cam, rect, *, center=(0.13, 0.0), z=0.07, yaw=0.0, settle_s: f
         T_bt = safe.arm.state().tcp
         a, b, _ = cam.read()
         L, _ = rect.rectify(a, b)
-        found = detect(L)
+        found = detect(L, spec)
         if show is not None:
             show(draw(L, found))
         if found is None:
             out(f"  {name}: too few board corners in the left camera, skipped")
             continue
-        ids, c = found
         cv2.imwrite(str(SAMPLES_DIR / f"{n:02d}_{name}.png"), L)
-        np.savez(SAMPLES_DIR / f"{n:02d}_{name}.npz", T_base_tool=T_bt, ids=ids, corners=c)
+        np.savez(SAMPLES_DIR / f"{n:02d}_{name}.npz", T_base_tool=T_bt, ids=found.ids, corners=found.corners,
+                 squares=np.array(found.squares), legacy=found.legacy)
         n += 1
-        out(f"  {name}: saved, {len(ids)} corners ({n} samples)")
+        out(f"  {name}: saved, {len(found.ids)} corners, layout {found.squares[0]}x{found.squares[1]}"
+            f"{' legacy' if found.legacy else ''} ({n} samples)")
     return n
 
 
-def load_samples() -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    return [(z["T_base_tool"], z["ids"], z["corners"])
-            for z in (np.load(f) for f in sorted(SAMPLES_DIR.glob("*.npz"))) if "ids" in z]
+def load_samples() -> list[tuple]:
+    return [(z["T_base_tool"], z["ids"], z["corners"], tuple(int(v) for v in z["squares"]), bool(z["legacy"]))
+            for z in (np.load(f) for f in sorted(SAMPLES_DIR.glob("*.npz"))) if "squares" in z]

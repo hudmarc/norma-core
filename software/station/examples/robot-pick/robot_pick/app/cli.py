@@ -188,18 +188,16 @@ def _arm(cfg: dict, args) -> int:
 def _hand_eye(cfg: dict, args) -> int:
     from robot_pick.perception import hand_eye as he
 
-    if args.cmd == "hand-eye-board":
-        path = he.write_board()
-        print(f"wrote {path}: print it on A4 at 100 % / actual size (no 'fit to page'), lay it flat and")
-        print(f"tape it down. Check the 100 mm line, then measure 10 squares and divide by 10 (nominal {he.SQUARE_MM:g} mm).")
-        return 0
+    spec = he.BoardSpec.from_config(cfg)
+    print(f"board: ChArUco {spec.squares[0]}x{spec.squares[1]} squares of {spec.square_mm:g} mm, {spec.dictionary}, "
+          f"layout {'auto' if spec.legacy is None else ('legacy' if spec.legacy else 'new')} (config.yaml hand_eye_board)")
     from robot_pick.app.web import LatestImageServer
     from robot_pick.perception.stereo_calib import Rectifier
 
     rect = Rectifier.load()
     if args.cmd == "hand-eye-solve":
         samples = he.load_samples()
-        res = he.solve(samples, rect.K, args.square_mm)
+        res = he.solve(samples, rect.K, args.square_mm or spec.square_mm, spec.dictionary)
         he.save(res)
         print(json.dumps({k: v for k, v in res.items() if not k.startswith("T_")}, indent=2))
         print(f"saved {he.HAND_EYE_FILE}")
@@ -211,17 +209,18 @@ def _hand_eye(cfg: dict, args) -> int:
     cam = StereoCamera.from_config(cfg)
     try:
         if args.cmd == "hand-eye-view":  # read-only: place the board, the arm does not move
-            print("green = corners found (need >= 10 over 3+ rows and columns). Ctrl+C stops.")
+            print(f"green = corners found (need >= {he.MIN_CORNERS} over 2+ rows and columns). Ctrl+C stops.")
             last = None
             try:
                 while True:
                     L, _ = rect.rectify(*cam.read()[:2])
-                    found = he.detect(L)
+                    found = he.detect(L, spec)
                     server.update(he.draw(L, found))
-                    n = 0 if found is None else len(found[0])
-                    if n != last:
-                        print(f"  corners: {n}")
-                        last = n
+                    msg = "0" if found is None else (f"{len(found.ids)}  (layout {found.squares[0]}x{found.squares[1]}"
+                                                     f"{' legacy' if found.legacy else ''})")
+                    if msg != last:
+                        print(f"  corners: {msg}")
+                        last = msg
             except KeyboardInterrupt:
                 return 0
 
@@ -245,13 +244,13 @@ def _hand_eye(cfg: dict, args) -> int:
         else:
             yaw = math.radians(args.yaw_deg)
         print(f"capture yaw {math.degrees(yaw):.1f} deg (jaw turn kept for every pose; --yaw-deg overrides)")
-        n = he.capture(safe, cam, rect, yaw=yaw, show=server.update)
+        n = he.capture(safe, cam, rect, spec, yaw=yaw, show=server.update)
         print(f"{n} samples in {he.SAMPLES_DIR}.")
         if n < 8:
             print("Fewer than 8: move the board so more of it is under the camera (hand-eye-view helps), "
                   "then run hand-eye-capture again without --fresh to add views.")
         else:
-            print("Next: hand-eye-solve --square-mm <measured>")
+            print(f"Next: hand-eye-solve (uses {spec.square_mm:g} mm squares; --square-mm <measured> overrides)")
         h = cfg["poses"]["home"]
         safe.move_to(down(h[0], h[1], h[2], yaw), label="back home (same yaw)")
     finally:
@@ -290,7 +289,6 @@ def main(argv: list[str] | None = None) -> int:
     gr.add_argument("open", type=float)
     gr.add_argument("--real", action="store_true")
     sub.add_parser("arm-hold", help="emergency stop: every servo holds where it is (torque stays on)")
-    sub.add_parser("hand-eye-board", help="write calib/hand_eye_board.pdf: the ChArUco board to print on A4")
     sub.add_parser("hand-eye-view", help="live left camera + board corners on :8072 (read-only) to place the board")
     he = sub.add_parser("hand-eye-capture", help="REAL arm visits ~12 poses over the board on the table; saves the views that see it")
     he.add_argument("--real", action="store_true", required=True, help="required: this moves the real arm")
@@ -298,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     he.add_argument("--yaw-deg", type=float, default=None,
                     help="jaw turn for every pose (deg); default: keep the arm's current one")
     hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> calib/hand_eye.npz")
-    hs.add_argument("--square-mm", type=float, required=True)
+    hs.add_argument("--square-mm", type=float, default=None, help="measured square size; default config hand_eye_board")
     args = ap.parse_args(argv)
     cfg = load_config()
     if args.cmd.startswith("arm-"):

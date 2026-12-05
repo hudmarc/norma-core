@@ -39,7 +39,15 @@ cameras:                              # two separate USB webcams (not a rectifie
   width: 1920
   height: 1080
   stereo_calib: calib/stereo.npz      # from calib-capture + calib-solve
-  hand_eye: null                      # TODO(P3): tool -> rectified left camera (eye-in-hand)
+  hand_eye: calib/hand_eye.npz        # tool -> rectified left camera, from hand-eye-capture + hand-eye-solve
+
+hand_eye_board:                       # the team's printed ChArUco board, flat on the table
+  squares: [9, 6]                     # columns x rows of squares (the other way round is tried too)
+  square_mm: 28                       # measure it; hand-eye-solve --square-mm overrides
+  marker_mm: 21                       # marker side; detection tolerates a wrong value (only the squares count)
+  dictionary: DICT_5X5_100
+  legacy: auto                        # pre-OpenCV-4.6 marker layout: auto | true | false
+                                      # (auto tries both and keeps the one the markers agree with)
 
 depth:                                # pretrained stereo nets (ONNX, CPU); see perception/depth.py
   model: crestereo                    # crestereo (5 iterations) | crestereo2 | hitnet
