@@ -127,9 +127,13 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
                      table_z=table, cameras=camera)
 
 
-def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[ObjectObs], list[int]]:
+def merge_views(obs: list[ObjectObs], radius: float = 0.03, same_place: float = 0.015,
+                prefer: list[str] = ()) -> tuple[list[ObjectObs], list[int]]:
     """One object per physical thing seen by either camera: observations of the same thing ("ball" and
-    "red ball" alike; colours, where measured, must agree) whose centroids are within `radius` (xy) are merged. The merged one keeps the geometry of the sighting
+    "red ball" alike; colours, where measured, must agree) whose centroids are within `radius` (xy) are merged,
+    and so are any two within `same_place`, whatever each camera called it (one camera's "toy" is the other's
+    "ball"). The name kept is the one earliest in `prefer` (the prompts, the operator's words first), then
+    the higher score. The merged one keeps the geometry of the sighting
     with more 3D points, the higher score, and every camera that saw it ("LR"). Returns the merged list
     and, for each input, the index of its merged object."""
     order = sorted(range(len(obs)), key=lambda i: -obs[i].score)
@@ -137,8 +141,11 @@ def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[Object
     where = [0] * len(obs)
     for i in order:
         o = obs[i]
-        j = next((k for k, m in enumerate(merged) if _same_kind(m, o)
-                  and float(np.hypot(*(m.centroid[:2] - o.centroid[:2]))) < radius), None)
+        def near(m):
+            d = float(np.hypot(*(m.centroid[:2] - o.centroid[:2])))
+            return (d < radius and _same_kind(m, o)) or (d < same_place and not (m.colour and o.colour and m.colour != o.colour))
+
+        j = next((k for k, m in enumerate(merged) if near(m)), None)
         if j is None:
             merged.append(replace(o))
             where[i] = len(merged) - 1
@@ -146,7 +153,9 @@ def merge_views(obs: list[ObjectObs], radius: float = 0.03) -> tuple[list[Object
         m = merged[j]
         base = o if o.n_points > m.n_points else m
         cams = "".join(c for c in "LR" if c in m.cameras + o.cameras)
-        merged[j] = replace(base, label=m.label, score=max(m.score, o.score), cameras=cams)
+        rank = {p: i for i, p in reversed(list(enumerate(prefer)))}
+        label = min((m.label, o.label), key=lambda lb: (rank.get(lb, len(rank)), lb != m.label))
+        merged[j] = replace(base, label=label, score=max(m.score, o.score), cameras=cams)
         where[i] = j
     return merged, where
 
@@ -277,13 +286,18 @@ def annotate(img_bgr: np.ndarray, dets: list[Box2D], objs: list[tuple[int | None
         cv2.rectangle(out, (x0, y0), (x1, y1), (160, 160, 160), 3)
         cv2.putText(out, f"{det.phrase or det.label} {det.score:.2f} ({why})", (x0 + 5, min(out.shape[0] - 10, y1 + 50)),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.4, (90, 90, 90), 3)
-    for det, (oid, o) in zip(dets, objs):
+    labelled = set()  # several boxes (prompts) on one object: label it once, from its best box
+    for det, (oid, o) in sorted(zip(dets, objs), key=lambda dz: -dz[0].score):
         x0, y0, x1, y1 = (int(v) for v in det.box)
         col = (0, 200, 0) if o is not None else (0, 0, 220)
         cv2.rectangle(out, (x0, y0), (x1, y1), col, 5)
+        if oid is not None and oid in labelled:
+            continue
+        labelled.add(oid)
         txt = f"{det.label} {det.score:.2f}"
         if o is not None:
-            txt = f"#{oid} " + txt + f"  ({o.centroid[0] * 100:.1f}, {o.centroid[1] * 100:.1f}) cm"
+            name = o.label if o.label == det.label else f"{o.label} (seen as {det.label})"
+            txt = f"#{oid} {name} {det.score:.2f}  ({o.centroid[0] * 100:.1f}, {o.centroid[1] * 100:.1f}) cm"
         cv2.putText(out, txt, (x0, max(50, y0 - 15)), cv2.FONT_HERSHEY_SIMPLEX, 1.6, col, 4)
     return out
 

@@ -464,3 +464,27 @@ found, the best near misses. `observe` opens the picture (macOS; `--no-open` to 
 page is only started for `observe --watch`, `touch-test` and `pick`.
 
 Tests: 87 passing.
+
+**Robot tools, HTTP API, Claude agent (P6, 2026-12-05).** See docs/TOOLS.md.
+- `agent/tools.py`: `RobotTools` with the plan's tools: describe_scene, find_objects, refresh_view,
+  plan_grasp, execute, put_down. Ids in, no coordinates in. Motion is simulated unless `--real`, and
+  every real move still asks for `go`.
+- `robot-pick serve`: local HTTP API (stdlib, 127.0.0.1:8030, one call at a time).
+- `robot-pick agent "grab the red ball"`: Claude tool-use loop (manual loop, so `go` confirmations work).
+  Model from ANTHROPIC_MODEL (default claude-sonnet-5-5), refusal fallback "default". Not yet run against
+  the API (no credentials on this machine); the loop is tested with a fake client.
+- `pick` is now find_and_refine + `grasp_and_lift`, shared with `execute`.
+- Added `anthropic` 1.x. Locking needed `[[tool.uv.dependency-metadata]]` for opencv-python: the resolver
+  wanted its metadata and building its sdist fails (it is overridden away and never installed).
+- SQLite connection is shared across threads (the API's worker threads; calls are serialized).
+- Live check (real cameras, simulated motion): the tools ran end to end. plan_grasp refused the clay
+  "ball" at 18 cm (reach 9-16 cm).
+- The check found duplicates. Fixed:
+  - Labels drop the colours we measure ("red ball" -> "ball", colour from the pixels; "white tube" stays).
+  - Sightings within 1.5 cm are one object whatever each camera called it; the name follows prompt order
+    (the operator's words first).
+  - The frame labels each object once.
+- Known: a lump of clay gets different names from the zero-shot model ("cup", "ball", "strawberry").
+  Asking for it by name (look_for / the query) is what makes the name stick.
+
+Tests: 95 passing.

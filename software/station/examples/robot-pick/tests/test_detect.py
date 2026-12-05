@@ -61,3 +61,11 @@ def test_yolo_world_asks_coloured_prompts_and_reports_the_plain_one():
     assert "red red ball" not in src and len(src) == 3 + 2 * len(EXPAND_COLOURS) - 1
     yw.colour_prompts = False
     assert list(yw.classes_for(["ball"])) == ["ball"]
+
+
+def test_canonical_label_drops_only_measured_colours():
+    from robot_pick.perception.detect import canonical_label
+
+    assert canonical_label("Red Ball") == "ball"
+    assert canonical_label("white tube") == "white tube"  # white is not measured: keep it in the name
+    assert canonical_label("red") == "red"

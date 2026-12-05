@@ -41,6 +41,18 @@ def normalise_prompt(p: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", p.lower())).strip()
 
 
+MEASURED_COLOURS = {"red", "orange", "yellow", "green", "blue", "purple"}  # perception/detect/colour.py measures these
+
+
+def canonical_label(label: str) -> str:
+    """'red ball' -> 'ball': colours we measure from the pixels are not part of an object's name (the
+    detector's colour word is unreliable, and 'ball' / 'red ball' must be one object in memory). Colours we
+    cannot measure (white, black, ...) stay: 'white tube'."""
+    words = normalise_prompt(label).split()
+    kept = [w for w in words if w not in MEASURED_COLOURS]
+    return " ".join(kept) or " ".join(words)
+
+
 def split_query(query: str) -> tuple[set[str], str]:
     """'Grab the red strawberry' -> ({'red'}, 'strawberry'): colour words and the object noun phrase."""
     filler = {"grab", "pick", "get", "take", "the", "a", "an", "up", "please", "me", "one", "that", "this", "object", "thing"}

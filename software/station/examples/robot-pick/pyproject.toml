@@ -18,6 +18,7 @@ dependencies = [
     "ultralytics>=8.3,<8.4",  # YOLO-World
     "clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40",  # YOLO-World's text encoder
     "transformers>=4.44,<4.47",  # Grounding DINO; later releases need a newer PyTorch
+    "anthropic>=1,<2",  # the Claude agent (agent/agent.py)
 ]
 
 [dependency-groups]
@@ -44,3 +45,9 @@ required-environments = ["sys_platform == 'darwin' and platform_machine == 'x86_
 constraint-dependencies = ["pyarrow<21"]
 # ultralytics asks for opencv-python (GUI build); a second cv2 next to the headless one breaks imports.
 override-dependencies = ["opencv-python ; sys_platform == 'never'"]
+# ...but the resolver still wants its metadata, and getting it means building its 95 MB sdist (which fails
+# here). It is never installed, so state its metadata instead of building it.
+[[tool.uv.dependency-metadata]]
+name = "opencv-python"
+version = "4.11.0.86"
+requires-dist = ["numpy>=1.21.2"]

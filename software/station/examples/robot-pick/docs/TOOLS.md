@@ -1,0 +1,69 @@
+# Robot tools: Python, HTTP API, Claude agent
+
+All three use the same six tools (`robot_pick/agent/tools.py`). Objects are named by id. No tool
+takes coordinates: the code works out all positions and grasps.
+
+| tool | input | what it does |
+|---|---|---|
+| `describe_scene` | none | Summary of the remembered objects. Does not look again. |
+| `find_objects` | `query` (`""` = all) | Up to 5 matches from memory, each with id, label, colour, status (present / remembered / gone), age, confidence, position in words and cm, and whether the arm can reach it. |
+| `refresh_view` | `look_for` (list of extra words) | Moves to the view pose (real arm only) and runs detection on both cameras. Returns what it saw, what is new, what is missing, and the frame path. |
+| `plan_grasp` | `object_id` | No motion. Returns a `plan_id` if feasible; otherwise why not: out of reach, wider than the jaws, flat or gone. |
+| `execute` | `plan_id` | Moves above the object, looks again close up, grasps across the narrow side, lifts and checks the grip. Returns `picked` true/false and the reason. |
+| `put_down` | none | Puts the held object back where it was picked, opens the jaws and lifts. |
+
+**Safety.** Motion is simulated (in the digital twin) unless the command has `--real`. With `--real`,
+every move still asks for `go` in the terminal running the tools, and an HTTP request waits until
+someone answers there. The cameras are always real.
+
+## Python
+
+```python
+from robot_pick.app.cli import load_config
+from robot_pick.agent.tools import RobotTools
+
+t = RobotTools(load_config(), real=False, backend="yolo_world")
+t.call("refresh_view", {"look_for": ["red ball"]})
+ball = t.call("find_objects", {"query": "red ball"})["objects"][0]
+plan = t.call("plan_grasp", {"object_id": ball["id"]})
+if plan["feasible"]:
+    print(t.call("execute", {"plan_id": plan["plan_id"]}))
+t.close()
+```
+
+## HTTP API
+
+Start the server with `uv run robot-pick serve [--real] [--backend yolo_world] [--port 8030]`. It
+listens on 127.0.0.1 only and runs one tool at a time.
+
+- `GET /` shows this help.
+- `GET /tools` lists the tools with their JSON input schemas.
+- `POST /tools/<name>` runs a tool; the body is its JSON arguments.
+- `GET /objects` returns the object memory.
+- `GET /frame.jpg` returns the last labelled camera frame.
+
+```
+curl -X POST http://127.0.0.1:8030/tools/refresh_view -d '{"look_for": ["red ball"]}'
+curl -X POST http://127.0.0.1:8030/tools/find_objects -d '{"query": "red ball"}'
+curl -X POST http://127.0.0.1:8030/tools/plan_grasp -d '{"object_id": 3}'
+curl -X POST http://127.0.0.1:8030/tools/execute -d '{"plan_id": "p1"}'
+```
+
+Every result has `ok`. A failed pick is still a normal answer: `ok` is true and `picked` is false. An
+unknown tool returns 404.
+
+## Claude agent
+
+Run `uv run robot-pick agent "grab the red ball" [--real] [--backend yolo_world]`. Leave out the
+message to chat; `--chat` keeps chatting after the first message.
+
+- **Credentials:** `ant auth login`, or set `ANTHROPIC_API_KEY`.
+- **Model:** the `ANTHROPIC_MODEL` environment variable, default `claude-sonnet-5-5`.
+- **Refusal fallback:** if the model declines, the API reruns the request on another model
+  (`fallbacks: "default"`).
+- **Behaviour** (the system prompt in `agent/agent.py`, from PLAN.md P6):
+  - It calls `find_objects` first.
+  - It looks again with `refresh_view` when the object is not present, is old or has low confidence.
+  - If two objects match, it asks which one.
+  - If the object is gone, it says so and does not move.
+  - It explains infeasible plans, and tries once more after a failed pick.

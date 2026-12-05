@@ -1,0 +1,117 @@
+"""Robot tools without hardware: object memory in RAM, no cameras, no arm, a fake Claude."""
+import json
+import threading
+import time
+import urllib.request
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from robot_pick.agent.tools import TOOL_SPECS, RobotTools, position_hint
+from robot_pick.app.cli import load_config
+from robot_pick.memory.db import ObjectDB
+from robot_pick.perception.objects import ObjectObs
+
+CFG = load_config()
+
+
+def _obs(label, x, y, colour="red", size=(0.04, 0.035, 0.03), yaw=0.0):
+    return ObjectObs(label, 0.8, (0, 0, 1, 1), np.array([x, y, size[2] / 2]), size[2], size, yaw,
+                     (0.0, 200.0, 200.0), colour, 500)
+
+
+@pytest.fixture
+def tools():
+    db = ObjectDB(":memory:")
+    db.record([_obs("ball", 0.12, 0.02), _obs("cube", 0.25, 0.0, colour="blue"),
+               _obs("cup", 0.13, -0.04, colour="green", size=(0.09, 0.09, 0.08))])
+    return RobotTools(CFG, db=db, live=False)
+
+
+def test_specs_are_strict_ready():
+    for t in TOOL_SPECS:
+        s = t["input_schema"]
+        assert s["additionalProperties"] is False and set(s["required"]) == set(s["properties"]), t["name"]
+        for p in s["properties"].values():  # no tool takes a position
+            assert p["type"] in ("string", "integer", "array")
+
+
+def test_find_objects_and_hints(tools):
+    r = tools.call("find_objects", {"query": "red ball"})
+    assert r["ok"] and [o["label"] for o in r["objects"]] == ["ball"]
+    o = r["objects"][0]
+    assert o["status"] == "present" and o["reachable"] and o["colour"] == "red"
+    assert "within reach" in o["position_hint"] and "left" in o["position_hint"]
+    assert len(tools.call("find_objects", {"query": ""})["objects"]) == 3
+    assert position_hint(0.25, 0.0, (0.09, 0.155)).endswith("too far to reach")
+
+
+def test_plan_grasp_feasible_and_not(tools):
+    ids = {o["label"]: o["id"] for o in tools.call("find_objects", {"query": ""})["objects"]}
+    ok = tools.call("plan_grasp", {"object_id": ids["ball"]})
+    assert ok["feasible"] and ok["plan_id"] in tools.plans
+    far = tools.call("plan_grasp", {"object_id": ids["cube"]})
+    assert not far["feasible"] and far["plan_id"] is None and "too far" in far["reason"]
+    wide = tools.call("plan_grasp", {"object_id": ids["cup"]})
+    assert not wide["feasible"] and "wider than the jaws" in wide["reason"]
+    assert not tools.call("plan_grasp", {"object_id": 999})["ok"]
+
+
+def test_bad_calls_do_not_raise(tools):
+    assert "unknown tool" in tools.call("fly", {})["error"]
+    assert "missing" in tools.call("plan_grasp", {})["error"]
+    assert "unexpected" in tools.call("find_objects", {"query": "", "x": 1})["error"]
+    assert "no plan" in tools.call("execute", {"plan_id": "nope"})["error"]
+    assert "not holding" in tools.call("put_down", {})["error"]
+
+
+def test_http_api(tools):
+    from robot_pick.app.api import make_server
+
+    httpd = make_server(tools, 0)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        specs = json.load(urllib.request.urlopen(f"{base}/tools"))
+        assert {t["name"] for t in specs} >= {"find_objects", "plan_grasp", "execute"}
+        req = urllib.request.Request(f"{base}/tools/find_objects", data=json.dumps({"query": "ball"}).encode(),
+                                     method="POST")
+        r = json.load(urllib.request.urlopen(req))
+        assert r["ok"] and r["objects"][0]["label"] == "ball"
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/tools/fly", data=b"{}", method="POST"))
+        assert e.value.code == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+class FakeClient:
+    """Answers like the Messages API: first a find_objects call, then a text reply."""
+
+    def __init__(self):
+        self.requests = []
+        self.beta = NS(messages=NS(create=self._create))
+
+    def _create(self, **kw):
+        self.requests.append(json.loads(json.dumps(kw["messages"], default=lambda o: o.__dict__)))
+        if len(self.requests) == 1:
+            return NS(stop_reason="tool_use", content=[
+                NS(type="text", text="Looking it up."),
+                NS(type="tool_use", id="tu1", name="find_objects", input={"query": "red ball"})])
+        return NS(stop_reason="end_turn", content=[NS(type="text", text="The red ball is #1, within reach.")])
+
+
+def test_agent_loop_runs_tools_and_returns_the_reply(tools):
+    from robot_pick.agent.agent import Agent, tools_for_api
+
+    assert all(t["strict"] for t in tools_for_api())
+    fake = FakeClient()
+    agent = Agent(tools, client=fake, out=lambda *_: None)
+    assert agent.send("where is the red ball?") == "The red ball is #1, within reach."
+    result_msg = fake.requests[1][-1]
+    assert result_msg["role"] == "user" and result_msg["content"][0]["tool_use_id"] == "tu1"
+    payload = json.loads(result_msg["content"][0]["content"])
+    assert payload["objects"][0]["label"] == "ball" and result_msg["content"][0]["is_error"] is False

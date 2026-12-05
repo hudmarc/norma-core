@@ -82,7 +82,9 @@ class Scene:
     def observe(self, prompts: list[str], *, settle_s: float = 0.3) -> dict:
         import cv2
 
-        from robot_pick.perception.detect import nms
+        from dataclasses import replace
+
+        from robot_pick.perception.detect import canonical_label, nms
         from robot_pick.perception.objects import (annotate, draw_reach, localize, merge_views, should_be_visible,
                                                    table_footprint)
 
@@ -107,7 +109,8 @@ class Scene:
         det_ms = {}
         for cam in cams:
             td = time.perf_counter()
-            found = nms(self.detector.detect(images[cam], prompts))
+            found = nms([replace(d, label=canonical_label(d.label), phrase=d.phrase or d.label)
+                         for d in self.detector.detect(images[cam], prompts)])
             det_ms[cam] = (time.perf_counter() - td) * 1000
             for d in found:
                 if (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]) > max_frac * area:
@@ -125,7 +128,8 @@ class Scene:
         located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask, camera=cam,
                             baseline_m=self.depth.rect.baseline_m) for cam, d in dets]
         idx = [i for i, o in enumerate(located) if o is not None]
-        merged, where = merge_views([located[i] for i in idx])
+        prefer = list(dict.fromkeys(canonical_label(p) for p in prompts))
+        merged, where = merge_views([located[i] for i in idx], prefer=prefer)
         ids = self.db.record(merged, should_see=lambda p: should_be_visible(p, T_bc, K, depth), camera=T_bc)
         det_obj = [None] * len(dets)  # per detection: (db id, merged object) or None
         for k, i in enumerate(idx):
@@ -403,6 +407,15 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
         return {"ok": False, "first": o1, "reason": f"{rad * 100:.1f} cm from the base axis, outside the reachable "
                 f"band {lo * 100:.0f}-{hi * 100:.0f} cm (light blue arcs in the live view)"}
     yaw = yaw_for(o1) if yaw_for else _yaw(cfg)
+    return approach_and_refine(cfg, safe, scene, query, o1, yaw=yaw, real=real)
+
+
+def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw: float, real: bool) -> dict:
+    """Move straight above the estimate o1 (view height, jaws at yaw) and observe again from there: closer,
+    and in nearly the pose the grasp starts from. Returns {ok, first, close, shift_m, yaw, reason}."""
+    from robot_pick.arm.driver import down
+
+    prompts = _prompts(cfg, [query])
     z_view = cfg["poses"]["view"][2]
     m = safe.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), label="above it, to look again")
     if not m.get("ok"):
@@ -527,12 +540,65 @@ def _touch_summary(rows: list) -> int:
     return 0 if ok else 1
 
 
-def cmd_pick(cfg: dict, args) -> int:
-    """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
+def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: bool, backend: str,
+                   shift_m: float = math.nan) -> dict:
+    """From an object estimate (best: the close look from above it): plan the grasp, turn the jaws, open,
+    hover, descend, close, check, lift, check again. Logs to data/picks.csv.
+    Returns {ok, picked, plan, closed_mm, after_lift_mm, stopped_at, reason}."""
     from robot_pick.arm.driver import down
-    from robot_pick.planning.grasp import grasp_yaw, holding, plan_grasp
+    from robot_pick.planning.grasp import holding, plan_grasp
 
     g = cfg["grasp"]
+    plan = plan_grasp(o, look_yaw, g)
+    print(plan.describe())
+    out = {"ok": False, "picked": False, "plan": plan, "closed_mm": None, "after_lift_mm": None,
+           "stopped_at": None, "reason": ""}
+    if not plan.ok:
+        return {**out, "stopped_at": "plan", "reason": plan.reason}
+    if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
+        r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
+        if not r.get("ok"):
+            return {**out, "stopped_at": "turn the jaws", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
+    steps = [
+        ("open", lambda: safe.gripper(plan.open_frac)),
+        ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
+        ("descend", lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="down to grasp height")),
+        ("close", lambda: safe.gripper(0.0)),
+    ]
+    for name, step in steps:
+        r = step()
+        if not r.get("ok"):
+            print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
+            if name in ("descend", "close"):
+                lift(cfg, safe)
+            return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
+    time.sleep(0.4)
+    held, mm = holding(safe.arm.state().gripper, g)
+    print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
+    safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
+    time.sleep(0.4)
+    still, mm2 = holding(safe.arm.state().gripper, g)
+    ok = held and still
+    print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
+    PICK_CSV.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not PICK_CSV.exists()
+    with open(PICK_CSV, "a", newline="") as f:
+        w = csv.writer(f)
+        if new_file:
+            w.writerow(["time", "real", "backend", "query", "x_cm", "y_cm", "top_cm", "yaw_deg", "width_cm",
+                        "view_shift_cm", "closed_mm", "after_lift_mm", "picked"])
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), real, backend, query,
+                    round(plan.x * 100, 1), round(plan.y * 100, 1), round(o.top_z * 100, 1),
+                    round(math.degrees(plan.yaw)), round(plan.width_m * 100, 1),
+                    round(shift_m * 100, 1), round(mm), round(mm2), ok])
+    reason = "" if ok else ("closed on nothing" if not held else "dropped it while lifting")
+    return {**out, "ok": True, "picked": ok, "closed_mm": mm, "after_lift_mm": mm2, "reason": reason}
+
+
+def cmd_pick(cfg: dict, args) -> int:
+    """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
+    from robot_pick.planning.grasp import grasp_yaw
+
     safe = _safe(cfg, args.real)
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
@@ -546,47 +612,9 @@ def cmd_pick(cfg: dict, args) -> int:
         if not fr["ok"]:
             print(f"pick stopped: {fr['reason']}")
             return 1
-        o = fr["close"]
-        plan = plan_grasp(o, fr["yaw"], g)
-        print(plan.describe())
-        if not plan.ok:
-            return 1
-        if abs(math.remainder(plan.yaw - fr["yaw"], math.pi)) > math.radians(10):
-            r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
-            if not r.get("ok"):
-                return 1
-        steps = [
-            ("open", lambda: safe.gripper(plan.open_frac)),
-            ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
-            ("descend", lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="down to grasp height")),
-            ("close", lambda: safe.gripper(0.0)),
-        ]
-        for name, step in steps:
-            r = step()
-            if not r.get("ok"):
-                print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
-                if name in ("descend", "close"):
-                    lift(cfg, safe)
-                return 1
-        time.sleep(0.4)
-        held, mm = holding(safe.arm.state().gripper, g)
-        print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
-        safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
-        time.sleep(0.4)
-        still, mm2 = holding(safe.arm.state().gripper, g)
-        ok = held and still
-        print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
-        PICK_CSV.parent.mkdir(parents=True, exist_ok=True)
-        new_file = not PICK_CSV.exists()
-        with open(PICK_CSV, "a", newline="") as f:
-            w = csv.writer(f)
-            if new_file:
-                w.writerow(["time", "real", "backend", "query", "x_cm", "y_cm", "top_cm", "yaw_deg", "width_cm",
-                            "view_shift_cm", "closed_mm", "after_lift_mm", "picked"])
-            w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), args.real, scene.cfg["detect"]["backend"], args.query,
-                        round(plan.x * 100, 1), round(plan.y * 100, 1), round(o.top_z * 100, 1),
-                        round(math.degrees(plan.yaw)), round(plan.width_m * 100, 1),
-                        round(fr["shift_m"] * 100, 1), round(mm), round(mm2), ok])
+        res = grasp_and_lift(cfg, safe, fr["close"], fr["yaw"], query=args.query, real=args.real,
+                             backend=scene.cfg["detect"]["backend"], shift_m=fr["shift_m"])
+        ok = res["picked"]
         if ok:
             print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
         return 0 if ok else 1
@@ -625,6 +653,28 @@ def add_commands(sub) -> None:
     pk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     pk.add_argument("--real", action="store_true")
     pk.add_argument("--rerun", action="store_true")
+    sv = sub.add_parser("serve", help="HTTP API over the robot tools on 127.0.0.1 (GET / for help). Simulated motion unless --real")
+    sv.add_argument("--port", type=int, default=8030)
+    sv.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    sv.add_argument("--real", action="store_true", help="tools move the REAL arm (each move asks for 'go' in this terminal)")
+    ag = sub.add_parser("agent", help="talk to Claude, which uses the robot tools. Simulated motion unless --real")
+    ag.add_argument("message", nargs="*", help="e.g. grab the red ball (none: chat)")
+    ag.add_argument("--chat", action="store_true", help="keep chatting after the first message")
+    ag.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    ag.add_argument("--real", action="store_true", help="tools move the REAL arm (each move asks for 'go')")
 
 
-COMMANDS = {"self-mask": cmd_self_mask, "observe": cmd_observe, "objects": cmd_objects, "touch": cmd_touch, "touch-test": cmd_touch_test, "pick": cmd_pick}
+def cmd_serve(cfg: dict, args) -> int:
+    from robot_pick.app.api import cmd_serve as run
+
+    return run(cfg, args)
+
+
+def cmd_agent(cfg: dict, args) -> int:
+    from robot_pick.agent.agent import cmd_agent as run
+
+    return run(cfg, args)
+
+
+COMMANDS = {"self-mask": cmd_self_mask, "observe": cmd_observe, "objects": cmd_objects, "touch": cmd_touch,
+            "touch-test": cmd_touch_test, "pick": cmd_pick, "serve": cmd_serve, "agent": cmd_agent}

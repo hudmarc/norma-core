@@ -67,7 +67,8 @@ class ObjectDB:
     def __init__(self, path: Path | str = DB_FILE, assoc_m: float = 0.03, gone_after: int = 2):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.con = sqlite3.connect(str(path))
+        # the API server calls from worker threads, one at a time (it holds a lock): share the connection
+        self.con = sqlite3.connect(str(path), check_same_thread=False)
         self.con.row_factory = sqlite3.Row
         self.con.executescript(SCHEMA)
         self.assoc_m, self.gone_after = assoc_m, gone_after

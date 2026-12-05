@@ -148,7 +148,8 @@ def test_both_cameras_merge_into_one_object():
     left = localize(Box2D("cube", 0.6, _box_of()), img, depth, K, T_BC, camera="L", **kw)
     right = localize(Box2D("cube", 0.9, _box_of(T=T_BC_RIGHT)), img, depth, K, T_BC, camera="R", **kw)
     other = localize(Box2D("cube", 0.5, _box_of()), img, depth, K, T_BC, camera="L", **kw)
-    other = type(other)(**{**other.__dict__, "label": "ball"})  # a different label is never merged
+    other = type(other)(**{**other.__dict__, "label": "ball",  # another thing 2.5 cm away: not merged
+                           "centroid": other.centroid + [0.025, 0, 0]})
     merged, where = merge_views([left, right, other])
     assert len(merged) == 2 and where == [0, 0, 1]
     assert merged[0].cameras == "LR" and merged[0].score == 0.9
@@ -175,3 +176,19 @@ def test_ball_and_red_ball_merge_but_other_colours_do_not():
     assert len(merged) == 1 and merged[0].label == "red cube" and merged[0].cameras == "LR"
     merged, _ = merge_views([left, replace(right, colour="blue")])
     assert len(merged) == 2
+
+
+def test_one_thing_two_names_is_one_object_named_as_asked():
+    """Left camera says 'toy', right says 'ball', same spot: one object, called what the operator asked for."""
+    from dataclasses import replace
+
+    depth, img = render()
+    kw = dict(max_z=TOOL[2, 3] - 0.01, baseline_m=BASELINE)
+    left = localize(Box2D("toy", 0.33, _box_of()), img, depth, K, T_BC, camera="L", **kw)
+    right = localize(Box2D("ball", 0.13, _box_of(T=T_BC_RIGHT)), img, depth, K, T_BC, camera="R", **kw)
+    merged, where = merge_views([left, right], prefer=["ball", "strawberry", "toy"])
+    assert len(merged) == 1 and merged[0].label == "ball" and merged[0].cameras == "LR" and merged[0].score == 0.33
+    merged, _ = merge_views([left, right])  # no preference: the better-scored name
+    assert merged[0].label == "toy"
+    far = replace(right, centroid=right.centroid + [0.02, 0, 0])  # 2 cm apart, different names: two things
+    assert len(merge_views([left, far])[0]) == 2
