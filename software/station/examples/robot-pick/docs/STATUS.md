@@ -314,5 +314,18 @@ model time only (`scripts/compare_depth_models.py`).
     without `--fresh` it adds to the earlier samples.
   - `hand-eye-solve [--square-mm <measured>]`: writes `calib/hand_eye.npz` (default: the config's 28 mm).
 - Tests: 46 passing.
-- **Next:** run the capture on the real arm, then detection, object DB v1 and the
-  touch test.
+
+**Hand-eye result on the real arm (2026-12-05):** `calib/hand_eye.npz`.
+- 12/12 poses captured, 9–22 corners each (185 in all), yaw −84.2°.
+- Camera (rectified left) in the tool frame: (−35.4, −57.1, 64.0) mm, looking along (−0.01, 0.89, −0.45):
+  down the approach axis, tilted back toward the jaws.
+- Cross-check: the sideways offset, 35.4 mm, matches half the stereo baseline (69.7 / 2 = 34.9 mm),
+  as it should for a pair centred on the gripper.
+- Consistency: spread 3.7 mm RMS (worst view 5.5 mm). The board solves 3.0 mm below the table.
+- Reprojection through the arm chain: 17 px mean, 40 px max. Each view against its own PnP: 0.6–1.1 px.
+  - So the images and corners are good. The error is in the arm's reported tool pose: joint
+    calibration and FK, about 3–5 mm here.
+  - A nonlinear reprojection refinement only went 17 → 15 px and put the board 13 mm under the table,
+    so the algebraic solution is kept.
+- Fine for the touch test (2 cm). For a few-mm grasp, the arm's own accuracy is the limit, not the cameras.
+- **Next:** detection, object DB v1 and the touch test.
