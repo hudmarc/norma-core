@@ -75,7 +75,7 @@ class GripperRequest(ServoOptions):
     model_config = ConfigDict(json_schema_extra={"example": {"open": 0.0}})
 
     open: float = Field(ge=0.0, le=1.0, description="0 = closed, 1 = fully open")
-    max_load_pct: float | None = Field(None, ge=1.0, le=50.0, description=(
+    max_load_pct: float | None = Field(None, ge=1.0, le=70.0, description=(  # 70: operator, thin tea-bag tab
         "Grip force cap: the gripper servo's torque limit for this move, in % of its maximum. The jaws stop "
         "wherever the object pushes back this hard. Default: the service setting (50 %)."))
 

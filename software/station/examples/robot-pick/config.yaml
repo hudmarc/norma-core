@@ -199,7 +199,7 @@ teabag:                               # app/teabag.py, `robot-pick teabag --into
   close_frac: 0.0                     # close to the closed floor (empty jaws meet at ~0.06 = reads 3-4.4 mm)
   grip_load_pct: 70                   # operator: under 2 mm jaw width 70 % is allowed ...
   hold_load_pct: 20                   # ... then at once the same goal at this cap: ST3215 > ~25 % for ~2 s = overload (0x20)
-  api_max_load_pct: 50                # the arm API refuses more (elrobot-ik GripperRequest le=50): 70 needs that raised
+  api_max_load_pct: 70                # the arm API allows up to 70 (GripperRequest le=70, raised for the tea-bag tab)
   hang_m: 0.07                        # tab to the bag's bottom when it hangs (the larger of this and the detection's)
   max_hang_m: 0.12
   hold_s: 2.0                         # held still once lifted: the bag stops swinging
