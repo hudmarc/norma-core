@@ -121,7 +121,8 @@ into:                                 # pick --into <container>: carry, lower to
   container_margin_m: 0.015            # keep-out around a container's walls and rim (the lower jaw edge pushed the cup)
   allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture
   drop_sag_m: 0.015
-  drop_radius_tol_m: 0.012
+  drop_radius_tol_m: 0.006
+  release_height_band_m: 0.015       # prefer upright jaws within this much above the lowest release
   max_tilt_deg: 55
   drop_speed_fraction: 0.3
 
@@ -134,6 +135,9 @@ motion:                               # app/blend.py: blended (continuous) pick 
   blend_at: 0.9                       # send the next waypoint when the lead joint is this far along the current one
                                       # (0.95 = closer to the checked corners, more of a slow-down at each waypoint)
   sync: false                         # joint speeds scaled to arrive together; false: all at the lead speed (if wobbly)
+plan:
+  tilt_jaw_floor_m: 0.022            # tilted pick-ups: lowest jaw point (model) this high (sag ~1 cm stretched out)
+
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
   open_margin_m: 0.015                # open this much wider than the object before descending

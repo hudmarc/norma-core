@@ -521,6 +521,39 @@ def _too_tall(cfg: dict, container) -> bool:
     return container.top_z + into.get("held_hang_m", 0.012) + into.get("rim_clear_m", 0.01) > into.get("max_tool_z_m", 0.075)
 
 
+def _posture_table(sim) -> dict:
+    """Every upright release posture [J1 = J3 = J5 = J7 = 0; J2, J4, J6 on a fine grid within the 5 deg margins] with
+    its jaw-tip height, reach, tilt and bearing offset. Depends on the arm model only: computed once (~9 s) and
+    cached in data/release_postures.npz."""
+    import itertools
+
+    if "postures" in _SIM:
+        return _SIM["postures"]
+    from robot_pick import ROOT
+
+    path = ROOT / "data" / "release_postures.npz"
+    if path.is_file():
+        d = dict(np.load(path))
+        _SIM["postures"] = d
+        return d
+    lim = sim.model.limits()
+    m = math.radians(5)
+    rows = []
+    for j2, j4, j6 in itertools.product(np.arange(-80, 0.1, 2.5), np.arange(-30, 90.1, 2.5), np.arange(0, 96.1, 2.0)):
+        q = np.radians([0.0, j2, 0.0, j4, 0.0, j6, 0.0])
+        if np.any(q < lim[:7, 0] + m) or np.any(q > lim[:7, 1] - m):
+            continue
+        T = sim.model.tcp(np.r_[q, 0.5])
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, -T[2, 1]))))
+        rows.append((T[2, 3], math.hypot(T[0, 3], T[1, 3]), tilt, math.atan2(T[1, 3], T[0, 3]), *q))
+    a = np.array(rows)
+    d = {"z": a[:, 0], "r": a[:, 1], "tilt": a[:, 2], "off": a[:, 3], "q": a[:, 4:11]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **d)
+    _SIM["postures"] = d
+    return d
+
+
 def release_over_rim(cfg: dict, safe, container) -> dict:
     """A container too tall to lower into (operator 2026-12-06, the 9 cm paper cup): release with the held object
     just above the rim, from the LOWEST upright posture whose jaw tips clear it (tilted <= into.max_tilt_deg),
@@ -537,19 +570,16 @@ def release_over_rim(cfg: dict, safe, container) -> dict:
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
     rc, bearing = math.hypot(cx, cy), math.atan2(cy, cx)
     need = container.top_z + into.get("held_hang_m", 0.012) + into.get("drop_sag_m", 0.01) + into.get("rim_clear_m", 0.01)
-    lim = sim.model.limits()
-    m = math.radians(5)
-    cands = []
-    for j2, j4, j6 in itertools.product(range(-80, 1, 5), range(-30, 91, 5), range(0, 97, 4)):
-        q = np.radians([0.0, j2, 0.0, j4, 0.0, j6, 0.0])
-        if np.any(q < lim[:7, 0] + m) or np.any(q > lim[:7, 1] - m):
-            continue
-        T = sim.model.tcp(np.r_[q, 0.5])
-        z, r = float(T[2, 3]), math.hypot(T[0, 3], T[1, 3])
-        tilt = math.degrees(math.acos(max(-1.0, min(1.0, -T[2, 1]))))
-        if z >= need and abs(r - rc) <= into.get("drop_radius_tol_m", 0.012) and tilt <= into.get("max_tilt_deg", 45):
-            cands.append((z, tilt, q, math.atan2(T[1, 3], T[0, 3])))
-    cands.sort(key=lambda c: (round(c[0], 3), c[1]))  # lowest release first
+    tab = _posture_table(sim)
+    tol = into.get("drop_radius_tol_m", 0.006)
+    sel = (tab["z"] >= need) & (np.abs(tab["r"] - rc) <= tol) & (tab["tilt"] <= into.get("max_tilt_deg", 45))
+    cands = [(float(z), float(t), np.array(q, float), float(o)) for z, t, q, o in
+             zip(tab["z"][sel], tab["tilt"][sel], tab["q"][sel], tab["off"][sel])]
+    zmin = min((c[0] for c in cands), default=0.0)
+    band = into.get("release_height_band_m", 0.015)
+    # within `band` of the lowest release, the most upright jaws first: a berry let go from steeply tilted jaws rolls
+    # off the lower jaw sideways (2026-12-06: a strawberry released at 42 deg hit the rim and nearly fell out)
+    cands.sort(key=lambda c: (c[0] > zmin + band, round(c[1]), c[0]))
     keep = _keepouts(cfg, None, "out")
     for z, tilt, q, off in cands[:40]:
         q[6] = q_now[6]
