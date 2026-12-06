@@ -91,6 +91,9 @@ class GoalsRequest(ServoOptions):
     gripper: float | None = Field(default=None, ge=0.0, le=1.0, description=(
         "jaw opening (0 closed .. 1 open) to reach during this segment, moved with the arm; omitted: the gripper is "
         "not written (a grip on an object survives)"))
+    sync: bool = Field(default=True, description=(
+        "true: each joint's speed scaled to its distance to go (all arrive together, straight joint line); false: every "
+        "joint at `speed` (short moves finish first, as move-to)"))
     after_ticket: int | None = Field(default=None, description=(
         "the `ticket` of the previous /goals call of the same blended motion: refused with 409 `superseded` if any "
         "other command (HOLD, a move, the gripper, torque) took the arm since"))

@@ -11,6 +11,8 @@ Config (all optional):
   motion.transit_speed_fraction   lead-joint speed of transit moves (default: safety.speed_fraction)
   motion.accel                    servo Acc register of the lead joint (default 10, as every move so far)
   motion.blend_at                 send the next goal at this fraction of the current segment (default 0.85)
+  motion.sync                     true: joint speeds scaled so all arrive together (straight joint line); false:
+                                  every joint at the lead speed (the equal-speed path, as move-to with sync off)
 A move given as (fn, fraction) keeps its own slower fraction (carry, drop, hover/descent speed).
 """
 from __future__ import annotations
@@ -76,7 +78,7 @@ def run(cfg: dict, safe, label: str, moves: list, *, fraction: float | None = No
     if not qs:
         return r
     out = safe.run_blended([q[:7] for q in qs], labels=names, speed=speeds, accel=int(m.get("accel", 10)),
-                           blend_at=float(m.get("blend_at", 0.85)), grippers=grippers)
+                           blend_at=float(m.get("blend_at", 0.85)), grippers=grippers, sync=bool(m.get("sync", True)))
     if out.get("ok"):
         safe._motion_goal = qs[-1].copy()  # the next IK seed, where the move helpers use one
     return out

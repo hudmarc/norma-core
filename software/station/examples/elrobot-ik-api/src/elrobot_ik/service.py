@@ -389,7 +389,7 @@ class ArmService:
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
     async def drive_joints(self, arm_id: str, angles: list[float], *, speed, accel, wait: bool,
-                           after_ticket: int | None = None, gripper: float | None = None) -> dict:
+                           after_ticket: int | None = None, gripper: float | None = None, sync: bool = True) -> dict:
         """Joint goals for motors 1-7 (rad), synchronized: each joint's servo speed is the request's `speed` scaled
         by its distance to go over the lead joint's (from where the joints ARE: at a blend point they still owe the
         rest of the previous segment), so all arrive together on the straight joint line; every joint gets the
@@ -400,7 +400,8 @@ class ArmService:
         the same blended motion; if any other command (HOLD, a move, the gripper, torque) took the arm since, the
         goals are refused (409 superseded): a HOLD is never overridden by the rest of a blend. `gripper` (0..1):
         the jaws move to that opening during this segment (torque-capped like any gripper move); omitted, the
-        gripper is not written at all (a squeeze on a held object survives)."""
+        gripper is not written at all (a squeeze on a held object survives). `sync=False`: every joint at `speed`
+        (the equal-speed executor's path: short moves finish first), e.g. if synchronized speeds look wobbly."""
         if len(angles) not in (7, 8):
             raise ServiceError(422, "invalid_request", "joints_rad needs 7 angles (motors 1-7)")
         bus = self.resolve(arm_id)
@@ -416,7 +417,7 @@ class ArmService:
         accel = max(1, min(accel, self.settings.max_accel))
         dist = {i: step_distance(goals[i], bus.motor(i).steps) for i in ids}
         lead = max(d for i, d in dist.items() if i != GRIPPER_MOTOR)  # the gripper follows the arm's timing
-        speeds = {i: int(clamp(math.ceil(speed * dist[i] / lead) if lead else speed, self.settings.sync_min_speed, speed))
+        speeds = {i: int(clamp(math.ceil(speed * dist[i] / lead) if lead and sync else speed, self.settings.sync_min_speed, speed))
                   for i in ids}
         accels = {i: accel for i in ids}
         duration = trapezoid_duration(lead, speed, accel_steps_s2(accel))

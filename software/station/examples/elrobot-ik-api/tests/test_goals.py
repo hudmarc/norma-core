@@ -175,3 +175,10 @@ async def test_goals_with_a_gripper_opening_move_the_jaws_with_the_arm(model, so
     with pytest.raises(ServiceError) as e:
         await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False, gripper=1.5)
     assert e.value.code == "invalid_gripper"
+
+
+async def test_goals_without_sync_give_every_joint_the_lead_speed(model, solver):
+    svc, client = make_service(model, solver, frame())
+    client.set_frame(at(svc, READY))
+    out = await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False, sync=False)
+    assert out["speeds"] == [450] * 7 and out["accels"] == [10] * 7

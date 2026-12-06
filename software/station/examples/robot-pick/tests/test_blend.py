@@ -262,3 +262,16 @@ def test_jaws_open_on_the_way_down_only_where_the_move_asks_for_it(twin):
     assert r["ok"], r
     assert sent == [None, 0.8]
     assert real.arm.state().gripper == pytest.approx(0.8)
+
+
+def test_motion_sync_false_asks_for_equal_joint_speeds(twin):
+    real, _ = twin
+    kws = []
+    send = real.arm.send_goals
+    real.arm.send_goals = lambda q, speed, accel=10, wait=False, **kw: kws.append(kw) or send(q, speed, accel, wait, **kw)
+    assert blend.run(cfg_blend(True, sync=False), real, "above, hover", legs())["ok"]
+    assert [k.get("sync") for k in kws] == [False, False]
+    kws.clear()
+    real.arm.q[:] = LOOK
+    assert blend.run(cfg_blend(True), real, "above, hover", legs())["ok"]
+    assert [k.get("sync", True) for k in kws] == [True, True]

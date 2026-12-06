@@ -113,7 +113,8 @@ async def goals(arm_id: str, body: GoalsRequest, request: Request) -> dict:
     (422 `collision` / `limit_violation`, 409, 503).
     """
     return await get_service(request).drive_joints(arm_id, body.joints_rad, speed=body.speed, accel=body.accel,
-                                                   wait=body.wait, after_ticket=body.after_ticket, gripper=body.gripper)
+                                                   wait=body.wait, after_ticket=body.after_ticket, gripper=body.gripper,
+                                                   sync=body.sync)
 
 
 @router.post("/arms/{arm_id}/gripper", tags=["motion"], summary="Open or close the jaws", response_model=GripperResponse)

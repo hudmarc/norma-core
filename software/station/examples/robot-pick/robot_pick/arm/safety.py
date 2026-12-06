@@ -287,7 +287,7 @@ class SafeArm:
     # -- blended (continuous) motion through joint waypoints ---------------------------------------------
 
     def run_blended(self, qs, *, labels: list[str] | None = None, label: str = "", speed=None,
-                    accel: int = 10, blend_at: float = 0.85, grippers: list | None = None) -> dict:
+                    accel: int = 10, blend_at: float = 0.85, grippers: list | None = None, sync: bool = True) -> dict:
         """ONE continuous motion through joint waypoints (arm joints 1-7, rad), e.g. the goals the twin reached.
 
         Every segment is checked here first exactly like a single move (limits, table, meshes, work area, joint
@@ -332,6 +332,7 @@ class SafeArm:
                 return {"ok": False, "status": "cancelled"}
         for p in paths:
             self._set_status(p, "moving")
+        self._blend_sync = sync
         motion = self._run_with_estop(lambda: self._blend(qs, speeds, accel, blend_at, grippers))
         st = motion.get("status")
         if bad := self._after_motion(motion):
@@ -362,7 +363,8 @@ class SafeArm:
             speed = speeds[k]
             # after_ticket: if a HOLD (watchdog, operator) or any other command took the arm since the previous goal,
             # the API refuses this one (409) and the loop holds: a HOLD is never overridden by the rest of the blend
-            r = arm.send_goals(q7, speed, accel, wait=last, after_ticket=ticket, gripper=grippers[k])
+            kw = {} if getattr(self, "_blend_sync", True) else {"sync": False}
+            r = arm.send_goals(q7, speed, accel, wait=last, after_ticket=ticket, gripper=grippers[k], **kw)
             ticket = r.get("ticket", ticket)
             m = dict(r.get("motion") or {})
             if last:
