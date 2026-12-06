@@ -169,3 +169,9 @@ Labels: **offline** = no hardware; **physical** = on the arm.
   calib/hand_eye.npz (old one in git). The remaining +12 mm matches the arm's sag (12-05 touch-off: real tool
   9-11 mm below FK); it is pose dependent.
 - A hand was resting on the board under the arm during the check (arm holding still): no motion until hands clear.
+
+### 04:36 physical (read-only) - observe from the look pose - data/observations/observe_20261206-043558.jpg
+- Camera sees the table from x 6 to 49 cm. Found: "grey cup" (41.1, 18.6) cm, red strawberry "toy" (38.9, 10.7) cm,
+  board ("cube", 24 x 12 cm, centre (31.0, -8.4)), two spurious "white cup" hits. Grounding DINO 5.7 s per pair.
+- Every object is 41-45 cm from the base: outside the gripper-down reach (r 9-15.5 cm, config touch.reach_r_m),
+  the workspace box (x <= 30 cm) and the 40 cm work area. The cup has to be placed within reach.
