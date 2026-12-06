@@ -181,7 +181,7 @@ def test_around_prints_the_window_by_relative_or_absolute_time(tmp_path):
     assert "9.4V" in text and "T0" in text and "m1 " not in text  # only the requested motors
     assert 10 <= sum(ln.lstrip().startswith("t+") for ln in rel) <= 11  # +-0.1 s at 50 Hz (edges are float-rounded)
     near_start = []
-    stopcheck.around(sess, sess.t0 + 0.4, 0.05, None, out=near_start.append)
+    stopcheck.around(sess, sess.t0 + 0.4, 0.1, None, out=near_start.append)  # cmd records land ~60 ms after the send
     assert any("EVENT move_start" in ln for ln in near_start) and any("cmd   sync_write goal" in ln for ln in near_start)
 
 
