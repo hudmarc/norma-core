@@ -384,6 +384,12 @@ class SafeArm:
                 q_prev = q7
                 continue
             expect = float(r.get("duration_s") or abs(d[lead]) * STEPS_PER_RAD / max(1, speed))
+            if abs(d[lead]) < math.radians(3.0):  # a small step (e.g. 1 of 10 in a straight lift): the ~1 deg P-only sag
+                # is the same size as the step, so progress reads negative (tea bag lift held at -49 %, 2026-12-06):
+                # give it its time instead of judging progress
+                time.sleep(min(max(expect, 0.05), 1.0))
+                q_prev = q7
+                continue
             t0 = time.monotonic()
             bad_polls = 0
             while True:
