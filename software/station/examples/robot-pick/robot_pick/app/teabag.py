@@ -464,9 +464,15 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
             f"{cup.top_z * 100:.1f} cm rim; over the cup the arm reaches {top_cup * 100:.1f} cm (tilt <= "
             f"{t['max_tilt_deg']:.0f} deg): at most {info['max_hang'] * 100:.1f} cm of hang")}
     steps = []
-    # 1. straight up at the tab (the bag leaves the table on the way: no bag check until it hangs free)
+    # 1. straight up at the tab (the bag leaves the table on the way: no bag check until it hangs free), to the carry
+    #    height, or as high as the arm reaches there (at least the bag clear of the table by lift_clear_m)
     z_free = hang + t["sag_m"] + 0.005
-    ups = [(x, y, z) for z in np.arange(z_grip + t["step_m"], z_carry, t["step_m"])] + [(x, y, z_carry)]
+    z_hold = min(z_carry, pl.max_height_over(x, y) - t["tol_m"])
+    if z_hold < hang + t["sag_m"] + t["lift_clear_m"]:
+        return {"ok": False, "info": info, "problem": (
+            f"the arm cannot lift the tab {(hang + t['sag_m'] + t['lift_clear_m']) * 100:.1f} cm up where it lies "
+            f"({math.hypot(x, y) * 100:.1f} cm out): a bag hanging {hang * 100:.1f} cm would not leave the table")}
+    ups = [(x, y, z) for z in np.arange(z_grip + t["step_m"], z_hold - 1e-3, t["step_m"])] + [(x, y, z_hold)]
     k = next((i for i, p in enumerate(ups) if p[2] >= z_free), len(ups) - 1)
     lo, hi = ups[:k + 1], ups[k + 1:]  # the bag is checked from the first waypoint where it hangs free
     qs, why = pl.line(lo, "straight up", bag="off")
@@ -477,10 +483,23 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
         return {"ok": False, "info": info, "problem": why}
     steps.append(("straight up", "move", qs + qs2, t["speed_fraction"]))
     steps.append((f"hold {t['hold_s']:.0f} s (the bag stops swinging)", "pause", t["hold_s"], None))
-    # 2. carry over the cup centre at the carry height
-    qs, why = pl.line(_steps_between((x, y, z_carry), (cx, cy, z_carry), 2 * t["step_m"]), "over the cup", bag="hang")
+    info["z_hold"] = z_hold
+    # 2. carry over the cup centre, rising to the carry height: around the base first (reach and bearing
+    #    interpolated: no shortcut near the base, where the arm cannot reach high), else the straight line
+    q_lift = pl.sim.arm.q.copy()
+    r0, b0, r1 = math.hypot(x, y), math.atan2(y, x), math.hypot(cx, cy)
+    b1 = b0 + math.remainder(math.atan2(cy, cx) - b0, 2 * math.pi)
+    n = max(1, int(math.ceil(max(abs(r1 - r0), abs(b1 - b0) * max(r0, r1), z_carry - z_hold) / (2 * t["step_m"]))))
+    arc = [((r0 + (r1 - r0) * s) * math.cos(b0 + (b1 - b0) * s), (r0 + (r1 - r0) * s) * math.sin(b0 + (b1 - b0) * s),
+            z_hold + (z_carry - z_hold) * min(1.0, 2 * s)) for s in (np.arange(1, n + 1) / n)]  # up in the first half
+    qs, why = pl.line(arc, "over the cup", bag="hang")
     if qs is None:
-        return {"ok": False, "info": info, "problem": why}
+        pl.sim.arm.q = q_lift.copy()
+        sl = _steps_between((x, y, z_hold), (cx, cy, z_carry), 2 * t["step_m"])
+        straight = [(px, py, z_hold + (z_carry - z_hold) * min(1.0, 2 * k / len(sl))) for k, (px, py, _) in enumerate(sl, 1)]
+        qs, why2 = pl.line(straight, "over the cup (straight)", bag="hang")
+        if qs is None:
+            return {"ok": False, "info": info, "problem": f"{why} | {why2}"}
     steps.append(("over the cup", "move", qs, t["speed_fraction"]))
     steps.append((f"settle {t['settle_s']:.1f} s", "pause", t["settle_s"], None))
     # 3. lower centred: the bag goes in, the jaws stay above the rim
@@ -504,27 +523,44 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
             tried.append(bad)
             continue
         p = pl.sim.model.tcp(pl.sim.arm.q)[:3, 3]
-        down_pts = _steps_between(p, (p[0], p[1], p[2] - t["lower_outside_m"]), t["step_m"])
         q_mid = pl.sim.arm.q.copy()
-        qs_dn, bad = pl.line(down_pts, "down outside", bag="off")  # the bag is in the cup, the string over the rim
-        if qs_dn is None:
-            tried.append(bad)
-            pl.sim.arm.q = q_mid
+        found = None
+        for f in (1.0, 2 / 3, 1 / 3, 0.0):  # down a little: as much of lower_outside_m as keeps the open jaws off the cup
+            pl.sim.arm.q = q_mid.copy()
+            qs_dn = []
+            if f:
+                down_pts = _steps_between(p, (p[0], p[1], p[2] - f * t["lower_outside_m"]), t["step_m"])
+                qs_dn, bad = pl.line(down_pts, "down outside", bag="off")  # the bag is in the cup, the string over the rim
+                if qs_dn is None:
+                    tried.append(bad)
+                    continue
+            q_low = pl.sim.arm.q.copy()
+            with contextlib.redirect_stdout(io.StringIO()):
+                pl.sim.gripper(min(1.0, pl.sim.arm.state().gripper + t["release_open_frac"]))  # let go: the jaws open
+            q_open = pl.sim.arm.q.copy()
+            if hit := pl.scene._hits(pl.sim, [q_open], pl.keep):
+                tried.append(f"let go {f * t['lower_outside_m'] * 100:.0f} cm down: {hit}")
+                continue
+            ups = [q for q in reversed(qs_dn[:-1])] + [q_out]  # straight back up the way it came down
+            bad = next((b for b in (pl.check_move(q, "up, outside the cup") for q in ups) if b), "")
+            if bad:
+                tried.append(bad)
+                continue
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = scene.go_view(pl.cfg, pl.sim)
+            if not r.get("ok"):
+                tried.append(f"back to look: {'; '.join(r.get('problems', [])) or r.get('status')}")
+                continue
+            found = (qs_dn, q_low, ups)
+            break
+        if found is None:
             continue
-        q_low = pl.sim.arm.q.copy()
-        bad = pl.check_move(q_in[:7], "up, away from the tab")
-        if bad:
-            tried.append(bad)
-            continue
-        with contextlib.redirect_stdout(io.StringIO()):
-            r = scene.go_view(pl.cfg, pl.sim)
-        if not r.get("ok"):
-            tried.append(f"back to look: {'; '.join(r.get('problems', [])) or r.get('status')}")
-            continue
-        steps += [("tab out past the rim", "move", [q_out], t["lower_speed_fraction"]),
-                  ("down outside", "move", qs_dn, t["lower_speed_fraction"]),
-                  ("let go of the tab", "release", t["release_open_frac"], None),
-                  ("up, away", "move", [q_in[:7].copy()], t["speed_fraction"]),
+        qs_dn, q_low, ups = found
+        steps += [("tab out past the rim", "move", [q_out], t["lower_speed_fraction"])]
+        if qs_dn:
+            steps += [("down outside", "move", qs_dn, t["lower_speed_fraction"])]
+        steps += [("let go of the tab", "release", t["release_open_frac"], None),
+                  ("up, outside the cup", "move", [q[:7].copy() for q in ups], t["speed_fraction"]),
                   ("back to look", "look", None, None)]
         tip = pl.sim.model.tcp(q_low)[:3, 3]
         info.update(out_side="+" if sgn > 0 else "-", swing_deg=math.degrees(sgn * delta),
@@ -563,8 +599,9 @@ def describe_plan(p: dict) -> str:
     i = p.get("info", {})
     lines = []
     if "z_carry" in i:
-        lines.append(f"  bag hangs {i['hang'] * 100:.1f} cm; carried with the tab at {i['z_carry'] * 100:.1f} cm (model), "
-                     f"lowered to {i['z_in'] * 100:.1f} cm; this cup position allows up to {i['max_hang'] * 100:.1f} cm of hang")
+        lines.append(f"  bag hangs {i['hang'] * 100:.1f} cm; tab lifted to {i.get('z_hold', i['z_carry']) * 100:.1f} cm and held, "
+                     f"carried at {i['z_carry'] * 100:.1f} cm (model), lowered to {i['z_in'] * 100:.1f} cm; this cup "
+                     f"position allows up to {i['max_hang'] * 100:.1f} cm of hang")
     if "tilt" in i:
         how = "gripper-down" if not i["tilt"] else f"tilted {i['tilt']:.0f} deg outward (raised {i['dz'] * 1000:.0f} mm)"
         lines.append(f"  grasp: {how}, jaws {math.degrees(i['yaw']):.0f} deg, open {i['open_frac'] * 50:.0f} mm")

@@ -244,6 +244,17 @@ def replay(sim, p, tab, hang=0.07):
             assert math.hypot(pt[0] - CUP.centroid[0], pt[1] - CUP.centroid[1]) < CUP.radius - t["bag_radius_m"]
 
 
+@pytest.mark.parametrize("xy,hang,into", [((0.12, -0.02), 0.12, 0.02), ((0.22, -0.05), 0.12, 0.02),
+                                          ((0.14, 0.03), 0.07, 0.04)])
+def test_a_longer_string_or_a_deeper_bag_still_passes(twin, xy, hang, into):
+    cfg = cfg_with(into_m=into)
+    tab = teabag.Tab(np.array(xy), 0.002, 0.3, 0.025, 0.015)
+    p = teabag.plan_teabag(cfg, twin, LOOK, tab, CUP, hang)
+    assert p["ok"], p.get("problem")
+    x, y, z = p["info"]["release_at"]
+    assert math.hypot(x - CUP.centroid[0], y - CUP.centroid[1]) >= CUP.radius + 0.008
+
+
 def test_jaws_below_the_rim_inside_the_cup_are_rejected(twin):
     pl = teabag.Planner(CFG, twin, CUP)
     twin.arm.q = np.array(LOOK, float)
