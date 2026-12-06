@@ -409,6 +409,14 @@ def test_home_goes_slowly_to_the_recorded_pose_and_holds(tmp_path):
     assert all(m.torque for m in bus.m.values()) and {i: m.pos for i, m in bus.m.items()} == home
 
 
+def test_home_writes_goal_present_first_even_when_holding(tmp_path):
+    pos = {i: 2000 + 10 * i for i in range(1, 9)}
+    bus = FakeBus(motors={i: R.Motor(p - 5, p, True, 7.6, "") for i, p in pos.items()})  # holding, sagged 5
+    assert run(bus, mode_spec("home", tmp_path, home=pos))[0] == R.OK
+    assert bus.writes[0] == [("goal", {i: p - 5 for i, p in pos.items()})]
+    assert goal_packs(bus)[-1] == pos
+
+
 def test_home_refuses_a_motor_more_than_60_deg_away(tmp_path):
     pos = {i: 2000 for i in range(1, 9)}
     home = {**pos, 3: 2000 + 700}  # 61.5 deg

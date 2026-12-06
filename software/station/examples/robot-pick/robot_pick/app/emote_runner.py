@@ -249,6 +249,8 @@ async def run(bus, spec: dict, log=print) -> int:
         if mode == "relax":
             return await _relax(bus, spec, motors, log)
         start, hold = start_positions(spec, motors)
+        if mode == "home":  # goal := present on all 8 first (lead 11:20), whether they hold or not
+            hold = {m: motors[m].pos for m in (int(x) for x in spec["motors"])}
         targets = plan_home(spec, motors) if mode == "home" else plan_targets(spec, start)
     except Refused as e:
         log(f"{mode} refused, nothing written: {e}")
@@ -257,7 +259,8 @@ async def run(bus, spec: dict, log=print) -> int:
     ids = [int(m) for m in spec["motors"]]
     accel = int(spec["accel"])
     tol, stall_tol = int(spec.get("tol_steps", 15)), int(spec.get("stall_tol_steps", 60))
-    log(f"{mode} {spec.get('name', '?')} on bus {spec['bus']}: motors {ids}, start {start}, "
+    label = mode if spec.get("name") == mode else f"{mode} {spec.get('name', '?')}"
+    log(f"{label} on bus {spec['bus']}: motors {ids}, start {start}, "
         f"{len(targets)} goals at {[frame_speed(spec, k) for k in range(len(targets))]} steps/s")
     written = True  # from here on a write may have landed: any failure ends with goal := present
     try:
@@ -305,7 +308,7 @@ async def run(bus, spec: dict, log=print) -> int:
                         raise Abort(f"stalled at keyframe {k}: motors {far} steps short after {t_max:.1f} s")
                     break  # sag under load, within stall_tol: carry on
             cur = goals
-        log(f"{mode} {spec.get('name', '?')} done: " + ("at home, holding" if mode == "home" else "back at the start"))
+        log(f"{label} done: " +("at home, holding" if mode == "home" else "back at the start"))
         return OK
     except Abort as e:
         log(f"{mode} ABORTED: {e}")
