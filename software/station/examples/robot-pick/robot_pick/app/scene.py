@@ -450,6 +450,32 @@ def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
     return r
 
 
+def _rim_centre(obs, radius: float):
+    """The centre of a round container from its measured points: least-squares circle of the KNOWN radius through
+    the points near the top (the rim and the upper wall). The plain centroid leans toward the side the cameras
+    see (operator 2026-12-06: fruit released at the edge of the cup, not its centre). None if too few points."""
+    P = getattr(obs, "points", None)
+    if P is None or len(P) < 30:
+        return None
+    top = float(np.percentile(P[:, 2], 95))
+    R = P[P[:, 2] > top - 0.02][:, :2]
+    if len(R) < 20:
+        return None
+    c = R.mean(axis=0)
+    for _ in range(50):  # Gauss-Newton on sum (|p - c| - r)^2 with r fixed
+        d = R - c
+        n = np.linalg.norm(d, axis=1) + 1e-9
+        res = n - radius
+        J = -d / n[:, None]
+        step, *_ = np.linalg.lstsq(J, -res, rcond=None)
+        c = c + step
+        if np.linalg.norm(step) < 1e-5:
+            break
+    if np.linalg.norm(c - obs.centroid[:2]) > 1.5 * radius:
+        return None  # did not converge to anything sensible
+    return c
+
+
 def _container_from_2d(cfg: dict, r: dict, name: str):
     """A container the detector boxes but depth cannot localize (transparent): its centre where the ray through
     the box centre meets its known half height (config into.known_containers.<name>: height_m, diameter_m)."""
@@ -1187,8 +1213,14 @@ def cmd_pick(cfg: dict, args) -> int:
 
                 container = copy.copy(container)
                 h, dia = float(known["height_m"]), float(known["diameter_m"])
+                c0 = container.centroid[:2].copy()
+                fit = _rim_centre(container, dia / 2)
+                if fit is not None:
+                    container.centroid = np.array([fit[0], fit[1], h / 2])
                 container.top_z, container.size, container.yaw = h, (dia, dia, h), 0.0
-                print(f"  {args.into}: using its known size ({dia * 100:.1f} cm across, {h * 100:.1f} cm high)")
+                print(f"  {args.into}: using its known size ({dia * 100:.1f} cm across, {h * 100:.1f} cm high)"
+                      + (f"; rim circle fit moved its centre {np.linalg.norm(container.centroid[:2] - c0) * 100:.1f} cm to "
+                         f"({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm" if fit is not None else ""))
             if container is None:
                 print(f"pick stopped: no {args.into!r} located (see the live view)")
                 return 1
