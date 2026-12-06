@@ -511,7 +511,9 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
     qs2, why = pl.line(hi, "straight up", bag="hang")
     if qs2 is None:
         return {"ok": False, "info": info, "problem": why}
-    steps.append(("straight up", "move", qs + qs2, t["speed_fraction"]))
+    # one move to the top (2026-12-06: the 10 small blended steps stalled 4 runs in a row on the real arm, the berries'
+    # one-move lift never did); the twin checked the stepped line, the direct joint move stays close to it
+    steps.append(("straight up", "move", [(qs + qs2)[-1]], t["speed_fraction"]))
     steps.append((f"hold {t['hold_s']:.0f} s (the bag stops swinging)", "pause", t["hold_s"], None))
     info["z_hold"] = z_hold
     # 2. carry over the cup centre, rising to the carry height: around the base first (reach and bearing
