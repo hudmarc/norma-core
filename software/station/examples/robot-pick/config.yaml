@@ -121,8 +121,8 @@ table:                                # perception/table.py: every look fits the
   align: true                         # the camera pose so it sits at z = 0, level (fixes "sunken" objects and a
   inlier_m: 0.006                     # tilted table when the arm model / hand-eye is off). Points within this of the
   min_inlier_frac: 0.25               # plane count as table; a fit with fewer, or wanting more tilt or shift than
-  max_tilt_deg: 20                    # this, is not used (the look says why)
-  max_shift_m: 0.08
+  max_tilt_deg: 30                    # this, is not used (the look says why). The turn is about the camera
+  max_shift_m: 0.12                   # (it keeps its x, y); max_shift_m is how far it may move up/down
 
 touch:                                # P3 touch test
   clearance_m: 0.02                   # hover this far above the object's top

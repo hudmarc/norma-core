@@ -238,8 +238,9 @@ class Scene:
         objs = [(i, o) for i, o in pairs if o is not None]
         if objs:
             rr.log("world/objects", rr.Boxes3D(
-                centers=[[o.centroid[0], o.centroid[1], o.top_z / 2] for _, o in objs],
-                half_sizes=[[o.size[0] / 2, o.size[1] / 2, max(o.size[2], 0.002) / 2] for _, o in objs],
+                centers=[[o.centroid[0], o.centroid[1], (o.table_z + max(o.top_z, o.table_z + 0.002)) / 2]
+                         for _, o in objs],  # from the table under it up to its top
+                half_sizes=[[o.size[0] / 2, o.size[1] / 2, max(o.top_z - o.table_z, 0.002) / 2] for _, o in objs],
                 rotation_axis_angles=[rr.RotationAxisAngle(axis=[0, 0, 1], radians=o.yaw) for _, o in objs],
                 labels=[f"#{i} {o.label}" for i, o in objs]))
 
@@ -256,7 +257,8 @@ def print_observation(r: dict) -> None:
     if t:
         if t.get("applied"):
             print(f"  table: found in the depth {t['tilt_deg']:.1f} deg tilted and {t['height_cm']:+.1f} cm off z = 0 "
-                  f"({t['inlier_frac'] * 100:.0f} % of the view): camera pose aligned to it")
+                  f"({t['inlier_frac'] * 100:.0f} % of the view): camera pose aligned to it "
+                  f"(turned {t['tilt_deg']:.1f} deg, {t['camera_moved_cm']:+.1f} cm up)")
         else:
             print(f"  table: not aligned ({t['why']})" + (f"; it looked {t['tilt_deg']:.1f} deg tilted, "
                                                           f"{t['height_cm']:+.1f} cm off" if "tilt_deg" in t else ""))

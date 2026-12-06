@@ -607,5 +607,16 @@ of the 40 cm sphere. Going to `ready` first, the old fallback, was blocked the s
     4 mm, including through `Scene.observe`.
   - This fixes heights and tilt, not x/y: an x/y error from the wrong hand-eye remains until it is
     redone.
+- **Measured on elrobot-7v4 (2026-12-06, live frame).** The depth alone puts the camera 28.6 cm above
+  the table, looking 39° from straight down. The arm model with the old hand-eye says 21.8 cm and 23°,
+  so the pose is off by 18.7° and 6.8 cm.
+  - The first version refused this correction: the plane's centre, 30 cm out, sat 13 cm below z = 0,
+    past the 8 cm limit. So looks used the raw pose: a cup "115 cm out", boxes floating in Rerun.
+  - The turn is now about the camera, keeping its x/y; the first version turned about the table and
+    moved the camera 8–10 cm sideways. Limits are now 30° and 12 cm of camera height.
+  - Rerun boxes are now drawn from the table under the object up to its top, not from z = 0.
+  - **Not the lenses:** over the whole ~90 × 90 cm of visible table the depth bends 23 mm, within 1–2 mm
+    near the image centre and −5 mm at the edges. `depth-calib-*` can take that out if wanted.
+  - The real fix is the arm model: the joint-5 mount offset, then this robot's own hand-eye and self mask.
 
 Tests: 168 passing (robot-pick); arm API 145 passing, plus the one timing test that already failed.

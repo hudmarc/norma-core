@@ -293,10 +293,12 @@ def test_the_table_is_found_and_the_camera_aligned_to_it():
     plane = fit_table(depth, K, T_BC, boxes=[_box_of()])
     assert plane["tilt_deg"] < 0.2 and abs(plane["d"]) < 0.001 and plane["inlier_frac"] > 0.8
     cfg = {"table": {}}
-    for err in [(4, -3, 0.012), (-6, 2, -0.02), (0, 0, 0.03)]:
+    for err in [(4, -3, 0.012), (-6, 2, -0.02), (0, 0, 0.03), (15, -10, -0.07)]:  # last: like elrobot-7v4
         wrong = _tilted(*err)
         fixed, F, info = align_camera(depth, K, wrong, cfg, boxes=[_box_of()])
         assert info["applied"], info
+        assert np.allclose(fixed[:2, 3], wrong[:2, 3], atol=1e-9)  # turned about the camera: x, y kept
+        assert abs(fixed[2, 3] - wrong[2, 3] - info["camera_moved_cm"] / 100) < 0.001
         again = fit_table(depth, K, fixed, boxes=[_box_of()])
         assert again["tilt_deg"] < 0.3 and abs(again["d"]) < 0.0015, (err, again)
         o = localize(Box2D("cube", 0.9, _box_of()), img, depth, K, fixed, max_z=0.25, why=[])
