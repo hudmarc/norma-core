@@ -221,3 +221,23 @@ teabag:                               # app/teabag.py, `robot-pick teabag --into
   max_tilt_deg: 60                    # jaws over the cup (the tab must be ~19 cm up: tilted ~40-55 deg at 19 cm out)
   speed_fraction: 0.15                # lift and carry (a swinging bag: slow)
   lower_speed_fraction: 0.10
+
+emotes:                               # app/emotes.py: premade emotes on the SECOND arm (ex-leader), triggered by pick events
+  enabled: false                      # the event hooks only; `robot-pick emote nod` = dry run, `... --real` moves it (asks 'go')
+  bus: "5B61037142"                   # second arm: 7.4 V ST3215s on ~7.5 V, NOT calibrated (raw steps, relative moves)
+  python: ../elrobot-ik-api/.venv/bin/python   # the runner (app/emote_runner.py) needs the arm API's station client
+  speed: 200                          # steps/s (hard cap 300)
+  accel: 10                           # x100 steps/s^2 (this arm's registers read accel 1, speed 1-8: always written)
+  joints:                             # name -> motor id, sign of a positive offset. ASSUMED standard ElRobot order:
+                                      # the bus shows ids 1-8 and mirroring drove leader id n -> follower joint n; the
+                                      # rebuilt arm's placement and directions are NOT verified (flip sign / change id)
+    base_yaw: {id: 1, sign: 1}        # J1
+    elbow2: {id: 4, sign: 1}          # J4
+    wrist_pitch: {id: 6, sign: 1}     # J6: + should be "down" (unverified)
+    wrist_roll: {id: 7, sign: 1}      # J7
+  moves:                              # keyframes, deg relative to the start (each <= 15); the start is appended
+    nod: [{wrist_pitch: 10, elbow2: 5}, {}, {wrist_pitch: 10, elbow2: 5}]
+    shake: [{base_yaw: 10}, {base_yaw: -10}, {base_yaw: 10}, {base_yaw: -10}]
+    celebrate: [{wrist_roll: 12, base_yaw: 5}, {wrist_roll: -12, base_yaw: -5}, {wrist_roll: 12, base_yaw: 5},
+                {wrist_roll: -12, base_yaw: -5}]
+  events: {in_cup: [nod, celebrate], missed: [shake], cant_reach: [shake]}

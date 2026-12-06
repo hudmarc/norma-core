@@ -317,8 +317,13 @@ def main(argv: list[str] | None = None) -> int:
     from robot_pick.app import teabag
 
     teabag.add_commands(sub)
+    from robot_pick.app import emotes
+
+    emotes.add_commands(sub)
     args = ap.parse_args(argv)
     cfg = load_config()
+    if args.cmd in emotes.COMMANDS:
+        return emotes.COMMANDS[args.cmd](cfg, args)
     if args.cmd in scene.COMMANDS:
         return scene.COMMANDS[args.cmd](cfg, args)
     if args.cmd in scan.COMMANDS:
