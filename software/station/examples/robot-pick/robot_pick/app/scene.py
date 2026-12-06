@@ -721,7 +721,8 @@ def _pick(r: dict, query: str | None, all_: bool = False):
     if query:
         colours, noun = split_query(query)
         cands = [(i, o) for i, o in cands
-                 if (not noun or noun in o.label) and (not colours or o.colour in colours or colours & set(o.label.split()))]
+                 if (not noun or noun in o.label) and (not colours or o.colour is None or o.colour in colours
+                                                       or colours & set(o.label.split()))]  # no colour read: unknown
         def plausible(cs):  # a 6 cm "currant" is the strawberry, a 0.6 cm "strawberry" the currant: drop them
             for name, lim in _MAX_SIZE.items():
                 if name in query.lower():
