@@ -101,7 +101,12 @@ grasp:                                # planning/grasp.py: top-down pick
                                       # not bring the jaws down onto the object before the descent)
   depth_m: 0.015                      # close with the jaw tips this far below the top (at most half its height)
   min_tip_z_m: 0.012                  # never close with the tips lower than this (table clearance is 1 cm)
-  holding_min_mm: 3                   # jaws stopped at least this far apart = holding something
+  holding_min_mm: 8                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
+                                      # closed jaws read 3 mm, so 3 called a miss PICKED)
+  close_frac: 0.08                    # close to here, not 0.0: the jaws touch at ~0.06 (1362 steps); 0.0 stalled the
+                                      # servo at its 50 % limit on a miss until its overload protection tripped
+  hold_squeeze_frac: 0.03             # after contact, hold just this far (~1.5 mm, ~47 steps) past where the jaws
+                                      # stopped: a full-error squeeze overloads the servo within ~2 s
   refine: true                        # look again from straight above before descending
   max_refine_shift_m: 0.04            # a re-observation further than this from the first is another object
 

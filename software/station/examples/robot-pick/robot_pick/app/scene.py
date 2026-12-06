@@ -604,7 +604,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
-        ("close", lambda: safe.gripper(0.0)),
+        ("close", lambda: safe.gripper(g.get("close_frac", 0.0))),
     ]
     for name, step in steps:
         r = step()
@@ -614,8 +614,11 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.4)
-    held, mm = holding(safe.arm.state().gripper, g)
+    frac = safe.arm.state().gripper
+    held, mm = holding(frac, g)
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
+    if held:  # hold gently: goal just past where the jaws stopped, so the servo is not squeezing at full error
+        safe.gripper(max(g.get("close_frac", 0.0), frac - g.get("hold_squeeze_frac", 0.03)))
     safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
     time.sleep(0.4)
     still, mm2 = holding(safe.arm.state().gripper, g)
@@ -660,10 +663,10 @@ def cmd_pick(cfg: dict, args) -> int:
             from robot_pick.arm.driver import down
 
             plan = res["plan"]
-            _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
-            safe.gripper(1.0)
-            lift(cfg, safe, plan.yaw)
-            print("held it, set it down where it was and opened")
+            d = _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
+            o = safe.gripper(1.0) if d.get("ok") else {"ok": False, "status": "not sent"}
+            u = lift(cfg, safe, plan.yaw)
+            print(f"held it; set down: {d.get('status')}, open: {o.get('status')}, lift: {u.get('status')}")
         elif ok:
             print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
         return 0 if ok else 1
