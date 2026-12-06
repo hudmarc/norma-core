@@ -1032,6 +1032,7 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     sk = cfg["grasp"].get("refine_skip") or {}
     skip = bool(real and sk and o1.score >= sk.get("min_score", 1.1) and o1.n_points >= sk.get("min_points", 10**9)
                 and o1.cameras == "LR" and max(o1.size[0], o1.size[1]) >= sk.get("min_size_m", 1.0))
+    skip = skip or bool(real and not cfg["grasp"].get("refine", True))  # no close look this time: open on the way
     grip = None
     if skip:  # no close look: open the jaws on the way (the self mask only matters for a look)
         grip = plan_grasp(o1, yaw, cfg["grasp"]).open_frac
@@ -1290,48 +1291,69 @@ def _left_out(r: dict, item: str, container) -> list:
 
 
 def cmd_task(cfg: dict, args) -> int:
-    """Put every listed object into the container, one after another, in one session (models loaded once).
-    After each pick: look again; any listed object still seen outside the container goes back into the queue
-    (a failed pick, or one knocked out), up to --tries attempts each. That look is also the next pick's first."""
+    """Put every listed object into the container in one session (models loaded once), without pausing between
+    objects (operator 2026-12-06): one look at the start (the quick swipe with --scan, else a still look) maps
+    everything; each object is then picked from that map straight after the last release (no look in between,
+    no close look on a first attempt); one check at the end re-queues anything still outside the container
+    (a miss, or one knocked out), whose retry uses the close look. Up to --tries attempts each."""
     import argparse as _ap
 
     safe = _safe(cfg, args.real)
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
-    _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
+    _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     tries = {it: 0 for it in args.items}
-    pending = list(args.items)
-    first, scan = None, args.scan
+    prompts = _prompts(cfg, list(args.items) + ([args.into] if args.into else []))
+    refine0 = cfg["grasp"].get("refine", True)
     t0 = time.time()
+
+    def look_all(scan: bool) -> dict:
+        if not go_view(cfg, safe).get("ok"):
+            raise RuntimeError("could not get to the look pose")
+        if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
+            safe.gripper(scene.mask_gripper)
+        if scan:
+            from robot_pick.app.scan import scan_field
+
+            sw = scan_field(cfg, safe, scene, prompts)
+            objs = [(so.db_id, so.obs) for so in sw.get("objects", [])]
+            print(f"scan: {len(objs)} objects mapped")
+            if objs:
+                return {"objects": objs, "scan": True}
+        r = scene.observe(prompts)
+        print_observation(r)
+        return r
+
     try:
-        while pending:
-            item = pending.pop(0)
-            if tries[item] >= args.tries:
-                continue
-            tries[item] += 1
-            print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
-            ns = _ap.Namespace(query=item, into=args.into, scan=scan, real=args.real, rerun=args.rerun,
-                               backend=args.backend, safe=safe, scene=scene, first=first)
-            scan, first = False, None
-            rc = cmd_pick(cfg, ns)
+        world = look_all(args.scan)
+        rounds = 0
+        while True:
+            rounds += 1
+            todo = [it for it in args.items if _left_out(world, it, PICK_CONTEXT.get("container")) and tries[it] < args.tries]
+            if not todo:
+                break
+            print(f"\n--- round {rounds}: {', '.join(todo)} ---")
+            for item in todo:
+                tries[item] += 1
+                print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
+                cfg["grasp"]["refine"] = refine0 and tries[item] > 1  # first attempt: straight from the map
+                ns = _ap.Namespace(query=item, into=args.into, scan=False, real=args.real, rerun=args.rerun,
+                                   backend=args.backend, safe=safe, scene=scene, first=world, no_view=True)
+                cmd_pick(cfg, ns)
             if not args.real:
-                continue
-            if not go_view(cfg, safe).get("ok"):
-                print("task stopped: could not get back to the look pose")
-                return 1
-            r = scene.observe(_prompts(cfg, list(args.items) + ([args.into] if args.into else [])))
-            print_observation(r)
-            first = r
+                break
+            world = look_all(False)  # the check: one look at the end of the round
             cont = PICK_CONTEXT.get("container")
-            left = {it: _left_out(r, it, cont) for it in args.items}
+            left = {it: _left_out(world, it, cont) for it in args.items}
             seen = [f"{it} at ({o.centroid[0] * 100:.0f}, {o.centroid[1] * 100:.0f})" for it, os_ in left.items() for o in os_]
-            print(f"check after {item}: {'done' if not left[item] else 'NOT done'}; still on the table: {', '.join(seen) or 'nothing'}")
-            for it in args.items:  # anything still out goes (back) into the queue, the one just tried first
-                if left[it] and it not in pending and tries[it] < args.tries:
-                    pending.insert(0 if it == item else len(pending), it)
+            print(f"check: still on the table: {', '.join(seen) or 'nothing'}")
+        cfg["grasp"]["refine"] = refine0
         print(f"\ntask finished in {time.time() - t0:.0f} s: " + ", ".join(f"{it} {tries[it]} attempt(s)" for it in args.items))
         return 0
+    except RuntimeError as e:
+        print(f"task stopped: {e}")
+        return 1
     finally:
         scene.close()
 
@@ -1350,14 +1372,17 @@ def cmd_pick(cfg: dict, args) -> int:
     own_scene = getattr(args, "scene", None) is None
     scene = getattr(args, "scene", None) or Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
-        if args.real:
+        if getattr(args, "no_view", False) and getattr(args, "first", None) is not None:
+            pass  # in a task: straight from the last release to this object, no look in between
+        elif args.real:
             from robot_pick.app import blend
 
             if not blend.run(cfg, safe, "look", [lambda a: go_view(cfg, a)]).get("ok"):  # motion.blend: one motion
                 return 1
         else:
             print("SIMULATED pick: observing from where the real arm is now; moves only in the twin")
-        if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
+        if getattr(args, "first", None) is None and scene.self_mask is not None and \
+                abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
         if getattr(args, "scan", False) and args.real:  # the quick swipe over the whole field first
             from robot_pick.app.scan import scan_field

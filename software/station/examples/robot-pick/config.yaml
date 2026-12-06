@@ -46,8 +46,8 @@ scan:                                 # scan_workspace: the view pose swung arou
   # `scan` command (app/scan.py): one smooth J1 swipe at the look pose, frames grabbed on the move.
   # Other keys and their defaults: app/scan.py DEFAULTS.
   sweep_deg: 35                       # J1 -35 -> +35 deg about the look pose, then back to 0
-  every_deg: 20                       # one frame per ~20 deg of J1 (4 frames); detection cost is per frame
-  max_frames: 4                       # with Grounding DINO ~4.3 s per frame: ~17 s of detection after the swipe
+  every_deg: 35                       # one frame per ~35 deg of J1 (2 frames): quick (operator)
+  max_frames: 2                       # with Grounding DINO ~4.3 s per frame: ~9 s of detection after the swipe
   speed_fraction: 0.2                 # sweep speed (~27 deg/s of J1): quick and smooth (operator)
   camera_latency_s: 0.06              # frame exposure before the grab call: an estimate, not calibrated
 
