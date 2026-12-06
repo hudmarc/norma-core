@@ -394,7 +394,7 @@ def grip_load_pct(g: dict, query: str | None, key: str = "grip_load_pct", defaul
     return float(table.get("default", default))
 
 
-def close_with_force(safe, g: dict, query: str | None) -> dict:
+def close_with_force(safe, g: dict, query: str | None, width_m: float | None = None) -> dict:
     """Close slowly with the gripper servo's torque capped: the jaws stop wherever the object pushes back that
     hard, whatever its size (operator 2026-12-06: force, not distance). Two phases (operator's rule): the
     approach cap (jaw friction needs ~8 % to move freely) down to `grip_switch_mm` apart, then the lower fine
@@ -404,6 +404,10 @@ def close_with_force(safe, g: dict, query: str | None) -> dict:
     fine = grip_load_pct(g, query, "grip_fine_load_pct", 6.0)
     switch = g.get("grip_switch_mm", 25) / g["max_open_mm"]
     speed = g.get("close_speed_fraction", 0.10)
+    if width_m:  # quickly to just wider than the object (no contact yet): the force-capped part stays the same
+        pre = (width_m * 1000 + g.get("preclose_margin_mm", 6)) / g["max_open_mm"]
+        if safe.arm.state().gripper > pre + 0.02 and pre > switch:
+            safe.gripper(min(1.0, pre))
     if safe.arm.state().gripper > switch + 0.01:
         r = _slow(safe, lambda: safe.gripper(switch, max_load_pct=pct), speed)
         if not r.get("ok") or r.get("status") == "stalled":  # touched before the switch gap: hold at the approach cap
@@ -625,9 +629,14 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     return {"ok": True, "status": "placed in the container"}
 
 
-def _slow(safe, fn, fraction: float = 0.10):
-    """Run one move at <= `fraction` of the API's max speed (operator 2026-12-06: descent <= 10 %)."""
+_SPEEDS: dict = {"descent": 0.10}  # config grasp.descent_speed_fraction, set by cmd_pick
+
+
+def _slow(safe, fn, fraction: float | None = None):
+    """Run one move at <= `fraction` of the API's max speed (default: the descent speed, config
+    grasp.descent_speed_fraction; operator 2026-12-06: first <= 10 %, then "quicker" -> 20 %)."""
     from robot_pick.arm.safety import SPEED_MAX
+    fraction = _SPEEDS["descent"] if fraction is None else fraction
     old = safe.speed
     safe.speed = min(old, int(round(fraction * SPEED_MAX)))
     try:
@@ -937,14 +946,17 @@ def choose_approach(cfg: dict, safe, x: float, y: float, top: float, yaw: float,
     return None, None, " | ".join(tried)
 
 
-def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool) -> dict:
+def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool, first=None) -> dict:
     """Observe from where the arm is; pick the best match; move above it (at the view height, jaws at
     yaw_for(obs) or the view yaw); observe again from there and keep the close estimate.
     Returns {ok, first, close, shift_m, yaw, reason}."""
     from robot_pick.arm.driver import down
 
     prompts = _prompts(cfg, [query])
-    r1 = scene.observe(prompts)
+    if first is not None:  # already observed (with the container): reuse it
+        r1 = first
+    else:
+        r1 = scene.observe(prompts)
     print_observation(r1)
     oid, o1 = _pick(r1, query)
     if o1 is None and any(n in query.lower() for n in _MAX_SIZE):  # a small fruit: look again from lower down
@@ -1149,7 +1161,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
-        ("close", lambda: close_with_force(safe, g, query)),
+        ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
     ]
     for name, step in steps:
         r = step()
@@ -1158,11 +1170,11 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             if name in ("hover", "descend", "close"):
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
-    time.sleep(0.4)
+    time.sleep(0.15)
     held, mm = holding(safe.arm.state().gripper, g)
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
     safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
-    time.sleep(0.4)
+    time.sleep(0.15)
     still, mm2 = holding(safe.arm.state().gripper, g)
     ok = held and still
     print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
@@ -1185,6 +1197,7 @@ def cmd_pick(cfg: dict, args) -> int:
     """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
     from robot_pick.planning.grasp import grasp_yaw
 
+    _SPEEDS["descent"] = cfg["grasp"].get("descent_speed_fraction", 0.10)
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     if cfg["detect"].get("ignore_tall_near_xy_r"):
@@ -1201,8 +1214,9 @@ def cmd_pick(cfg: dict, args) -> int:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
         container = None
         PICK_CONTEXT.update(others=[], container=None)
+        rc = None
         if getattr(args, "into", None):
-            rc = scene.observe(_prompts(cfg, [args.into]))
+            rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
             cid, container = _pick(rc, args.into)
             if container is None:  # e.g. a clear plastic cup: the detector sees it, stereo depth looks through it
                 container = _container_from_2d(cfg, rc, args.into)
@@ -1229,7 +1243,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 print(f"pick stopped before touching anything: {bad}")
                 return 1
             PICK_CONTEXT["container"] = container
-        fr = find_and_refine(cfg, safe, scene, args.query, real=args.real,
+        fr = find_and_refine(cfg, safe, scene, args.query, real=args.real, first=rc,
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
             print(f"pick stopped: {fr['reason']}")
