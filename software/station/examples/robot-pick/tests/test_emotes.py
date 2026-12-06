@@ -244,6 +244,18 @@ def test_nod_write_order_caps_and_return():
     assert set().union(*goals) == {4, 6}            # only the emote motors are ever written
 
 
+def test_after_a_power_cycle_every_limp_motor_is_held_at_present_before_torque_on():
+    # as read live 11:12: torque off, goal 0, speed 0, accel 0 on all 8 motors of the second arm
+    pos = {1: 2021, 2: 1014, 3: 2207, 4: 3050, 5: 1921, 6: 2293, 7: 2105, 8: 1384}
+    bus = FakeBus(motors={i: R.Motor(p, 0, False, 7.6, "") for i, p in pos.items()})
+    rc, _ = run(bus, spec(["nod"]))
+    assert rc == R.OK
+    assert bus.writes[0] == [("goal", pos)]  # the very first write: target := present, all 8 (none is ever 0)
+    assert bus.writes[1] == [("torque", [4, 6], True)]
+    assert all(0 not in g.values() for g in goal_packs(bus))
+    assert goal_packs(bus)[-1] == {4: 3050, 6: 2293}
+
+
 def test_stall_holds_where_it_is():
     bus = FakeBus(stall={6: 100})
     rc, lines = run(bus, spec(["nod"]))

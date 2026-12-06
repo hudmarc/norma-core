@@ -15,7 +15,8 @@ Every check fails closed and writes NOTHING (exit 2) when:
   - an offset is above 170 steps (15 deg) or the speed above 300 steps/s (hard caps, whatever the spec says).
 
 Write order (the operator's rule: target := present before any torque-on; a goal write energizes the servo):
-  1. goal := present for the emote motors whose torque is off (they energize in place);
+  1. goal := present for every motor on the second arm whose torque is off (spec hold_all, default: they energize
+     in place and the arm holds its posture; after a power cycle every goal register reads 0);
   2. torque on for the emote motors, then the torque readback;
   3. per keyframe: speed + accel (own pack; this arm's registers read 1-8 steps/s), then the goals;
      mirroring and the frame are checked again before every goal pack.
@@ -26,7 +27,8 @@ stall_tol), a fault, mirroring appearing or a lost station mid-
 emote: goal := present on the emote motors (hold where they are), exit 3, and a latch file stops later emotes until
 someone has looked at the arm and deleted it. Torque is never switched off (the arm would fall).
 
-Only the emote motors are written; the main arm's bus is never written.
+Only the second arm's bus is written (hold writes for its limp motors, goals for the emote motors); the main arm's
+bus is never written.
 """
 from __future__ import annotations
 
@@ -139,7 +141,9 @@ def check_mirroring(spec: dict, mirrorings: list[tuple[str, list[str]]]) -> None
 
 
 def start_positions(spec: dict, motors: dict[int, Motor]) -> tuple[dict[int, int], dict[int, int]]:
-    """(start per emote motor, goal := present writes for the torque-off ones)."""
+    """(start per emote motor, goal := present writes for the torque-off ones). With hold_all (default) every
+    limp, healthy motor on the bus is energized in place, like the arm API does before a move: a nod must not swing
+    a limp shoulder. After a power cycle every goal register reads 0, so this write must come before any torque-on."""
     start, hold = {}, {}
     for m in (int(x) for x in spec["motors"]):
         s = motors[m]
@@ -149,6 +153,8 @@ def start_positions(spec: dict, motors: dict[int, Motor]) -> tuple[dict[int, int
             start[m] = s.goal
         else:
             start[m] = hold[m] = s.pos
+    if spec.get("hold_all", True):
+        hold.update({i: s.pos for i, s in motors.items() if not s.torque and not s.fault and 1 <= i <= 8})
     return start, hold
 
 
@@ -185,8 +191,9 @@ async def run(bus, spec: dict, log=print) -> int:
         await bus.send([("torque", ids, True)])
         await bus.sleep(0.15)
         motors, age = await bus.snapshot()
-        if motors is None or any(not motors[m].torque for m in ids if m in motors):
-            raise Abort(f"torque readback: {[m for m in ids if motors and not motors[m].torque]} still off")
+        held = sorted(set(ids) | set(hold))
+        if motors is None or any(not motors[m].torque for m in held if m in motors):
+            raise Abort(f"torque readback: {[m for m in held if motors and not motors[m].torque]} still off")
         cur = dict(start)
         for k, goals in enumerate(targets):
             motors, age = await bus.snapshot()
