@@ -102,7 +102,8 @@ async def gripper(arm_id: str, body: GripperRequest, request: Request) -> dict:
     """Moves the gripper motor only; the arm stays where it is. `open` 0 = closed, 1 = fully
     open. `motion.status` `stalled` on closing means the jaws met an object (or the stop).
     """
-    return await get_service(request).set_gripper(arm_id, body.open, speed=body.speed, accel=body.accel)
+    return await get_service(request).set_gripper(arm_id, body.open, speed=body.speed, accel=body.accel,
+                                                  max_load_pct=body.max_load_pct)
 
 
 @router.post("/arms/{arm_id}/torque", tags=["motion"], summary="Hold or release all motors", response_model=TorqueResponse)

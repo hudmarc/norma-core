@@ -153,8 +153,11 @@ class RealArm:
             return {**(r.get("motion") or {}), "warning": f"executed solution differs from the checked one by {drift:.1f} deg"}
         return r.get("motion", {}) or {"status": "not_executed"}
 
-    def set_gripper(self, open_: float, speed: int = 300) -> dict:
-        return self.http.call("POST", f"/arms/{self.http.arm_id}/gripper", {"open": float(open_), "speed": speed})["motion"]
+    def set_gripper(self, open_: float, speed: int = 300, max_load_pct: float | None = None) -> dict:
+        body = {"open": float(open_), "speed": speed}
+        if max_load_pct is not None:  # grip force cap: the servo's torque limit for this move
+            body["max_load_pct"] = float(max_load_pct)
+        return self.http.call("POST", f"/arms/{self.http.arm_id}/gripper", body)["motion"]
 
     def hold(self) -> dict:
         return self.http.call("POST", f"/arms/{self.http.arm_id}/hold", {}, timeout=5.0)
@@ -196,7 +199,7 @@ class SimArm:
         self.q = plan.q_goal.copy()
         return {"status": "reached", "duration_ms": 0, "simulated": True}
 
-    def set_gripper(self, open_: float, speed: int = 300) -> dict:
+    def set_gripper(self, open_: float, speed: int = 300, max_load_pct: float | None = None) -> dict:
         self.q[7] = (1 - float(open_)) * 2.2026
         return {"status": "reached", "simulated": True}
 

@@ -339,14 +339,15 @@ class ArmService:
         return await self._solve(arm_id, lambda s: self.solver.solve_pose(T, s, accept=self._collision_free, nearest=nearest),
                                  gripper=gripper, execute=execute, speed=speed, accel=accel, seed_override=seed)
 
-    async def set_gripper(self, arm_id: str, open_fraction: float, *, speed, accel) -> dict:
+    async def set_gripper(self, arm_id: str, open_fraction: float, *, speed, accel, max_load_pct=None) -> dict:
         """Open (1.0) or close (0.0) the jaws without moving the arm."""
         angle = self._gripper_angle(open_fraction)
         bus = self.resolve(arm_id)
         self._require_movable(bus)
         steps = self.mapper.angle_to_steps(7, angle, bus.motor(8))
         async with self._exclusive(bus.serial) as ticket:
-            motion = await self._execute(bus, {8: steps}, speed, accel, ticket)
+            limit = None if max_load_pct is None else int(round(float(max_load_pct) * 10))
+            motion = await self._execute(bus, {8: steps}, speed, accel, ticket, gripper_limit=limit)
         return {"id": bus.serial, "gripper": open_fraction, "motion": motion.public()}
 
     async def set_torque(self, arm_id: str, enabled: bool) -> dict:
@@ -492,7 +493,8 @@ class ArmService:
         except StationError as e:
             raise self._station_error(e) from e
 
-    async def _execute(self, bus: BusSnapshot, goals: dict[int, int], speed, accel, ticket: int) -> MotionResult:
+    async def _execute(self, bus: BusSnapshot, goals: dict[int, int], speed, accel, ticket: int,
+                       gripper_limit: int | None = None) -> MotionResult:
         """Drive the motors in `goals` (motor id -> steps); others are left alone."""
         if self._superseded(bus.serial, ticket):  # a newer command arrived while queued: never drive stale goals
             return NOT_EXECUTED
@@ -510,7 +512,7 @@ class ArmService:
             await self._send([goal_command(bus.serial, limp)])
         *setup, goal = drive_commands(bus.serial, goals, speed, accel)
         if GRIPPER_MOTOR in goals:
-            setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
+            setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], gripper_limit or self.settings.gripper_torque_limit))
         await self._send(setup)
         await asyncio.sleep(0.08)
         off = [m.id for m in self.resolve(bus.serial).motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled]

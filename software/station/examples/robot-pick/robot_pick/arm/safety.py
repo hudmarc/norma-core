@@ -283,7 +283,7 @@ class SafeArm:
             plan.ok, plan.reason = False, "IK did not return the requested joint configuration"
         return self._run_plan(plan, label)
 
-    def gripper(self, open_: float) -> dict:
+    def gripper(self, open_: float, max_load_pct: float | None = None) -> dict:
         if not 0.0 <= open_ <= 1.0:
             return {"ok": False, "status": "blocked", "problems": ["gripper must be 0..1"]}
         if s := self._stopped():
@@ -293,7 +293,7 @@ class SafeArm:
         if self.real and not self.auto:
             if self.confirm(f"Type 'go' to set the REAL gripper to {open_:.2f}: ").strip().lower() != "go":
                 return {"ok": False, "status": "cancelled"}
-        motion = self._run_with_estop(lambda: self.arm.set_gripper(open_, self.speed))
+        motion = self._run_with_estop(lambda: self.arm.set_gripper(open_, self.speed, max_load_pct))
         if bad := self._after_motion(motion):
             return {**self._fault(bad, "after moving the gripper"), "motion": motion}
         return {"ok": motion.get("status") in ("reached", "stalled"), "status": motion.get("status"), "motion": motion}

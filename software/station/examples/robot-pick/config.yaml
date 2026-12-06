@@ -104,6 +104,9 @@ grasp:                                # planning/grasp.py: top-down pick
   holding_min_mm: 8                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
                                       # closed jaws read 3 mm, so 3 called a miss PICKED)
   telemetry_jsonl: ../../../../logs/motion/20261206-train.jsonl   # gripper load for close_gently
+  grip_load_pct: {default: 10, strawberry: 8, blueberry: 8, cup: 15}  # grip force cap per object (% of the
+                                      # gripper servo max torque). Jaw friction: 4 % does not move them, 6 % crawls, 8 % closes in 6.5 s.
+  close_speed_fraction: 0.10          # close slowly: less impact when the jaws meet the object
   close_frac: 0.08                    # close to here, not 0.0: the jaws touch at ~0.06 (1362 steps); 0.0 stalled the
                                       # servo at its 50 % limit on a miss until its overload protection tripped
   close_step_frac: 0.02               # close_gently: steps of 1 mm from just wider than the object...

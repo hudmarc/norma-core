@@ -317,6 +317,26 @@ def gripper_load(cfg: dict, window: float = 0.2) -> list[int]:
     return out
 
 
+def grip_load_pct(g: dict, query: str | None) -> float:
+    """The grip force cap for this object (config grasp.grip_load_pct: per object name, else `default`)."""
+    table = g.get("grip_load_pct", {}) or {}
+    q = (query or "").lower()
+    for name, pct in table.items():
+        if name != "default" and name in q:
+            return float(pct)
+    return float(table.get("default", 8))
+
+
+def close_with_force(safe, g: dict, query: str | None) -> dict:
+    """Close slowly with the gripper servo's torque capped at the object's grip force: the jaws stop wherever
+    the object pushes back that hard, whatever its size (operator 2026-12-06: force, not distance; a 1 mm
+    stepped close to the first touch still bruised a strawberry slightly)."""
+    pct = grip_load_pct(g, query)
+    r = _slow(safe, lambda: safe.gripper(g.get("close_frac", 0.08), max_load_pct=pct), g.get("close_speed_fraction", 0.10))
+    print(f"  closed with the grip force capped at {pct:.0f} %: {r.get('status')}")
+    return r
+
+
 def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
     """Close in small steps from `start`; stop at the first touch and ease off to a light hold.
 
@@ -663,7 +683,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
-        ("close", lambda: close_gently(safe, g, min(plan.open_frac, (plan.width_m * 1000 + 10) / g["max_open_mm"]), cfg)),
+        ("close", lambda: close_with_force(safe, g, query)),
     ]
     for name, step in steps:
         r = step()
