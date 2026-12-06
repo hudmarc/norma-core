@@ -1237,9 +1237,33 @@ def cmd_pick(cfg: dict, args) -> int:
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
 
-            def solid(r):  # a container is a substantial object: a 40-point blob called "cube" is not the cup
-                big = {"objects": [(i, o) for i, o in r["objects"]
-                                   if o is not None and o.n_points >= 1000 and max(o.size[0], o.size[1]) >= 0.04]}
+            known0 = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
+            last_path = ROOT / "data" / f"last_{args.into}.json"
+            last_xy = None
+            if last_path.is_file():
+                import json as _json
+
+                try:
+                    last_xy = np.array(_json.loads(last_path.read_text())["xy"], float)
+                except (ValueError, KeyError):
+                    last_xy = None
+
+            def fits(o):  # a container is a substantial object of about its known size
+                if o is None or o.n_points < 1000 or max(o.size[0], o.size[1]) < 0.04:
+                    return False
+                if known0:
+                    h, dia = float(known0["height_m"]), float(known0["diameter_m"])
+                    if not (0.55 * h <= o.top_z <= 1.3 * h and 0.5 * dia <= max(o.size[0], o.size[1]) <= 1.8 * dia):
+                        return False
+                return True
+
+            def solid(r):
+                big = {"objects": [(i, o) for i, o in r["objects"] if fits(o)]}
+                if last_xy is not None:  # prefer the one where the container was last found
+                    near = {"objects": [(i, o) for i, o in big["objects"] if np.linalg.norm(o.centroid[:2] - last_xy) < 0.06]}
+                    i, o = _pick(near, args.into)
+                    if o is not None:
+                        return i, o
                 return _pick(big, args.into)
 
             cid, container = solid(rc)
@@ -1261,6 +1285,11 @@ def cmd_pick(cfg: dict, args) -> int:
                 if fit is not None:
                     container.centroid = np.array([fit[0], fit[1], h / 2])
                 container.top_z, container.size, container.yaw = h, (dia, dia, h), 0.0
+                import json as _json
+
+                last_path.parent.mkdir(parents=True, exist_ok=True)
+                last_path.write_text(_json.dumps({"xy": [float(container.centroid[0]), float(container.centroid[1])],
+                                                  "t": time.time()}))
                 print(f"  {args.into}: using its known size ({dia * 100:.1f} cm across, {h * 100:.1f} cm high)"
                       + (f"; rim circle fit moved its centre {np.linalg.norm(container.centroid[:2] - c0) * 100:.1f} cm to "
                          f"({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm" if fit is not None else ""))
