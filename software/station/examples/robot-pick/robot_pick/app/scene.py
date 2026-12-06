@@ -226,7 +226,7 @@ class Scene:
             self.server.update(both)
         self.last_log = (L, depth, K, T_bc, pairs)  # for a Rerun viewer opened later
         if self.rerun:
-            self._log_rerun(L, depth, K, T_bc, pairs)
+            self._log_rerun(L, depth, K, T_bc, pairs, both=both, dets=dets)
         return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,
                 "detections": [(cam, d, o) for (cam, d), o in zip(dets, det_obj)], "cameras": cams,
                 "near": near, "min_score": min_score, "frame": frame, "depth_image": depth_img,
@@ -234,7 +234,7 @@ class Scene:
                 "objects": pairs, "footprint": table_footprint(T_bc, K, depth.shape), "moved_m": moved,
                 "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000, **{f"detect_{c}": v for c, v in det_ms.items()}}}
 
-    def _log_rerun(self, L, depth, K, T_bc, pairs) -> None:
+    def _log_rerun(self, L, depth, K, T_bc, pairs, both=None, dets=None) -> None:
         import cv2
         import rerun as rr
 
@@ -246,6 +246,23 @@ class Scene:
         rr.log("world/camera", rr.Transform3D(translation=T_bc[:3, 3], mat3x3=T_bc[:3, :3]))
         rr.log("world/camera/image", rr.Pinhole(image_from_camera=K, resolution=[L.shape[1], L.shape[0]]))
         rr.log("world/camera/image", rr.Image(cv2.cvtColor(L, cv2.COLOR_BGR2RGB)))
+        # the depth map itself (metres, left camera): Rerun shows it as an image and back-projects it in 3D
+        d = np.where(np.isfinite(depth) & (depth > 0) & (depth < 0.6), depth, 0).astype(np.float32)
+        rr.log("world/camera/image/depth", rr.DepthImage(d, meter=1.0))
+        from robot_pick.perception.views import depth_colour
+
+        rr.log("views/depth", rr.Image(cv2.cvtColor(depth_colour(depth), cv2.COLOR_BGR2RGB)))
+        # the vision model's output: its boxes on the left image, and the annotated left|right frame
+        if dets:
+            left = [d_ for c, d_ in dets if c == "L"]
+            if left:
+                rr.log("world/camera/image/detections", rr.Boxes2D(
+                    array=[list(d_.box) for d_ in left], array_format=rr.Box2DFormat.XYXY,
+                    labels=[f"{d_.phrase or d_.label} {d_.score:.2f}" for d_ in left]))
+            else:
+                rr.log("world/camera/image/detections", rr.Clear(recursive=False))
+        if both is not None:
+            rr.log("views/detections", rr.Image(cv2.cvtColor(both, cv2.COLOR_BGR2RGB)))
         objs = [(i, o) for i, o in pairs if o is not None]
         if objs:
             rr.log("world/objects", rr.Boxes3D(
