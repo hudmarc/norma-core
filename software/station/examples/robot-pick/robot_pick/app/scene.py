@@ -554,6 +554,34 @@ def _posture_table(sim) -> dict:
     return d
 
 
+def local_cup(cfg: dict, scene, container):
+    """Where is the container's rim really, seen from right above where we think it is? Depth only (~1 s): the 3D
+    points at rim height within 4 cm of the expected rim, fitted with a circle of the known diameter. Tolerates the
+    2-4 cm the container estimate wanders between looks. Returns (centre_xy, n_points) or (None, n)."""
+    from robot_pick.perception.cloud import depth_to_points, transform
+
+    time.sleep(0.15)
+    for _ in range(2):
+        scene.cam.read()
+    _, T_bc = scene.camera_pose()
+    a, b, _ = scene.cam.read()
+    L, depth, K = scene.depth.compute(a, b)
+    import cv2
+
+    pts, _ = depth_to_points(depth, K, cv2.cvtColor(L, cv2.COLOR_BGR2RGB), stride=3, z_max=0.6)
+    P = transform(pts, T_bc)
+    R = max(container.size[0], container.size[1]) / 2
+    c0 = np.asarray(container.centroid[:2], float)
+    d = np.linalg.norm(P[:, :2] - c0, axis=1)
+    sel = P[(d < R + 0.04) & (P[:, 2] > container.top_z - 0.025) & (P[:, 2] < container.top_z + 0.012)]
+    if len(sel) < cfg.get("into", {}).get("rim_min_points", 40):
+        return None, len(sel)
+    obs = type("O", (), {})()
+    obs.points, obs.centroid = sel, np.r_[c0, container.top_z]
+    fit = _rim_centre(obs, R)
+    return (fit if fit is not None else sel[:, :2].mean(axis=0)), len(sel)
+
+
 def rim_present(cfg: dict, scene, container) -> tuple:
     """Is the container's rim where we think it is? Depth only (~0.8 s, no detector): project points of the rim
     circle (known diameter, at rim height) into the left camera and compare the measured depth there with the
@@ -720,8 +748,22 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                      lambda a: a.move_to_joints(q_away, label="away from it")], fraction=sp))]
         for name, step in steps:
             if name == "let go" and PICK_CONTEXT.get("scene") is not None and cfg.get("into", {}).get("rim_check", False):
-                ok, why = rim_present(cfg, PICK_CONTEXT["scene"], container)
-                print(f"  rim check over the remembered {PICK_CONTEXT.get('into_name') or 'container'}: {why}")
+                cxy, n = local_cup(cfg, PICK_CONTEXT["scene"], container)
+                nm = PICK_CONTEXT.get("into_name") or "container"
+                ok = cxy is not None
+                if ok:
+                    off = float(np.linalg.norm(cxy - container.centroid[:2]))
+                    print(f"  rim seen under us ({n} points): the {nm} centre is {off * 100:.1f} cm from where we aimed")
+                    if off > cfg.get("into", {}).get("reaim_m", 0.01) and _search:
+                        import copy
+
+                        c2 = copy.copy(container)
+                        c2.centroid = np.array([cxy[0], cxy[1], container.centroid[2]])
+                        PICK_CONTEXT["container"] = c2
+                        print(f"  re-aiming over ({cxy[0] * 100:.1f}, {cxy[1] * 100:.1f}) cm")
+                        return release_over_rim(cfg, safe, c2, _search=False)
+                else:
+                    print(f"  no rim under us ({n} points at rim height): the {nm} is not where it was")
                 if not ok:
                     if not _search:
                         return {"ok": False, "status": "blocked", "problems": ["no rim where the container was found"]}
