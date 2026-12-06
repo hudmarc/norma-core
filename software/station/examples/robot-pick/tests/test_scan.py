@@ -229,7 +229,9 @@ def test_every_leg_of_the_sweep_passes_safearm():
             safe.move_to_joints(_q(j1)[:7], label="scan leg")
         assert r["ok"], r
     assert [round(math.degrees(g[0])) for _, g, _ in arm.executed] == [-35, 35, 0]
-    assert arm.executed[1][2] == 225 and safe.speed == 450  # the sweep slowed, then the speed restored
+    normal = int(round(CFG["safety"]["speed_fraction"] * 1500))
+    assert arm.executed[1][2] == min(225, normal) and safe.speed == normal  # the sweep slowed, then restored
+    assert arm.executed[0][2] == normal and arm.executed[2][2] == normal
     for _, g, _ in arm.executed:  # only J1 moved
         assert np.allclose(g[1:7], LOOK[1:7])
 
