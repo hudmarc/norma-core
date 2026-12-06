@@ -288,6 +288,25 @@ def lift(cfg: dict, safe, yaw: float | None = None) -> dict:
     return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
 
 
+def close_gently(safe, g: dict, start: float) -> dict:
+    """Close in small steps from `start`; at the first contact (the jaws stop short of the goal, or the API
+    reports them stalled) hold just past where they touched. 2026-12-06: one close to 0.0 at the gripper's
+    50 % torque limit crushed a strawberry flat (contact at ~18 mm, squeezed to 3 mm)."""
+    step, lag = g.get("close_step_frac", 0.03), g.get("contact_lag_frac", 0.02)
+    floor, squeeze = g.get("close_frac", 0.08), g.get("hold_squeeze_frac", 0.02)
+    goal = start
+    r = safe.gripper(goal)
+    while r.get("ok") and goal > floor:
+        goal = max(floor, goal - step)
+        r = safe.gripper(goal)
+        now = safe.arm.state().gripper
+        if r.get("status") == "stalled" or now - goal > lag:
+            h = safe.gripper(max(floor, now - squeeze))
+            print(f"  contact at {now * g['max_open_mm']:.0f} mm: holding {squeeze * g['max_open_mm']:.1f} mm past it")
+            return {**h, "contact_frac": now}
+    return r
+
+
 def _slow(safe, fn, fraction: float = 0.10):
     """Run one move at <= `fraction` of the API's max speed (operator 2026-12-06: descent <= 10 %)."""
     from robot_pick.arm.safety import SPEED_MAX
@@ -604,7 +623,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
-        ("close", lambda: safe.gripper(g.get("close_frac", 0.0))),
+        ("close", lambda: close_gently(safe, g, min(plan.open_frac, (plan.width_m * 1000 + 10) / g["max_open_mm"]))),
     ]
     for name, step in steps:
         r = step()
@@ -614,11 +633,8 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.4)
-    frac = safe.arm.state().gripper
-    held, mm = holding(frac, g)
+    held, mm = holding(safe.arm.state().gripper, g)
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
-    if held:  # hold gently: goal just past where the jaws stopped, so the servo is not squeezing at full error
-        safe.gripper(max(g.get("close_frac", 0.0), frac - g.get("hold_squeeze_frac", 0.03)))
     safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
     time.sleep(0.4)
     still, mm2 = holding(safe.arm.state().gripper, g)

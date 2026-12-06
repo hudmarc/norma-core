@@ -105,8 +105,10 @@ grasp:                                # planning/grasp.py: top-down pick
                                       # closed jaws read 3 mm, so 3 called a miss PICKED)
   close_frac: 0.08                    # close to here, not 0.0: the jaws touch at ~0.06 (1362 steps); 0.0 stalled the
                                       # servo at its 50 % limit on a miss until its overload protection tripped
-  hold_squeeze_frac: 0.03             # after contact, hold just this far (~1.5 mm, ~47 steps) past where the jaws
-                                      # stopped: a full-error squeeze overloads the servo within ~2 s
+  close_step_frac: 0.03               # close_gently: steps of ~1.5 mm from just wider than the object...
+  contact_lag_frac: 0.02              # ...contact = jaws > ~1 mm short of the step's goal (or the API says stalled)
+  hold_squeeze_frac: 0.02             # then hold ~1 mm past the contact point. 2026-12-06: one close to 0.0 at the
+                                      # 50 % torque limit crushed the strawberry (contact ~18 mm, squeezed to 3 mm)
   refine: true                        # look again from straight above before descending
   max_refine_shift_m: 0.04            # a re-observation further than this from the first is another object
 
