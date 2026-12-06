@@ -570,6 +570,143 @@ def _nearest(r: dict, query: str | None, xy: np.ndarray, radius: float):
     return best
 
 
+# -- whole-chain check before anything moves (operator 2026-12-06: "the motion planner needs to become much better")
+
+_SIM: dict = {}
+PICK_CONTEXT: dict = {"others": [], "container": None}  # set by cmd_pick: the scene's other objects, the container
+
+
+def _sim(cfg: dict):
+    """An in-process twin SafeArm (same IK, limits, table and self-collision checks as the real one)."""
+    if "safe" not in _SIM:
+        _SIM["safe"] = _safe(cfg, False)
+        tc = _SIM["safe"].tool_clearance
+        _SIM["pts"] = {k: V[:: max(1, len(V) // 300)] for k, V in (tc.verts.items() if tc else [])}
+        _SIM["cam"] = tc.camera if tc is not None else None
+    return _SIM["safe"]
+
+
+def _path(q0: np.ndarray, q1: np.ndarray, n: int = 10) -> list[np.ndarray]:
+    """Joint samples of the move: the straight interpolation AND the executor's equal-speed path (every joint at
+    the same rate, the small moves finish first)."""
+    d = q1 - q0
+    out = [q0 + d * t for t in np.linspace(0, 1, n)]
+    m = float(np.abs(d[:7]).max())
+    if m > 1e-6:
+        for s in np.linspace(0, m, n):
+            out.append(q0 + np.clip(d, -s, s))
+    return out
+
+
+def _points(sim, q8: np.ndarray) -> np.ndarray:
+    poses = sim.model.fk_all(q8)
+    parts = [V @ poses[k][:3, :3].T + poses[k][:3, 3] for k, V in _SIM["pts"].items() if k in poses]
+    if _SIM["cam"] is not None and "tcp" in poses:
+        parts.append(_SIM["cam"] @ poses["tcp"][:3, :3].T + poses["tcp"][:3, 3])
+    return np.vstack(parts) if parts else np.zeros((0, 3))
+
+
+def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
+    """(cx, cy, r_in, r_out, top, name): a solid cylinder when r_in = 0, else a wall (the container while the
+    jaws are inside it). The target itself is never a keep-out; the other objects are, with a margin."""
+    m = cfg.get("into", {}).get("keepout_margin_m", 0.008)
+    out = []
+    for o in PICK_CONTEXT.get("others", []):
+        if o is target or o is PICK_CONTEXT.get("container"):
+            continue
+        if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < 0.01:
+            continue  # the target seen again
+        out.append((o.centroid[0], o.centroid[1], 0.0, max(o.size[0], o.size[1]) / 2 + m, o.top_z + m, o.label))
+    c = PICK_CONTEXT.get("container")
+    if c is not None:
+        R = max(c.size[0], c.size[1]) / 2
+        if phase == "inside":
+            out.append((c.centroid[0], c.centroid[1], R - 0.008, R + m, c.top_z + m, "container rim"))
+        else:
+            out.append((c.centroid[0], c.centroid[1], 0.0, R + m, c.top_z + m, "container"))
+    return out
+
+
+def _hits(sim, qs: list[np.ndarray], keep: list[tuple]) -> str:
+    for q in qs:
+        P = _points(sim, q)
+        for cx, cy, r_in, r_out, top, name in keep:
+            rr = np.hypot(P[:, 0] - cx, P[:, 1] - cy)
+            if np.any((rr < r_out) & (rr >= r_in) & (P[:, 2] < top)):
+                return f"the gripper would touch the {name} at ({cx * 100:.1f}, {cy * 100:.1f}) cm"
+    return ""
+
+
+def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_travel: float, target=None) -> str:
+    """Dry-run the whole pick from the real arm's joints in the twin: above -> hover -> grasp -> lift
+    [-> carry over the container -> lower in -> up] -> look. '' when every move passes SafeArm (limits, table,
+    self-collision) and keeps the gripper out of the other objects and the container; else the first problem."""
+    import contextlib
+    import io
+
+    from robot_pick.arm.driver import down
+
+    g, into = cfg["grasp"], cfg.get("into", {})
+    sim = _sim(cfg)
+    sim.arm.q = np.asarray(safe.arm.state().q, float).copy()
+    z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0))
+    z_grasp = max(g["min_tip_z_m"], top - g["depth_m"])
+    moves = [("above it", down(x, y, max(z_travel, top + 0.03), yaw), "out"),
+             ("hover", down(x, y, z_hover, yaw), "out"),
+             ("grasp", down(x, y, z_grasp, yaw), "out"),
+             ("lift", down(x, y, z_travel, yaw), "out")]
+    c = PICK_CONTEXT.get("container")
+    if c is not None:
+        zc = into.get("max_tool_z_m", 0.075)
+        zr = max(g["min_tip_z_m"], z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
+        moves += [("up to carry height", down(x, y, zc, yaw), "out"),
+                  ("over the container", down(c.centroid[0], c.centroid[1], zc, yaw), "out"),
+                  ("lower it in", down(c.centroid[0], c.centroid[1], zr, yaw), "inside"),
+                  ("up", down(c.centroid[0], c.centroid[1], zc, yaw), "inside")]
+    for label, T, phase in moves:
+        q0 = sim.arm.q.copy()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = sim.move_to(T, label=label)
+        if not r.get("ok"):
+            return f"{label}: {'; '.join(r.get('problems', [])) or r.get('status')}"
+        if hit := _hits(sim, _path(q0, sim.arm.q.copy()), _keepouts(cfg, target, phase)):
+            return f"{label}: {hit}"
+    q0 = sim.arm.q.copy()
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = go_view(cfg, sim)
+    if not r.get("ok"):
+        return f"back to look: {'; '.join(r.get('problems', [])) or r.get('status')}"
+    if hit := _hits(sim, _path(q0, sim.arm.q.copy()), _keepouts(cfg, target, "out")):
+        return f"back to look: {hit}"
+    return ""
+
+
+def choose_approach(cfg: dict, safe, x: float, y: float, top: float, yaw: float, target=None) -> tuple:
+    """Search travel height and jaw turn (yaw / yaw + 180 deg: the jaws are symmetric) for a pick that passes
+    check_chain end to end. Returns (z_travel, yaw, '') or (None, None, the problems)."""
+    tried = []
+    base = [yaw]
+    if target is not None:  # round (or tiny) objects can be gripped either way: the jaws may turn 90 deg
+        a_, b_ = sorted(target.size[:2])
+        if b_ < 1.35 * a_ or b_ < 0.02:
+            base.append(yaw + math.pi / 2)
+    mid = _yaw(cfg)  # the jaw turn with joint 7 near the middle of its range
+    yaws = []
+    for y0 in base:  # each direction as the equivalent (mod 180 deg, the jaws are symmetric) nearest the middle
+        yaws.append(min((y0 + k * math.pi for k in range(-3, 4)), key=lambda v: abs(v - mid)))
+    for y0 in list(yaws):
+        yaws += [y0 + math.pi, y0 - math.pi]
+    for z_t in cfg.get("plan", {}).get("travel_heights_m", [0.075, 0.065, 0.055]):
+        if z_t < top + 0.025:
+            continue
+        for yw in yaws:
+            bad = check_chain(cfg, safe, x, y, top, yw, z_t, target)
+            if not bad:
+                return z_t, yw, ""
+            tried.append(f"travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg: {bad}")
+    return None, None, " | ".join(tried[:3])
+
+
 def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool) -> dict:
     """Observe from where the arm is; pick the best match; move above it (at the view height, jaws at
     yaw_for(obs) or the view yaw); observe again from there and keep the close estimate.
@@ -583,12 +720,15 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
     if o1 is None:
         return {"ok": False, "reason": f"no {query!r} located (see the live view)"}
     print(f"first sighting #{oid}: {o1.describe()}")
-    lo, hi = cfg["touch"]["reach_r_m"]
-    rad = math.hypot(o1.centroid[0], o1.centroid[1])
-    if not lo <= rad <= hi:
-        return {"ok": False, "first": o1, "reason": f"{rad * 100:.1f} cm from the base axis, outside the reachable "
-                f"band {lo * 100:.0f}-{hi * 100:.0f} cm (light blue arcs in the live view)"}
+    PICK_CONTEXT["others"] = [o for _, o in r1["objects"] if o is not None]
     yaw = yaw_for(o1) if yaw_for else _yaw(cfg)
+    z_t, yw, why = choose_approach(cfg, safe, float(o1.centroid[0]), float(o1.centroid[1]), o1.top_z, yaw, o1)
+    if z_t is None:
+        return {"ok": False, "first": o1, "reason": f"no safe way to pick it from here: {why}"}
+    v = cfg["poses"]["view"]
+    cfg["poses"]["view"] = [v[0], v[1], z_t, v[3]]  # this pick's travel height
+    print(f"  plan: whole pick checked in the twin: travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg")
+    yaw = yw
     return approach_and_refine(cfg, safe, scene, query, o1, yaw=yaw, real=real)
 
 
@@ -738,6 +878,20 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
            "stopped_at": None, "reason": ""}
     if not plan.ok:
         return {**out, "stopped_at": "plan", "reason": plan.reason}
+    if real:  # the close look moved/turned the grasp: check the whole rest of the pick again, jaws either way round
+        import dataclasses
+
+        why = []
+        for yw in (plan.yaw, plan.yaw + math.pi, plan.yaw - math.pi):
+            bad = check_chain(cfg, safe, plan.x, plan.y, o.top_z, yw, cfg["poses"]["view"][2], o)
+            if not bad:
+                if yw != plan.yaw:
+                    plan = dataclasses.replace(plan, yaw=yw)
+                    print(f"  plan: jaws turned the other way round ({math.degrees(yw):.0f} deg): that one passes")
+                break
+            why.append(bad)
+        else:
+            return {**out, "stopped_at": "plan", "reason": "no safe way after the close look: " + " | ".join(why)}
     if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
         r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
         if not r.get("ok"):
@@ -794,6 +948,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
         container = None
+        PICK_CONTEXT.update(others=[], container=None)
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.into]))
             cid, container = _pick(rc, args.into)
@@ -804,6 +959,7 @@ def cmd_pick(cfg: dict, args) -> int:
             if bad := container_problem(cfg, container):
                 print(f"pick stopped before touching anything: {bad}")
                 return 1
+            PICK_CONTEXT["container"] = container
         fr = find_and_refine(cfg, safe, scene, args.query, real=args.real,
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
