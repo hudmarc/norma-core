@@ -626,6 +626,9 @@ def log_rerun(views: list[dict], merged: list[ScanObject], samples: list[StateSa
                 labels=[f"#{m.db_id} {m.obs.label} x{len(m.frames)}" for m in merged]))
         else:
             rr.log("world/scan/objects", rr.Clear(recursive=False))
+        from robot_pick.app import viz_demo
+
+        viz_demo.scan_views(views, merged)  # the best frame into the camera/depth panels, boxes coloured by fruit
     except Exception as e:  # the viewer must never break the scan
         out(f"scan: Rerun logging failed: {e!r}")
 

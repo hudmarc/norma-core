@@ -614,6 +614,7 @@ def rim_present(cfg: dict, scene, container) -> tuple:
     _, T_bc = scene.camera_pose()
     a, b, _ = scene.cam.read()
     L, depth, K = scene.depth.compute(a, b)
+    vd.frame(L, depth, K, T_bc)  # the look over the cup before letting go, in the camera panels
     H, W = depth.shape
     T_cb = np.linalg.inv(T_bc)
     R = 0.95 * max(container.size[0], container.size[1]) / 2

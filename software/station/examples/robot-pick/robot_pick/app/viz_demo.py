@@ -22,6 +22,7 @@ from __future__ import annotations
 import functools
 import math
 import os
+import re
 import threading
 import time
 
@@ -58,6 +59,9 @@ S = {"items": [], "into": "cup", "mode": "", "item": None, "attempt": "", "phase
      "result": "", "t0": None, "cap": 0.0, "max_open_mm": 50.0, "telemetry": None}
 
 
+_STRICT = os.environ.get("ROBOT_PICK_VIZ_STRICT") == "1"  # tests/replay: let drawing errors through
+
+
 def _guard(fn):
     @functools.wraps(fn)
     def run(*a, **k):
@@ -66,6 +70,8 @@ def _guard(fn):
         try:
             return fn(*a, **k)
         except Exception:  # drawing must never stop the robot
+            if _STRICT:
+                raise
             return None
     return run
 
@@ -218,12 +224,15 @@ def status(phase: str | None = None, *, item: str | None = None, attempt: str | 
         if left is not None:  # the check: still on the table = not in the cup
             S["in_cup"] = [i for i in S["in_cup"] if i not in left]
         changed = False
+        new_item = new_item or (attempt is not None and attempt != S.get("_att_drawn"))  # a retry: redraw too
+        if attempt is not None:
+            S["_att_drawn"] = attempt
         if phase is not None:
             ph = STEP_PHASE.get(phase, phase)
             changed = ph != S["phase"]
             S["phase"] = ph
-            if ph in ("release", "retreat", "done", "look", "check"):
-                S["cap"] = 0.0
+            if ph in ("scan", "look", "plan", "approach", "descend", "release", "retreat", "check", "done"):
+                S["cap"] = 0.0  # jaws open or empty: no force cap (it stays from the close while holding)
             if ph == "done":
                 S["item"], S["attempt"] = None, ""
         if result is not None:
@@ -235,7 +244,8 @@ def status(phase: str | None = None, *, item: str | None = None, attempt: str | 
         event(f"{(S['item'] or '').upper() or 'TASK'}: {S['phase']}"
               + (f" (attempt {S['attempt']})" if S["attempt"] else ""))
     if result:
-        event(result, "WARN" if any(w in result.lower() for w in ("stopped", "not", "fail", "miss")) else "INFO")
+        bad = re.search(r"\b(stopped|not|fail\w*|miss\w*|blocked|no)\b", result.lower()) and "nothing" not in result.lower()
+        event(result, "WARN" if bad else "INFO")
     _status_doc()
 
 
@@ -281,6 +291,45 @@ def objects(objs) -> None:
         radii.append(0.0025 if hit else 0.001)
     if objs:
         rr.log("world/objects", rr.Boxes3D.from_fields(colors=cols, labels=labels, radii=radii))
+
+
+@_guard
+def frame(L, depth, K, T_bc, dets=None) -> None:
+    """One camera frame into the camera / depth panels (world/camera, its image, depth and 2D boxes, views/depth),
+    without the point cloud: a scan frame, or the look over the cup before letting go."""
+    import cv2
+    import rerun as rr
+
+    from robot_pick.perception.views import depth_colour
+
+    rr.log("world/camera", rr.Transform3D(translation=T_bc[:3, 3], mat3x3=T_bc[:3, :3]))
+    rr.log("world/camera/image", rr.Pinhole(image_from_camera=K, resolution=[L.shape[1], L.shape[0]]))
+    rr.log("world/camera/image", rr.Image(cv2.cvtColor(L, cv2.COLOR_BGR2RGB)))
+    d = np.where(np.isfinite(depth) & (depth > 0) & (depth < 0.6), depth, 0).astype(np.float32)
+    rr.log("world/camera/image/depth", rr.DepthImage(d, meter=1.0))
+    rr.log("views/depth", rr.Image(cv2.cvtColor(depth_colour(depth), cv2.COLOR_BGR2RGB)))
+    if dets is not None:
+        left = [d_ for c, d_ in dets if c == "L"]
+        if left:
+            lab = [d_.phrase or d_.label for d_ in left]
+            rr.log("world/camera/image/detections", rr.Boxes2D(
+                array=[list(d_.box) for d_ in left], array_format=rr.Box2DFormat.XYXY,
+                colors=[colour_of(x) for x in lab], labels=[f"{x} {d_.score:.2f}" for x, d_ in zip(lab, left)]))
+        else:
+            rr.log("world/camera/image/detections", rr.Clear(recursive=False))
+
+
+@_guard
+def scan_views(views, merged) -> None:
+    """After the sweep (scan.log_rerun): the frame that located the most objects into the camera panels (the
+    still look is skipped when the sweep found everything), and the merged boxes coloured by fruit."""
+    import rerun as rr
+
+    if views:
+        v = max(views, key=lambda v: sum(o is not None for o in v.get("located", [])))
+        frame(v["L"], v["depth"], v["K"], v["T_bc"], v.get("dets"))
+    if merged:
+        rr.log("world/scan/objects", rr.Boxes3D.from_fields(colors=[colour_of(m.obs.label) for m in merged]))
 
 
 @_guard
@@ -518,6 +567,8 @@ def _live_loop(arm, base: str, period: float) -> None:
             rr.log("plots/jaw/gap_mm", rr.Scalars(float(s.gripper) * S["max_open_mm"]))
             rr.log("plots/force/cap_pct", rr.Scalars(float(S["cap"])))
             n += 1
+            if n % 20 == 0 and S["t0"] and S["phase"] != "done":
+                _status_doc()  # the elapsed time ticks on
             tp = S["telemetry"]
             if n % 5 == 0 and tp is not None and tp.is_file():
                 ld = _tail_load(tp)
