@@ -11,6 +11,15 @@ from robot_pick import ROOT
 from robot_pick.app import voice
 
 
+@pytest.fixture(autouse=True)
+def fresh_task_state():
+    voice._TASK.clear()
+    voice._ONCE.clear()
+    yield
+    voice._TASK.clear()
+    voice._ONCE.clear()
+
+
 class Fake:
     def __init__(self, delay=0.0, fail=False):
         self.delay, self.fail, self.said = delay, fail, []
@@ -145,18 +154,54 @@ def test_task_phrases_and_retry_wording():
     assert p("missed", item="strawberry") == "Missed it. I'll try again."
     assert p("picking", item="strawberry") == "Trying the strawberry again."
     assert p("missed", item="strawberry", dropped=True) == "I dropped it."  # no tries left
+    for it in ("blueberry", "strawberry", "red currant"):
+        p("in_container", item=it, container="cup")
     assert p("task_done", items=["blueberry", "strawberry", "red currant"], left=[]) == "All three are in the cup."
     assert p("missed", item="strawberry") == "Missed it."  # plain pick (no task): no promise to retry
 
 
 def test_summary_counts():
     items = ["blueberry", "strawberry", "red currant"]
-    assert p("task_done", items=items, left=["strawberry"]) == \
+    assert p("task_done", items=items, left=["strawberry"], released=items) == \
         "Two of three are in the cup. The strawberry is still on the table."
-    assert p("task_done", items=items, left=items).startswith("None made it into the cup.")
-    assert p("task_done", items=["strawberry"], left=[]) == "The strawberry is in the cup."
-    assert p("task_done", items=items[:2], left=[]) == "Both are in the cup."
+    assert p("task_done", items=items, left=items, released=[]).startswith("None made it into the cup.")
+    assert p("task_done", items=["strawberry"], left=[], released=["strawberry"]) == "The strawberry is in the cup."
+    assert p("task_done", items=items[:2], left=[], released=items) == "Both are in the cup."
     assert p("task_done", items=items, left=None) == "Task finished."  # simulated: not checked
+
+
+def test_summary_counts_only_what_was_released_into_the_cup():
+    items = ["blueberry", "strawberry", "red currant"]
+    # the check does not see the currant (rolled out of view, never found): it was never released into the cup
+    assert p("task_done", items=items, left=[], released=["blueberry", "strawberry"]) == \
+        "Two of three are in the cup. I'm not sure about the red currant."
+    voice._TASK.clear()
+    p("task_start", items=items, tries=1)
+    p("in_container", item="blueberry", container="cup")
+    assert p("task_done", items=items, left=["strawberry"]) == \
+        "One of three is in the cup. The strawberry is still on the table. I'm not sure about the red currant."
+
+
+def test_dropping_is_said_once_per_pick_and_the_cup_offset_in_words():
+    voice._TASK.clear()
+    assert p("picking", item="strawberry") == "Picking the strawberry."
+    assert p("dropping", container="cup") == "Dropping it into the cup."
+    assert voice.phrase("dropping", container="cup") is None  # the re-aimed release plans it again: not twice
+    assert p("container_off", cm=2.6) == "The cup is three centimetres off, adjusting."
+    assert p("picking", item="blueberry") == "Picking the blueberry."
+    assert p("dropping", container="cup") == "Dropping it into the cup."
+
+
+def test_a_playback_failure_is_not_replayed_by_the_fallback():
+    class Player:
+        def speak(self, text):
+            raise voice.PlaybackError("afplay: interrupted")
+
+    good = Fake()
+    sp = speaker([Player(), good])
+    sp.say("hello")
+    assert sp.drain(2.0)
+    assert good.said == []
 
 
 def test_task_stopped_names_the_container():
@@ -188,6 +233,9 @@ def test_container_phrases():
     ("something nobody planned for", "Nothing safe from here."),
     ("", "Nothing safe from here."),
     ("stalled ['joint 2 only 40 % of the way']", "The arm got stuck."),
+    ("held ['joint 3 only 60 % of the way to waypoint 2 after 4.0 s']", "The arm got stuck."),
+    ("motor_fault ", "The arm got stuck."),
+    ("cancelled ", "Stopped."),
     ("blocked ['the container is not where it was and a scan did not find it']", "I can't find the cup."),
 ])
 def test_problem_in_plain_words(reason, expected):
@@ -207,7 +255,7 @@ def test_queued_summary_is_spoken_before_the_process_exits(tmp_path):
                     f.write(text + "\\n")
 
         voice.configure({{"voice": {{"enabled": True}}}}, engines=[Slow()])
-        voice.event("task_done", items=["strawberry"], left=[])
+        voice.event("task_done", items=["strawberry"], left=[], released=["strawberry"])
     """)
     env = {k: v for k, v in __import__("os").environ.items() if k != "PYTEST_CURRENT_TEST"}
     subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env, check=True, timeout=180)  # (paused while the real arm moves)

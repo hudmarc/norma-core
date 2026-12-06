@@ -69,6 +69,10 @@ def _path(p: str | os.PathLike) -> Path:
 
 # ---------------------------------------------------------------- engines: speak(text) plays it, or raises
 
+class PlaybackError(RuntimeError):
+    """The audio was made but playing it failed (interrupted, no device): no point in another engine."""
+
+
 class _CachedEngine:
     """Synthesize to a file (cached by text), play it with afplay."""
     suffix = ".wav"
@@ -97,8 +101,11 @@ class _CachedEngine:
 
     def speak(self, text: str) -> None:
         f = self.file_for(text)
-        subprocess.run([self.player, "-v", f"{self.volume:.2f}", str(f)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=30, check=True)
+        try:
+            subprocess.run([self.player, "-v", f"{self.volume:.2f}", str(f)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30, check=True)
+        except Exception as e:
+            raise PlaybackError(f"afplay: {type(e).__name__}: {e}") from e
 
 
 class PiperEngine(_CachedEngine):
@@ -273,6 +280,9 @@ class Speaker:
                 eng.speak(text)
                 self.spoken.append((text, kind, t0, time.monotonic()))
                 return
+            except PlaybackError as e:
+                _warn_once(f"play-{type(e).__name__}", f"playback failed ({e})")
+                return
             except Exception as e:
                 name = type(eng).__name__
                 _warn_once(f"speak-{name}-{type(e).__name__}", f"{name} failed ({type(e).__name__}: {e}); trying the next engine")
@@ -367,6 +377,8 @@ def drain(timeout: float = 5.0) -> bool:
 @atexit.register
 def _at_exit() -> None:  # the task's summary is queued just before the process exits: let it finish (bounded)
     try:
+        if isinstance(getattr(sys, "last_value", None), KeyboardInterrupt):
+            return  # Ctrl+C: exit now
         if _SPEAKER is not None and _SPEAKER.enabled:
             _SPEAKER.drop_narration()  # what is still to say at exit: the warnings and the summary
             _SPEAKER.drain(float(_SPEAKER.vc.get("exit_wait_s", 6.0)))
@@ -379,6 +391,7 @@ def _at_exit() -> None:  # the task's summary is queued just before the process 
 _NUM = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight",
         9: "nine", 10: "ten", 11: "eleven", 12: "twelve"}
 _TASK: dict = {}  # the current task: items, tries, attempts per item (for "I'll try again" and the summary)
+_ONCE: set = set()  # phrases already said for this pick
 
 
 def _num(n) -> str:
@@ -422,7 +435,10 @@ def problem(reason: str, item: str | None = None, container: str | None = None) 
             kinds["reach"] += 1
         elif "above the table" in part:
             kinds["table"] += 1
-        elif any(k in part for k in ("stalled", "stuck", "timeout", "timed out", "overload", "not reached", "stopped at")):
+        elif "cancelled" in part:
+            kinds["cancelled"] += 1
+        elif any(k in part for k in ("stalled", "stuck", "timeout", "timed out", "overload", "not reached", "stopped",
+                                     "held", "motor_fault", "not_executed", "refused", "error")):
             kinds["stuck"] += 1
     if not kinds:
         return "Nothing safe from here."
@@ -431,7 +447,8 @@ def problem(reason: str, item: str | None = None, container: str | None = None) 
             "other": f"Something is in the way of the {item}.",
             "reach": f"The {item} is out of reach.",
             "table": "Too close to the table.",
-            "stuck": "The arm got stuck."}[top]
+            "stuck": "The arm got stuck.",
+            "cancelled": "Stopped."}[top]
 
 
 def phrase(name: str, **kw) -> tuple[str, str] | None:
@@ -446,6 +463,7 @@ def phrase(name: str, **kw) -> tuple[str, str] | None:
     if name == "scanning":
         return "Scanning the table.", "info"
     if name == "picking":
+        _ONCE.clear()
         n = _TASK.get("attempts", {}).get(item, 0) + 1 if _TASK else 1
         if _TASK:
             _TASK["attempts"][item] = n
@@ -456,11 +474,19 @@ def phrase(name: str, **kw) -> tuple[str, str] | None:
         retry = bool(_TASK) and _TASK.get("attempts", {}).get(item, 1) < _TASK.get("tries", 1)
         first = "I dropped it." if kw.get("dropped") else "Missed it."
         return first + (" I'll try again." if retry else ""), "warn"
-    if name == "dropping":
-        return f"Dropping it into the {cont}.", "info"
-    if name == "placing":
-        return f"Putting it into the {cont}.", "info"
+    if name in ("dropping", "placing"):  # once per pick (a re-aimed release plans it again)
+        if name in _ONCE:
+            return None
+        _ONCE.add(name)
+        return (f"Dropping it into the {cont}." if name == "dropping" else f"Putting it into the {cont}."), "info"
+    if name == "container_off":
+        cm = float(kw.get("cm") or 0)
+        return (f"The {cont} is {_num(cm)} centimetres off, adjusting." if cm >= 1.5 else "Adjusting."), "info"
+    if name == "no_rim":
+        return f"The {cont} is not where I thought, looking for it.", "warn"
     if name == "in_container":
+        if _TASK and kw.get("item"):
+            _TASK.setdefault("released", set()).add(str(kw["item"]))
         return f"It's in the {cont}.", "info"
     if name == "container_moved":
         cm = float(kw.get("cm") or 0)
@@ -478,22 +504,29 @@ def phrase(name: str, **kw) -> tuple[str, str] | None:
     if name == "task_stopped":
         _TASK.clear()
         return "Task stopped. " + problem(kw.get("reason", ""), kw.get("item") or cont, cont), "warn"
-    if name == "task_done":
+    if name == "task_done":  # in the cup = released into it AND not seen outside it by the final check
         items = list(kw.get("items") or _TASK.get("items") or [])
         left = kw.get("left")
+        released = set(kw["released"] or ()) if "released" in kw else set(_TASK.get("released") or ())
         _TASK.clear()
-        if left is None:
+        if left is None or not items:
             return "Task finished.", "done"
-        left = [x for x in items if x in set(left)] or list(left)
-        n, k = len(items), len(items) - len(left)
-        if not left:
+        left = set(left)
+        done = [x for x in items if x in released and x not in left]
+        out = [x for x in items if x in left]
+        unsure = [x for x in items if x not in done and x not in left]
+        n, k = len(items), len(done)
+        if k == n:
             if n == 1:
                 return f"The {items[0]} is in the {cont}.", "done"
             return (f"Both are in the {cont}." if n == 2 else f"All {_num(n)} are in the {cont}."), "done"
-        still = f"The {_items(left)} {'is' if len(left) == 1 else 'are'} still on the table."
-        if k == 0:
-            return f"None made it into the {cont}. {still}", "done"
-        return f"{_num(k).capitalize()} of {_num(n)} {'is' if k == 1 else 'are'} in the {cont}. {still}", "done"
+        text = [f"None made it into the {cont}." if k == 0 else
+                f"{_num(k).capitalize()} of {_num(n)} {'is' if k == 1 else 'are'} in the {cont}."]
+        if out:
+            text.append(f"The {_items(out)} {'is' if len(out) == 1 else 'are'} still on the table.")
+        if unsure:
+            text.append(f"I'm not sure about the {_items(unsure)}.")  # never released into it, not seen outside
+        return " ".join(text), "done"
     return None
 
 

@@ -836,9 +836,11 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                         c2.centroid = np.array([cxy[0], cxy[1], container.centroid[2]])
                         PICK_CONTEXT["container"] = c2
                         print(f"  re-aiming over ({cxy[0] * 100:.1f}, {cxy[1] * 100:.1f}) cm")
+                        voice.event("container_off", container=nm, cm=off * 100)
                         return release_over_rim(cfg, safe, c2, _search=False)
                 else:
                     print(f"  no rim under us ({n} points at rim height): the {nm} is not where it was")
+                    voice.event("no_rim", container=nm)
                 if not ok:
                     if not _search:
                         return {"ok": False, "status": "blocked", "problems": ["no rim where the container was found"]}
@@ -1963,7 +1965,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if ok and args.real and container is not None:
             r = put_into(cfg, safe, res["plan"], container)
             print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
-            voice.event("in_container" if r.get("ok") else "release_failed", container=args.into, reason=f"{r.get('status')} {r.get('problems', '')}")
+            voice.event("in_container" if r.get("ok") else "release_failed", item=args.query, container=args.into, reason=f"{r.get('status')} {r.get('problems', '')}")
             vd.status(in_cup=args.query if r.get("ok") else None, result=f"{args.query}: {r.get('status')}")
             if r.get("ok"):
                 emotes.event(cfg, "in_cup")
@@ -1976,6 +1978,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 print("  the release stopped mid-way: trying it once more")
                 r = put_into(cfg, safe, res["plan"], PICK_CONTEXT.get("container") or container)
                 print(f"put into the {args.into} (again): {r.get('status')} {r.get('problems', '')}".strip())
+                voice.event("in_container" if r.get("ok") else "release_failed", item=args.query, container=args.into, reason=f"{r.get('status')} {r.get('problems', '')}")
                 if r.get("ok"):
                     vd.status(in_cup=args.query, result=f"{args.query}: {r.get('status')}")
                     emotes.event(cfg, "in_cup")
