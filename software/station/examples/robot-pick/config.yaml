@@ -143,6 +143,8 @@ motion:                               # app/blend.py: blended (continuous) pick 
                                       # (0.95 = closer to the checked corners, more of a slow-down at each waypoint)
   sync: false                         # joint speeds scaled to arrive together; false: all at the lead speed (if wobbly)
 plan:
+  tilts_deg: [15, 25]                 # 35 deg tilts hung a jaw edge into a strawberry 28 cm out
+  target_margin_m: 0.02               # the target is an obstacle (+ this) until the straight descent (sag ~1 cm)
   tilt_jaw_floor_m: 0.022            # tilted pick-ups: lowest jaw point (model) this high (sag ~1 cm stretched out)
 
 grasp:                                # planning/grasp.py: top-down pick

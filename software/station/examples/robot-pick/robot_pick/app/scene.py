@@ -720,7 +720,7 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
         q_rise[6] = q_now[6]
         sim.arm.q = q_now.copy()
         ok = True
-        for qq in (q_rise, q_drop, q_away):
+        for qq in (q_rise, q_drop):  # (no 'away' move any more)
             q0 = sim.arm.q.copy()
             with contextlib.redirect_stdout(io.StringIO()):
                 res = sim.move_to_joints(qq, label="t")
@@ -738,14 +738,12 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
         steps = [("up to the look posture", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up to the look posture"), sp)),
                  ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
                  ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
-                 ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from it"), sp))
                  ] if not blend.enabled(cfg) else [  # blended (config motion.blend): up to the look posture -> over the rim in one motion
                  ("over the rim", lambda: blend.run(cfg, safe, "up to the look posture, over the rim", [
                      lambda a: a.move_to_joints(q_rise, label="up to the look posture"),
                      lambda a: a.move_to_joints(q_drop, label="over the rim")], fraction=sp)),
                  ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
-                 ("away", lambda: blend.run(cfg, safe, "away from it", [
-                     lambda a: a.move_to_joints(q_away, label="away from it")], fraction=sp))]
+                 ]  # no 'away' swing back to J1 0 after letting go (operator: unnecessary): the next move goes straight on
         for name, step in steps:
             if name == "let go" and PICK_CONTEXT.get("scene") is not None and cfg.get("into", {}).get("rim_check", False):
                 cxy, n = local_cup(cfg, PICK_CONTEXT["scene"], container)
@@ -1094,6 +1092,10 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
     c = PICK_CONTEXT.get("container")
     out = []
     src = PICK_CONTEXT.get("container_src")
+    if phase == "approach" and target is not None:  # coming over the target: tilted jaws hang below the tool point,
+        mt = cfg.get("plan", {}).get("target_margin_m", 0.015)  # so the target is an obstacle until the descent
+        out.append(("box", target.centroid[0], target.centroid[1], float(getattr(target, "yaw", 0.0) or 0.0),
+                    target.size[0] / 2 + mt, target.size[1] / 2 + mt, target.top_z + mt, f"target {target.label}"))
     for o in PICK_CONTEXT.get("others", []):
         if o is target or o is src or (o is c and phase == "inside"):
             continue  # (the container's raw measurement is replaced by `c`: known size, fitted centre)
@@ -1151,8 +1153,8 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
     dz = PICK_CONTEXT.get("tilt_dz", 0.0) or 0.0
     z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0)) + dz
     z_grasp = max(g["min_tip_z_m"], top - g["depth_m"]) + dz
-    moves = [("above it", _pose(x, y, max(z_travel, top + 0.03), yaw), "out"),
-             ("hover", _pose(x, y, z_hover, yaw), "out"),
+    moves = [("above it", _pose(x, y, max(z_travel, top + 0.03), yaw), "approach"),
+             ("hover", _pose(x, y, z_hover, yaw), "approach"),
              ("grasp", _pose(x, y, z_grasp, yaw), "out"),
              ("lift", _pose(x, y, z_travel, yaw), "out")]
     c = PICK_CONTEXT.get("container")
