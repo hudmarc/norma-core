@@ -49,6 +49,8 @@ def main() -> int:
     p.add_argument("--hold-s", type=float, default=10.0)
     p.add_argument("--real", action="store_true")
     p.add_argument("--stage", default="P1-a")
+    p.add_argument("--plan", default=None, help='instead of P1-a: "name:j1,..,j7;hold:SECONDS;name:..." (deg), validated '
+                                                 'offline first with lowest_point.py')
     a = p.parse_args()
 
     cfg = load_config()
@@ -69,11 +71,19 @@ def main() -> int:
     # ~1 mm of the straight line. Checked offline (tools/motion/lowest_point.py, collision meshes, jaws, cameras): the
     # arm's lowest point rises 6.6 -> 13.3 cm and never drops; the gripper starts at 8.4 cm (it hangs low at rest),
     # dips at most 1 mm in step 1, is >= 12 cm from step 6 on and 17-18 cm in every cycle pose.
+    if a.plan:  # an explicit, offline-validated joint plan replaces the P1-a sequence
+        plan = []
+        for item in a.plan.split(";"):
+            name, val = item.split(":")
+            plan.append(("hold", "hold", float(val)) if name == "hold" else (name, "joints", J(*[float(x) for x in val.split(",")])))
+        a.cycles = 0
     fr = [0.08 + 0.05 * k for k in range(8)] + [k / 10 for k in range(5, 11)]  # 1st step 8 %: J2 off its 5 deg limit margin
-    plan = [(f"leave rest {f:.0%}", "joints", rest[:7] + (ready - rest[:7]) * f) for f in fr]
+    if not a.plan:
+        plan = [(f"leave rest {f:.0%}", "joints", rest[:7] + (ready - rest[:7]) * f) for f in fr]
     for _ in range(a.cycles):  # load ladder: hold the lower-load pose, then the higher one; J2+J3 move together
         plan += [("tall", "joints", tall), ("hold", "hold", "tall"), ("ready", "joints", ready), ("hold", "hold", "ready")]
-    plan += [("tall", "joints", tall)]  # end holding in the lower-load pose ('up' is outside the workspace box)
+    if not a.plan:
+        plan += [("tall", "joints", tall)]  # end holding in the lower-load pose ('up' is outside the workspace box)
     ev.write("note", None, {"stage": a.stage, "real": a.real, "cycles": a.cycles, "hold_s": a.hold_s,
                             "rest_deg": deg(rest[:7]), "speed": safe.speed})
     if a.real:
@@ -92,10 +102,11 @@ def main() -> int:
     n_ok = 0
     for name, kind, target in plan:
         if kind == "hold":
-            ev.write("note", None, {"hold_start": target, "s": a.hold_s})
-            print(f"  hold at {target} {a.hold_s:.0f} s")
+            secs = target if isinstance(target, float) else a.hold_s
+            ev.write("note", None, {"hold_start": target, "s": secs})
+            print(f"  hold {secs:.0f} s")
             if a.real:
-                time.sleep(a.hold_s)
+                time.sleep(secs)
                 if bad := safe.health():
                     ev.write("fault", None, {"rule": "health", "problems": bad})
                     print("  FAULT during hold:", bad)

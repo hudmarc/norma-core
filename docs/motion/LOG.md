@@ -122,3 +122,50 @@ Labels: **offline** = no hardware; **physical** = on the arm.
 ### 03:45 physical (no motion) - fix verified
 - HOLD after the restart: only `sync_write 0x2A` (goal := present) logged, no mirroring stop, no torque-off; all 8
   torque on, J4 load 17.2 % -> 2.4 %, gripper energized in place. Arm holding at the 8 % waypoint.
+
+### 03:52 physical - P1-a rerun, 10 cycles - `logs/motion/20261206-p1a.jsonl` (stage P1-a-rerun) - PASS
+- From the 8 % waypoint: energize HOLD (goal := present, all 8 on, no mirroring stop, no torque-off), 14 exit steps
+  along the validated line, 10 x (tall, 10 s hold, ready, 10 s hold), end holding at tall. 35/35 moves reached,
+  0 torque-off samples on any motor, 0 SafeArm faults.
+- Supply under load (4 A adapter): J1-J4 never below 12.0 V (12.5 V at rest); J5-J8 minima 11.7/11.0/10.6/10.3 V
+  are the known isolated V/T outliers (J2's single 83 C reading among ~46 000 samples at 29-32 C is one too).
+  Hypothesis 1 (brownout) not supported at these loads.
+- OVERLOAD (hypothesis 2, confirmed): J3 status 0x20 at t+209 s and t+256 s, both while HOLDING at `tall`: J3 sat
+  51 steps (4.5 deg) short of a goal the API had nudged past the sag (pos 2215, goal 2164); output over 25 % (peak
+  30.4 %) for 2 s -> protection limited it to 20 % (reads 20.0 %). Watchdog HOLD (goal := present) after 3 samples
+  removed the extra push: load 19 % (gravity alone), status cleared in 0.1 s, torque stayed on, no sag.
+  Mechanism: P-only servos hold with error = gravity/P; any goal pushed beyond that (nudges) adds force; J3's gravity
+  load at `tall` (~19-20 %) is close to the 25 % trip level. Mitigation: no sag nudges on gravity-loaded joints
+  (pending in the executor), watchdog HOLD as the backstop.
+
+## Phase 1 result (physical)
+- Root cause of the random collapse: the station's stop-mirror handler switches torque off on every motor of the
+  bus from an async task, raced against the arm API's torque-on at the start of every move/HOLD/torque-on.
+  Evidence: command log 03:42 (mirroring cmd -> 0x28=0 x8 -> 0x28=1 for 1-7 only, gripper left limp), code
+  drivers/motors-mirroring/src/inference/mod.rs:116-132. Fix: no stop-mirror unless mirroring is active (03:45,
+  verified: HOLD logs only the goal write). 10 collapse-scenario cycles passed with no torque loss (Hirad's criterion).
+- Second mechanism: overload protection on gravity-loaded joints when goals are pushed past the sag (J3, twice);
+  watchdog HOLD relieves it in < 0.1 s.
+
+### 04:15 offline - integration (A + B + C) on `motion-integration`, fast-forwarded into claude-work-latest (f529ea0)
+- B merged with Hirad's rules: stop-mirror only when the station's mirroring state lists this bus (then wait for the
+  station's torque-off, 503 otherwise); after every torque-on all 8 motors read back ON before the first target
+  (any 0: no target, stalled + motors named); every limp motor (also the uncommanded gripper) energized in place.
+- A merged: collision-pair pruning fix (29 real pairs incl. jaw 01 vs table were dropped), IK to 0.1 mm,
+  kinematics/swept.py, robot_pick/kin/clearance.py + SafeArm hook (meshes, jaws, cameras; straight + equal-speed
+  paths). C merged: bench.py, stopcheck.py, synth.py, regression tests (bugs 1, 3, 4, 5 now plain tests; bug 2
+  non-strict: C's simulator stalls under per-motor registers, B's shows <= 0.3 deg off the straight path).
+- Tests: elrobot-ik 222 passed + 1 xfailed; robot-pick 145 passed, 2 skipped; tools/motion 54 passed.
+  Arm API restarted on the merged code 04:30 (the station process is unchanged).
+
+### 04:33 physical - hand-eye stage (look pose) - `logs/motion/20261206-p1a.jsonl` (stage HE-look)
+- Hirad recalibrated stereo (04:07): rectification R1 turned 2.49 deg, rectified focal 758 -> 708 px, which makes
+  hand_eye.npz (tool -> RECTIFIED left camera) stale. Carried over analytically (rectification is a rotation about
+  the camera centre): T_new = T_old @ rot(R1_old R1_new^T).
+- One move tall -> look (0,-25,20,-30,0,90,0) on the merged executor: reached, no stop rule, all 8 torque on.
+  Offline checks: lowest point >= 13.7 cm on straight and equal-speed paths; return planned in 6 steps (>= 13.8 cm).
+- Board check (tools/motion/handeye_check.py, 10 frames, 38 corners): current file: board +13.4 mm above the
+  table, spread 4.8 mm, tilt 4.9 deg; carried over: +11.8 mm, 2.8 mm, 3.7 deg -> better: written to
+  calib/hand_eye.npz (old one in git). The remaining +12 mm matches the arm's sag (12-05 touch-off: real tool
+  9-11 mm below FK); it is pose dependent.
+- A hand was resting on the board under the arm during the check (arm holding still): no motion until hands clear.
