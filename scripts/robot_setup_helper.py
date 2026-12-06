@@ -787,6 +787,44 @@ async def cmd_set_max_voltage(a) -> int:
     return 0 if ok else 3
 
 
+async def cmd_set_protection(a) -> int:
+    """Overload protection of the ARM joints (1-7; not the gripper): Protection Torque (EEPROM 0x22, the output a
+    servo limits itself to once overloaded) and Overload Torque (0x24, the threshold that trips it), both in %, with
+    unlock/lock and read-back. Operator 2026-12-06: 20 % left J2 unable to lift the stretched-out arm -> 40 %.
+    Note: freezing the calibration rewrites 0x24 to the driver default (25)."""
+    from elrobot_ik.station.commands import sync_write
+    cap, thr = int(a.cap), int(a.threshold)
+    if not (20 <= cap <= 60 and 20 <= thr <= 60):
+        print("refusing: cap and threshold must be 20-60 %")
+        return 1
+    joints = [i for i in MOTORS if i != 8]
+    c = await connect()
+    serial, _ = follower(c)
+    full, n, ov = await sample(c, serial, 1.5)
+    print("BEFORE: " + ", ".join(f"m{i} cap {full[i][0x22]} thr {full[i][0x24]} time {full[i][0x23]}" for i in joints if i in full))
+    writes = lambda v: [(i, v) for i in joints]  # noqa: E731
+    await c.send_commands([sync_write(serial, ADDR_LOCK, writes(b"\x00")),
+                           sync_write(serial, 0x22, writes(bytes([cap]))), sync_write(serial, 0x24, writes(bytes([thr])))])
+    await asyncio.sleep(0.5)
+    pack = []
+    for i in joints:  # reg_write + action: refreshes the station's EEPROM copy for the read-back
+        for addr, val in ((0x22, cap), (0x24, thr)):
+            rw = st3215_pb2.Command(target_bus_serial=serial)
+            rw.reg_write.motor_id, rw.reg_write.address, rw.reg_write.value = i, addr, bytes([val])
+            ac = st3215_pb2.Command(target_bus_serial=serial)
+            ac.action.motor_id = i
+            pack += [rw, ac]
+    await c.send_commands(pack)
+    await asyncio.sleep(0.8)
+    await c.send_commands([sync_write(serial, ADDR_LOCK, writes(b"\x01"))])
+    await asyncio.sleep(1.0)
+    full, n, ov = await sample(c, serial, 2.0)
+    print("AFTER:  " + ", ".join(f"m{i} cap {full[i][0x22]} thr {full[i][0x24]} lock {full[i][0x37]} status 0x{full[i][0x41]:02x}" for i in joints if i in full))
+    ok = all(full[i][0x22] == cap and full[i][0x24] == thr and full[i][0x37] == 1 for i in joints if i in full) and all(i in full for i in joints)
+    print(f"RESULT: {'PASS' if ok else 'CHECK'} (protection cap {cap} %, threshold {thr} %, EEPROM locked)")
+    return 0 if ok else 3
+
+
 async def cmd_goal_to_present(a) -> int:
     """goal := present position on every motor, then the previous torque state is restored. No motion either way.
     Removes stale goal registers (0 after a Freeze/reset) that a later torque-on would drive towards.
@@ -841,6 +879,9 @@ def main() -> int:
     sub.add_parser("autocal-stop")
     sub.add_parser("autocal-verify")
     sub.add_parser("goal-to-present")
+    sp = sub.add_parser("set-protection")
+    sp.add_argument("--cap", type=int, default=40)
+    sp.add_argument("--threshold", type=int, default=40)
     mv = sub.add_parser("set-max-voltage")
     mv.add_argument("--volts", type=float, required=True)
     a = p.parse_args()
@@ -848,7 +889,7 @@ def main() -> int:
           "sweep": cmd_sweep, "freeze": cmd_freeze, "snapshot": cmd_snapshot, "compare": cmd_compare,
           "autocal-preflight": cmd_autocal_preflight, "autocal-run": cmd_autocal_run, "autocal-stop": cmd_autocal_stop,
           "autocal-verify": cmd_autocal_verify, "set-max-voltage": cmd_set_max_voltage,
-          "goal-to-present": cmd_goal_to_present}[a.cmd]
+          "goal-to-present": cmd_goal_to_present, "set-protection": cmd_set_protection}[a.cmd]
     try:
         return asyncio.run(fn(a))
     except KeyboardInterrupt:
