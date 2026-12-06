@@ -351,6 +351,21 @@ def test_scan_refuses_a_sweep_wider_than_one_move_may_turn():
     assert not r["ok"] and "single-move limit" in r["problems"][0]
 
 
+def test_rerun_logging_uses_the_api_correctly():
+    rr = pytest.importorskip("rerun")
+    rr.init("robot_pick_scan_test")
+    rr.memory_recording()
+    f = _frame(1.0)
+    f.t, f.q, f.tcp, f.speed_deg_s = 1.0, LOOK, MODEL.tcp(LOOK), 0.0
+    v = _fake_locate(None, f, [], [])
+    v["frame"] = f
+    m = scan.merge_frames([v["objects"]])
+    msgs = []
+    scan.log_rerun([v], m, [StateSample(0.0, LOOK, MODEL.tcp(LOOK)), StateSample(1.0, LOOK, MODEL.tcp(LOOK))],
+                   out=msgs.append)
+    assert msgs == []  # no "Rerun logging failed"
+
+
 def test_cli_parses_scan(capsys):
     from robot_pick.app import cli
 
