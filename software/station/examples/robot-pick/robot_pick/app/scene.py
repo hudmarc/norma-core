@@ -733,9 +733,12 @@ def _pick(r: dict, query: str | None, all_: bool = False):
             for name, hmax in _MAX_TOP.items():  # fruit lies low: a 6.6 cm tall "strawberry" is the cup (its red logo)
                 if name in query.lower():
                     cs = [(i, o) for i, o in cs if o.top_z <= hmax]
-            for name, col in _COLOURS.items():  # a currant reads red, a blueberry never does (when a colour was read)
+            for name, col in _COLOURS.items():  # a currant reads red; a blueberry reads dark (no colour) or blue
                 if name in query.lower():
-                    if col.startswith("!"):
+                    if isinstance(col, list):  # allowed colours; "none" = no colour read
+                        ok = {None if c == "none" else c for c in col}
+                        cs = [(i, o) for i, o in cs if o.colour in ok]
+                    elif col.startswith("!"):
                         cs = [(i, o) for i, o in cs if o.colour != col[1:]]
                     else:
                         cs = [(i, o) for i, o in cs if o.colour in (col, None)]
