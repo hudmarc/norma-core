@@ -483,9 +483,79 @@ def _container_from_2d(cfg: dict, r: dict, name: str):
     return obs
 
 
+def _too_tall(cfg: dict, container) -> bool:
+    into = cfg.get("into", {})
+    return container.top_z + into.get("held_hang_m", 0.012) + into.get("rim_clear_m", 0.01) > into.get("max_tool_z_m", 0.075)
+
+
+def release_over_rim(cfg: dict, safe, container) -> dict:
+    """A container too tall to lower into (operator 2026-12-06, the 9 cm paper cup): release with the held object
+    just above the rim, from the LOWEST upright posture whose jaw tips clear it (tilted <= into.max_tilt_deg),
+    so the drop is as short as the arm allows. Rise at the object's own bearing, swing only J1 over the
+    container, open a little, swing away. Every move is checked in the twin first (limits, table, self, and
+    the container and other objects as keep-outs)."""
+    import contextlib
+    import io
+    import itertools
+
+    into = cfg.get("into", {})
+    sim = _sim(cfg)
+    q_now = np.asarray(safe.arm.state().q, float)
+    cx, cy = float(container.centroid[0]), float(container.centroid[1])
+    rc, bearing = math.hypot(cx, cy), math.atan2(cy, cx)
+    need = container.top_z + into.get("held_hang_m", 0.012) + into.get("drop_sag_m", 0.01) + into.get("rim_clear_m", 0.01)
+    lim = sim.model.limits()
+    m = math.radians(5)
+    cands = []
+    for j2, j4, j6 in itertools.product(range(-80, 1, 5), range(-30, 91, 5), range(0, 97, 4)):
+        q = np.radians([0.0, j2, 0.0, j4, 0.0, j6, 0.0])
+        if np.any(q < lim[:7, 0] + m) or np.any(q > lim[:7, 1] - m):
+            continue
+        T = sim.model.tcp(np.r_[q, 0.5])
+        z, r = float(T[2, 3]), math.hypot(T[0, 3], T[1, 3])
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, -T[2, 1]))))
+        if z >= need and abs(r - rc) <= into.get("drop_radius_tol_m", 0.012) and tilt <= into.get("max_tilt_deg", 45):
+            cands.append((z, tilt, q, math.atan2(T[1, 3], T[0, 3])))
+    cands.sort(key=lambda c: (round(c[0], 3), c[1]))  # lowest release first
+    keep = _keepouts(cfg, None, "out")
+    for z, tilt, q, off in cands[:40]:
+        q[6] = q_now[6]
+        q_rise, q_drop, q_away = q.copy(), q.copy(), q.copy()
+        q_rise[0], q_drop[0], q_away[0] = q_now[0], bearing - off, 0.0
+        sim.arm.q = q_now.copy()
+        ok = True
+        for qq in (q_rise, q_drop, q_away):
+            q0 = sim.arm.q.copy()
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = sim.move_to_joints(qq, label="t")
+            if not res.get("ok") or _hits(sim, _path(q0, sim.arm.q.copy()), keep):
+                ok = False
+                break
+        if not ok:
+            continue
+        fall = z - into.get("drop_sag_m", 0.01) - into.get("held_hang_m", 0.012) - into.get("floor_m", 0.005)
+        print(f"  release over the rim: tips {z * 100:.1f} cm (model), {tilt:.0f} deg tilt; rim {container.top_z * 100:.1f} cm; "
+              f"the object falls ~{fall * 100:.0f} cm inside (the lowest this arm can release over this rim)")
+        sp = into.get("drop_speed_fraction", 0.15)
+        steps = [("up beside it", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up beside it"), sp)),
+                 ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
+                 ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+                 ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from it"), sp))]
+        for name, step in steps:
+            res = step()
+            if not res.get("ok"):
+                return {**res, "ok": False, "status": f"stopped at '{name}': {res.get('status')}"}
+        return {"ok": True, "status": f"released over the rim (fall ~{fall * 100:.0f} cm)"}
+    return {"ok": False, "status": "blocked", "problems": [
+        f"no checked posture puts the jaws over the rim ({container.top_z * 100:.1f} cm) {rc * 100:.1f} cm from the base "
+        f"({len(cands)} candidates)"]}
+
+
 def container_problem(cfg: dict, container) -> str:
     """Why a held object cannot be placed gently into this container ('' when it can)."""
     into = cfg.get("into", {})
+    if into.get("allow_tall_drop") and _too_tall(cfg, container):
+        return ""  # handled by release_over_rim
     z_carry, hang, clear = into.get("max_tool_z_m", 0.075), into.get("held_hang_m", 0.012), into.get("rim_clear_m", 0.01)
     if container.top_z + hang + clear > z_carry:
         return (f"rim {container.top_z * 100:.1f} cm high: a held object cannot be carried over it and lowered in gently "
@@ -507,6 +577,8 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     into, g = cfg.get("into", {}), cfg["grasp"]
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
     z_carry = into.get("max_tool_z_m", 0.075)
+    if into.get("allow_tall_drop") and _too_tall(cfg, container):
+        return release_over_rim(cfg, safe, container)
     if bad := container_problem(cfg, container):
         return {"ok": False, "status": "blocked", "problems": [bad]}
     z_release = max(g["min_tip_z_m"], plan.z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
@@ -540,13 +612,16 @@ def _slow(safe, fn, fraction: float = 0.10):
 
 _MAX_SIZE: dict = {}  # object name -> largest plausible footprint (m), from config detect.max_size_m
 _ALIASES: dict = {}  # query noun -> other detector labels that may be it, from config detect.aliases
+_IGNORE_NEAR: dict = {}  # config detect.ignore_tall_near_xy_r: the jaws seen from look
 
 
 def _pick(r: dict, query: str | None):
     """The best located observation for the query (or overall), with its DB id."""
     from robot_pick.perception.detect import split_query
 
-    cands = [(i, o) for i, o in r["objects"] if o is not None]
+    ig = _IGNORE_NEAR.get("xyr")
+    cands = [(i, o) for i, o in r["objects"] if o is not None and not (
+        ig and o.top_z > 0.04 and math.hypot(o.centroid[0] - ig[0], o.centroid[1] - ig[1]) < ig[2])]
     if query:
         colours, noun = split_query(query)
         cands = [(i, o) for i, o in cands
@@ -773,6 +848,8 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
              ("grasp", down(x, y, z_grasp, yaw), "out"),
              ("lift", down(x, y, z_travel, yaw), "out")]
     c = PICK_CONTEXT.get("container")
+    if c is not None and into.get("allow_tall_drop") and _too_tall(cfg, c):
+        c = None  # released over the rim by release_over_rim, which checks its own moves before it runs
     if c is not None:
         zc = into.get("max_tool_z_m", 0.075)
         zr = max(g["min_tip_z_m"], z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
@@ -1074,6 +1151,8 @@ def cmd_pick(cfg: dict, args) -> int:
 
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
+    if cfg["detect"].get("ignore_tall_near_xy_r"):
+        _IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
     safe = _safe(cfg, args.real)
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
@@ -1111,7 +1190,11 @@ def cmd_pick(cfg: dict, args) -> int:
         if ok and args.real and container is not None:
             r = put_into(cfg, safe, res["plan"], container)
             print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
-            return 0 if r.get("ok") else 1
+            if r.get("ok"):
+                return 0
+            if r.get("status") != "blocked":
+                return 1  # stopped mid-way: hold, the operator decides
+            print("  could not reach the container from here: setting it back down where it was")
         if ok and args.real:  # set it down where it was (descent <= 10 %), open, straight up: ready for the next pick
             from robot_pick.arm.driver import down
 

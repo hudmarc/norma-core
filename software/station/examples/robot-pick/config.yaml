@@ -68,7 +68,8 @@ depth:                                # pretrained stereo nets (ONNX, CPU); see 
 
 detect:
   max_size_m: {currant: 0.02, blueberry: 0.022}   # largest plausible footprint per object (the detector called a strawberry 'currant')
-  aliases: {currant: [strawberry, berry, cherry, ball], blueberry: [cube, ball, berry, grape]}   # labels small fruit gets
+  aliases: {currant: [strawberry, berry, cherry, ball], blueberry: [cube, ball, berry, grape], cup: [cube, mug, glass]}
+  ignore_tall_near_xy_r: [0.095, 0.002, 0.045]   # the jaws, seen from look (tool tip at (9.5, 0.2) cm)   # labels small fruit gets
   small_on_table: {enabled: true, max_box_px: 80, height_m: 0.009, max_depth_disagree_m: 0.03}   # see _small_on_table                               # zero-shot detection from text: perception/detect/
   # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
@@ -106,6 +107,11 @@ into:                                 # pick --into <container>: carry, lower to
   floor_m: 0.005                      # container floor above the table
   release_gap_m: 0.005                # let go this far above the floor: lowered, not dropped
   carry_speed_fraction: 0.15          # carry slowly: a held soft object must not swing
+  allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture
+  drop_sag_m: 0.01
+  drop_radius_tol_m: 0.012
+  max_tilt_deg: 45
+  drop_speed_fraction: 0.15
 
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
