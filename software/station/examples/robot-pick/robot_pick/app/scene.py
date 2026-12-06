@@ -23,6 +23,7 @@ import numpy as np
 
 from robot_pick import ROOT
 from robot_pick.app import viz_demo as vd  # Rerun demo panel/plots: every call is a no-op without --rerun
+from robot_pick.app import emotes  # the second arm's nod/shake/celebrate (config emotes.enabled; never raises)
 
 LIVE_PORT = 8073
 TOUCH_CSV = ROOT / "data" / "touch_test.csv"
@@ -1934,15 +1935,20 @@ def cmd_pick(cfg: dict, args) -> int:
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
             print(f"pick stopped: {fr['reason']}")
+            if args.real and fr.get("first") is not None:
+                emotes.event(cfg, "cant_reach")
             return 1
         res = grasp_and_lift(cfg, safe, fr["close"], fr["yaw"], query=args.query, real=args.real,
                              backend=scene.cfg["detect"]["backend"], shift_m=fr["shift_m"])
         ok = res["picked"]
+        if args.real and not ok:
+            emotes.event(cfg, "missed" if res.get("ok") else "cant_reach")
         if ok and args.real and container is not None:
             r = put_into(cfg, safe, res["plan"], container)
             print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
             vd.status(in_cup=args.query if r.get("ok") else None, result=f"{args.query}: {r.get('status')}")
             if r.get("ok"):
+                emotes.event(cfg, "in_cup")
                 return 0
             moved_away = False
             if r.get("status") != "blocked":  # stopped mid-way (a HOLD): never open the jaws up there (2026-12-06: a
@@ -1954,6 +1960,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 print(f"put into the {args.into} (again): {r.get('status')} {r.get('problems', '')}".strip())
                 if r.get("ok"):
                     vd.status(in_cup=args.query, result=f"{args.query}: {r.get('status')}")
+                    emotes.event(cfg, "in_cup")
                     return 0
                 if safe.arm.state().gripper >= 0.6:
                     return 1
