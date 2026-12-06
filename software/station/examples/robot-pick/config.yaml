@@ -124,7 +124,7 @@ into:                                 # pick --into <container>: carry, lower to
   rim_check: true                     # before letting go: measure the rim locally (depth, ~1 s), re-aim if > 1 cm off,
                                       # look/scan for the cup only if no rim is there (operator 2026-12-06)
   rim_min_points: 40
-  reaim_m: 0.01
+  reaim_m: 0.10                       # re-aim effectively off: the rim measurement scatters 2-3 cm (edge hits); presence check only
   #rim_check_old: false                    # depth check of the rim before letting go: off (the cup's position estimate wanders
                                       # 2-4 cm between looks, so a 1.5 cm rim check failed with the cup in place)
   allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture

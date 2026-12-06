@@ -65,8 +65,22 @@ def _small_on_table(cfg: dict, det, img, depth: np.ndarray, K: np.ndarray, T_bc:
         return None  # something there, but not near the table: not a small object lying on it
     fx = K[0, 0]
     size = max(x1 - x0, y1 - y0) * t / fx
+    colour = None  # from the box's own pixels (a red currant must not pass for a colourless blueberry)
+    try:
+        from robot_pick.perception.objects import COLOURS, colour_mask
+
+        cx0, cy0 = int(x0 + 0.25 * (x1 - x0)), int(y0 + 0.25 * (y1 - y0))
+        cx1, cy1 = int(x1 - 0.25 * (x1 - x0)) + 1, int(y1 - 0.25 * (y1 - y0)) + 1
+        patch = img[max(0, cy0):cy1, max(0, cx0):cx1].reshape(-1, 1, 3)
+        best = 0.3
+        for name in COLOURS:
+            frac = float((colour_mask(patch, name) > 0).mean()) if patch.size else 0.0
+            if frac > best:
+                colour, best = name, frac
+    except Exception:  # noqa: BLE001
+        colour = None
     return ObjectObs(det.label, det.score, det.box, np.array([p[0], p[1], h / 2]), h, (size, size, h), 0.0,
-                     (0.0, 0.0, 0.0), None, 0, table_z=0.0, cameras="L")
+                     (0.0, 0.0, 0.0), colour, 0, table_z=0.0, cameras=cam)
 
 
 class Scene:
@@ -180,7 +194,8 @@ class Scene:
                             baseline_m=self.depth.rect.baseline_m) for cam, d in dets]
         for i, ((cam, d), o) in enumerate(zip(dets, located)):  # small fruit: too few depth pixels to localize
             if o is None:
-                located[i] = _small_on_table(self.cfg, d, L, depth, K, T_bc, cam, self.depth.rect.baseline_m)
+                located[i] = _small_on_table(self.cfg, d, L if cam == "L" else (R if R is not None else L), depth, K, T_bc,
+                                             cam, self.depth.rect.baseline_m)
         idx = [i for i, o in enumerate(located) if o is not None]
         prefer = list(dict.fromkeys(canonical_label(p) for p in prompts))
         merged, where = merge_views([located[i] for i in idx], prefer=prefer)
