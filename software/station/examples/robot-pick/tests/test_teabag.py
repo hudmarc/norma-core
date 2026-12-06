@@ -174,15 +174,17 @@ def test_without_the_hold_recommand_the_servo_would_overload():
 class PromptingSafe:
     """Records each gripper command and whether it would have asked for 'go' (real arm, auto off)."""
 
-    def __init__(self, fail_first=False):
-        self.auto, self.calls, self.fail_first = False, [], fail_first
+    def __init__(self, fail_first=False, first=None):
+        self.auto, self.calls, self.fail_first, self.first = False, [], fail_first, first
         self.arm = SimpleNamespace(state=lambda: SimpleNamespace(gripper=0.07))
 
     def gripper(self, frac, max_load_pct=None):
         self.calls.append((frac, max_load_pct, self.auto))
         if self.fail_first and len(self.calls) == 1:
             raise RuntimeError("connection reset")
-        return {"ok": True, "status": "stalled"}
+        if self.first is not None and len(self.calls) == 1:
+            return self.first
+        return {"ok": True, "status": "stalled", "motion": {"status": "stalled"}}
 
 
 def test_the_hold_follows_without_a_prompt_even_when_the_close_failed():
@@ -193,6 +195,15 @@ def test_the_hold_follows_without_a_prompt_even_when_the_close_failed():
     with pytest.raises(RuntimeError):
         teabag.grip_tab(s, CFG)
     assert [c for _, c, _ in s.calls] == [50, 20] and s.auto is False
+
+
+@pytest.mark.parametrize("first", [{"ok": False, "status": "cancelled"},  # the operator did not type 'go'
+                                   {"ok": False, "status": "held", "motion": {"status": "held"}},  # SPACE: HOLD stands
+                                   {"ok": False, "status": "stopped", "problems": ["the operator pressed Stop"]}])
+def test_no_hold_recommand_after_a_close_that_was_not_done(first):
+    s = PromptingSafe(first=first)
+    r = teabag.grip_tab(s, CFG)
+    assert len(s.calls) == 1 and not r["ok"] and r["status"] == first["status"]
 
 
 # -- the place, checked in the twin ----------------------------------------------------------------------------------
@@ -258,6 +269,22 @@ def test_a_longer_string_or_a_deeper_bag_still_passes(twin, xy, hang, into):
     assert p["ok"], p.get("problem")
     x, y, z = p["info"]["release_at"]
     assert math.hypot(x - CUP.centroid[0], y - CUP.centroid[1]) >= CUP.radius + 0.008
+    # carried for the longest hang, lowered for the shortest (config hang_m 0.07): the bag's bottom into_m inside
+    assert p["info"]["z_carry"] >= CUP.top_z + hang
+    assert p["info"]["z_in"] == pytest.approx(max(CUP.top_z - into + 0.07, CUP.top_z + 0.03))
+
+
+def test_obstacles_keep_only_the_other_objects():
+    mk = lambda label, xy, top, size: SimpleNamespace(label=label, centroid=np.array([*xy, top / 2]), top_z=top,  # noqa: E731
+                                                       size=(size, size, top), yaw=0.0, cameras="LR", n_points=3000, score=0.5)
+    objs = [mk("cup", (0.07, 0.172), 0.09, 0.08), mk("toy", (0.15, 0.03), 0.01, 0.05),
+            mk("strawberry", (0.12, -0.10), 0.03, 0.03), mk("tab", (0.17, -0.03), 0.003, 0.02)]
+    tab = teabag.Tab(np.array((0.17, -0.03)), 0.002, 0.3, 0.025, 0.015)
+    bag = np.array([[0.12, 0.0], [0.18, 0.0], [0.18, 0.06], [0.12, 0.06]])
+    scene.PICK_CONTEXT["others"] = ["sentinel"]
+    boxes = teabag._obstacles(CFG, {"objects": [(i, o) for i, o in enumerate(objs)]}, CUP, tab, bag)
+    assert [b[-1] for b in boxes] == ["strawberry"]
+    assert scene.PICK_CONTEXT["others"] == ["sentinel"]  # the pick's context is left as it was
 
 
 def test_jaws_below_the_rim_inside_the_cup_are_rejected(twin):

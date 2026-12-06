@@ -248,7 +248,9 @@ def hang_from(t: dict, tab: Tab, bag_corners) -> tuple[float, str]:
 
 def grip_tab(safe, cfg: dict) -> dict:
     """Close on the tab to the closed floor at the grip cap, then at once the same goal at the hold cap (no prompt:
-    it only lowers the force), whatever the first close returned. Returns {ok, status, gap_mm, holding, caps}."""
+    it only lowers the force) whenever the close went out (also if the call raised). Not after a close that was
+    never sent (cancelled, stopped, a fault before moving) or that the operator HELD: that HOLD stands.
+    Returns {ok, status, gap_mm, holding, caps}."""
     t, g = tcfg(cfg), cfg["grasp"]
     want = float(t["grip_load_pct"])
     grip = min(want, float(t["api_max_load_pct"]))
@@ -257,16 +259,25 @@ def grip_tab(safe, cfg: dict) -> dict:
         print(f"  NOTE: grip cap {want:.0f} % asked, the arm API accepts at most {t['api_max_load_pct']:.0f} %: "
               f"closing at {grip:.0f} % (raise elrobot-ik GripperRequest.max_load_pct le=50 and restart it for more)")
     goal = float(t["close_frac"])
-    first: dict = {"ok": False, "status": "not sent"}
-    try:
-        first = safe.gripper(goal, max_load_pct=grip)
-    finally:
+
+    def hold_now() -> dict:
         auto = getattr(safe, "auto", False)
         safe.auto = True  # the hold re-command must follow at once: no 'go' prompt in between
         try:
-            second = safe.gripper(goal, max_load_pct=hold)
+            return safe.gripper(goal, max_load_pct=hold)
         finally:
             safe.auto = auto
+
+    try:
+        first = safe.gripper(goal, max_load_pct=grip)
+    except BaseException:
+        hold_now()  # the close may have gone out: never leave it at the grip cap
+        raise
+    if "motion" not in first or first.get("status") == "held":
+        print(f"  tab grip: close not done ({first.get('status')} {first.get('problems', '')}): no hold re-command")
+        return {"ok": False, "status": first.get("status"), "gap_mm": math.nan, "holding": False, "caps": (grip, hold),
+                "first": first, "second": None}
+    second = hold_now()
     gap = safe.arm.state().gripper * g["max_open_mm"]
     holding = gap >= t["holding_min_mm"]
     print(f"  tab grip: closed at {grip:.0f} % ({first.get('status')}), holding at {hold:.0f} % ({second.get('status')}); "
@@ -467,7 +478,9 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
     x, y = float(tab_xy[0]), float(tab_xy[1])
     cx, cy = float(cup.centroid[0]), float(cup.centroid[1])
     z_carry = cup.top_z + t["lift_clear_m"] + hang + t["sag_m"]
-    z_in = max(cup.top_z - t["into_m"] + hang, cup.top_z + t["jaw_rim_clear_m"] + t["sag_m"])
+    # carrying needs the longest the bag may hang (hang: config or detection, the larger); lowering it in needs the
+    # shortest, or a bag that hangs less than the detection's far corner suggests stays above the rim
+    z_in = max(cup.top_z - t["into_m"] + min(hang, t["hang_m"]), cup.top_z + t["jaw_rim_clear_m"] + t["sag_m"])
     top_cup = pl.max_height_over(cx, cy)
     info = {"z_carry": z_carry, "z_in": z_in, "hang": hang,
             "max_hang": top_cup - cup.top_z - t["lift_clear_m"] - t["sag_m"]}
