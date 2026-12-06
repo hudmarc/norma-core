@@ -1172,8 +1172,8 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         if not r.get("ok"):
             return {**out, "stopped_at": "turn the jaws", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     steps = [
-        ("open", lambda: safe.gripper(plan.open_frac)),
-        ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"))),
+        ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), gripper=plan.open_frac,
+                                                          label="pre-grasp, above it, jaws opening on the way"))),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
         ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
