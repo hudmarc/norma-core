@@ -1217,10 +1217,19 @@ def cmd_pick(cfg: dict, args) -> int:
         rc = None
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
-            cid, container = _pick(rc, args.into)
-            if container is None:  # e.g. a clear plastic cup: the detector sees it, stereo depth looks through it
-                container = _container_from_2d(cfg, rc, args.into)
-                cid = "2d"
+
+            def solid(r):  # a container is a substantial object: a 40-point blob called "cube" is not the cup
+                big = {"objects": [(i, o) for i, o in r["objects"]
+                                   if o is not None and (o.n_points >= 300 or o.cameras == "LR")]}
+                return _pick(big, args.into)
+
+            cid, container = solid(rc)
+            if container is None:  # look once more, for the container alone
+                rc2 = scene.observe(_prompts(cfg, [args.into]))
+                cid, container = solid(rc2)
+                if container is None:
+                    container = _container_from_2d(cfg, rc2, args.into)
+                    cid = "2d"
             known = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
             PICK_CONTEXT["container_src"] = container
             if container is not None and known:  # its size is known: the cameras only say where it is
