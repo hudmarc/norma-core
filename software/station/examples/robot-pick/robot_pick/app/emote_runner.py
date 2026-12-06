@@ -74,20 +74,34 @@ class Motor:
 
 # -- the plan --------------------------------------------------------------------------------------------------
 
+MODES = ("emote", "relax", "read", "home")
+HOME_MAX_STEPS = 683  # 60 deg: `home` refuses a motor further than this from its recorded step
+
+
 def validate(spec: dict) -> None:
     """Hard caps, whatever the spec says (app/emotes.py applies the same ones when it builds the spec)."""
-    for k in ("bus", "main_bus", "motors", "keyframes", "speed", "accel"):
+    mode = spec.get("mode", "emote")
+    if mode not in MODES:
+        raise Refused(f"unknown mode {mode!r}")
+    for k in ("bus", "main_bus", "motors", "speed", "accel") + (("keyframes",) if mode == "emote" else ()):
         if k not in spec:
             raise Refused(f"spec has no {k!r}")
     if not spec["bus"] or spec["bus"] == spec["main_bus"]:
         raise Refused(f"the emote bus {spec['bus']!r} is the main arm ({spec['main_bus']}): never")
-    if not 1 <= int(spec["speed"]) <= MAX_SPEED:
-        raise Refused(f"speed {spec['speed']} outside 1..{MAX_SPEED} steps/s")
+    for v in [spec["speed"]] + list(spec.get("frame_speeds") or []):
+        if not 1 <= int(v) <= MAX_SPEED:
+            raise Refused(f"speed {v} outside 1..{MAX_SPEED} steps/s")
     if not 1 <= int(spec["accel"]) <= MAX_ACCEL:
         raise Refused(f"accel {spec['accel']} outside 1..{MAX_ACCEL}")
     motors = [int(m) for m in spec["motors"]]
     if not motors or any(not 1 <= m <= 8 for m in motors):
         raise Refused(f"motor ids {motors} not within 1..8")
+    if mode == "home":
+        home = spec.get("home") or {}
+        if sorted(int(m) for m in home) != sorted(motors):
+            raise Refused(f"the recorded home has motors {sorted(home)}, expected {sorted(motors)}")
+    if mode != "emote":
+        return
     if not spec["keyframes"]:
         raise Refused("no keyframes")
     for k, frame in enumerate(spec["keyframes"]):
@@ -158,32 +172,93 @@ def start_positions(spec: dict, motors: dict[int, Motor]) -> tuple[dict[int, int
     return start, hold
 
 
+def plan_home(spec: dict, motors: dict[int, Motor]) -> list[dict[int, int]]:
+    """One keyframe: every motor to its recorded home step; refused when one is > 60 deg away or near the wrap."""
+    home = {int(m): int(v) for m, v in spec["home"].items()}
+    for m, g in home.items():
+        if not MIN_STEP <= g <= MAX_STEP:
+            raise Refused(f"motor {m}: home {g} outside {MIN_STEP}..{MAX_STEP}")
+        d = abs(g - motors[m].pos)
+        if d > HOME_MAX_STEPS:
+            raise Refused(f"motor {m} is {d} steps ({d * 360 / STEPS_PER_REV:.0f} deg) from home, more than 60 deg: "
+                          "pose it closer by hand (relax) first")
+    return [home]
+
+
+def frame_speed(spec: dict, k: int) -> int:
+    """Speed of keyframe k (frame_speeds per keyframe; the return to the start uses the last one)."""
+    fs = list(spec.get("frame_speeds") or [])
+    return int(fs[min(k, len(fs) - 1)]) if fs else int(spec["speed"])
+
+
 # -- execution -------------------------------------------------------------------------------------------------
+
+async def _relax(bus, spec: dict, motors: dict[int, Motor], log) -> int:
+    """goal := present, then torque OFF on every motor of the second arm: it goes limp (the operator holds it)."""
+    ids = sorted(motors)
+    try:
+        await bus.send([("goal", {m: motors[m].pos for m in ids if not motors[m].fault})])
+        await bus.send([("torque", ids, False)])
+        await bus.sleep(0.2)
+        now, _ = await bus.snapshot()
+        on = [m for m in ids if now and m in now and now[m].torque]
+        if on:
+            log(f"relax: motors {on} still read torque ON")
+            return ABORTED
+        log(f"relaxed: motors {ids} limp; pose the arm by hand, then `robot-pick emote record-home`")
+        return OK
+    except Exception as e:  # noqa: BLE001
+        log(f"relax failed ({type(e).__name__}): {e}")
+        return ABORTED
+
+
+def _record(spec: dict, motors: dict[int, Motor], log) -> int:
+    """Read-only: the present step of every motor -> spec home_path (JSON)."""
+    steps = {str(m): motors[m].pos for m in sorted(motors)}
+    rec = {"bus": spec["bus"], "time": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": steps,
+           "torque": {str(m): motors[m].torque for m in sorted(motors)}}
+    path = spec.get("home_path")
+    if not path:
+        log("record-home: no home_path in the spec")
+        return REFUSED
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(rec, f, indent=1)
+    log(f"home recorded to {path}: {steps}")
+    return OK
+
 
 async def run(bus, spec: dict, log=print) -> int:
     """bus: async snapshot() -> ({id: Motor} | None, frame age ms); async mirrorings() -> [(source, [targets])]
     (raises when unreadable); async send(ops) with ops [("goal", {id: steps}) | ("torque", [ids], bool) |
-    ("speed", {id: v}) | ("accel", {id: a})] as one pack."""
+    ("speed", {id: v}) | ("accel", {id: a})] as one pack.
+    spec mode: emote (default) | relax (goal := present, torque off, all 8) | read (record the home pose, no write) |
+    home (every motor to its recorded step, slowly, ends holding)."""
+    mode = spec.get("mode", "emote")
     try:
         validate(spec)
         motors, age = await bus.snapshot()
         check_bus(spec, motors, age)
+        if mode == "read":
+            return _record(spec, motors, log)
         try:
             mir = await bus.mirrorings()
         except Exception as e:  # noqa: BLE001 - unreadable mirroring state: refuse, do not guess
             raise Refused(f"cannot read the station's mirroring state ({e}): not moving") from e
         check_mirroring(spec, mir)
+        if mode == "relax":
+            return await _relax(bus, spec, motors, log)
         start, hold = start_positions(spec, motors)
-        targets = plan_targets(spec, start)
+        targets = plan_home(spec, motors) if mode == "home" else plan_targets(spec, start)
     except Refused as e:
-        log(f"emote refused, nothing written: {e}")
+        log(f"{mode} refused, nothing written: {e}")
         return REFUSED
 
     ids = [int(m) for m in spec["motors"]]
-    speed, accel = int(spec["speed"]), int(spec["accel"])
+    accel = int(spec["accel"])
     tol, stall_tol = int(spec.get("tol_steps", 15)), int(spec.get("stall_tol_steps", 60))
-    log(f"emote {spec.get('name', '?')} on bus {spec['bus']}: motors {ids}, start {start}, "
-        f"{len(targets)} goals at {speed} steps/s")
+    log(f"{mode} {spec.get('name', '?')} on bus {spec['bus']}: motors {ids}, start {start}, "
+        f"{len(targets)} goals at {[frame_speed(spec, k) for k in range(len(targets))]} steps/s")
     written = True  # from here on a write may have landed: any failure ends with goal := present
     try:
         if hold:
@@ -202,12 +277,15 @@ async def run(bus, spec: dict, log=print) -> int:
                 check_mirroring(spec, await bus.mirrorings())
             except Exception as e:  # noqa: BLE001
                 raise Abort(str(e)) from e
+            speed = frame_speed(spec, k)
             await bus.send([("speed", {m: speed for m in ids}), ("accel", {m: accel for m in ids})])
             await bus.send([("goal", dict(goals))])
             dist = max(abs(goals[m] - cur[m]) for m in ids)
             # stalled = further off than half its own move (a 57-step move that did not start at all is a stall,
             # not sag), at least 2 x tol (a still motor holding under load), at most stall_tol
-            limit = {m: min(stall_tol, max(2 * tol, abs(goals[m] - cur[m]) // 2)) for m in ids}
+            # (a motor not asked to move in this keyframe keeps its earlier sag: only stall_tol applies to it)
+            limit = {m: stall_tol if goals[m] == cur[m] else min(stall_tol, max(2 * tol, abs(goals[m] - cur[m]) // 2))
+                     for m in ids}
             t_max = 0.6 + 2.0 * dist / speed + speed / (accel * 100.0)
             t_end = bus.clock() + t_max
             while True:
@@ -227,12 +305,12 @@ async def run(bus, spec: dict, log=print) -> int:
                         raise Abort(f"stalled at keyframe {k}: motors {far} steps short after {t_max:.1f} s")
                     break  # sag under load, within stall_tol: carry on
             cur = goals
-        log(f"emote {spec.get('name', '?')} done: back at the start")
+        log(f"{mode} {spec.get('name', '?')} done: " + ("at home, holding" if mode == "home" else "back at the start"))
         return OK
     except Abort as e:
-        log(f"emote ABORTED: {e}")
+        log(f"{mode} ABORTED: {e}")
     except Exception as e:  # noqa: BLE001 - the station connection or anything else
-        log(f"emote ABORTED ({type(e).__name__}): {e}")
+        log(f"{mode} ABORTED ({type(e).__name__}): {e}")
     if written:  # hold where they are
         with contextlib.suppress(Exception):
             motors, _ = await bus.snapshot()
@@ -335,23 +413,27 @@ class DryRunBus(StationBus):
     def __init__(self, url: str, serial: str):
         super().__init__(url, serial, dry_run=True)
         self.virtual: dict[int, int] = {}
+        self.torque: dict[int, bool] = {}
 
     async def snapshot(self):
         motors, age = await super().snapshot()
         if motors is None:
             return motors, age
-        return {i: Motor(self.virtual.get(i, s.pos), self.virtual.get(i, s.goal), True if i in self.virtual else s.torque,
+        return {i: Motor(self.virtual.get(i, s.pos), self.virtual.get(i, s.goal), self.torque.get(i, s.torque),
                          s.volt, s.fault) for i, s in motors.items()}, age
 
     async def send(self, ops) -> None:
         await super().send(ops)
         for op in ops:
-            if op[0] == "goal":
+            if op[0] == "goal":  # a goal write energizes the servo
                 self.virtual.update(op[1])
-            elif op[0] == "torque" and op[2]:
+                self.torque.update({i: True for i in op[1]})
+            elif op[0] == "torque":
                 motors, _ = await StationBus.snapshot(self)
                 for i in op[1]:
-                    self.virtual.setdefault(i, motors[i].goal if motors[i].torque else motors[i].pos)
+                    if op[2]:
+                        self.virtual.setdefault(i, motors[i].goal if motors[i].torque else motors[i].pos)
+                    self.torque[i] = op[2]
 
 
 # -- one emote at a time, latch after a stall -----------------------------------------------------------------
@@ -375,7 +457,8 @@ def exclusive(lock_path: str):
 
 async def amain(spec: dict, dry_run: bool) -> int:
     latch = spec.get("latch_path")
-    if latch and os.path.exists(latch) and not dry_run:
+    moves = spec.get("mode", "emote") in ("emote", "home")  # relax and record-home work while latched (recovery)
+    if moves and latch and os.path.exists(latch) and not dry_run:
         with open(latch) as f:
             print(f"emotes latched off after an earlier abort: {f.read().strip()}\n"
                   f"look at the second arm, then delete {latch}")
@@ -390,14 +473,15 @@ async def amain(spec: dict, dry_run: bool) -> int:
             try:
                 await bus.open()
             except Refused as e:
-                print(f"emote refused, nothing written: {e}")
+                print(f"{spec.get('mode', 'emote')} refused, nothing written: {e}")
                 return REFUSED
             rc = await run(bus, spec)
         finally:
             await bus.close()
-        if rc == ABORTED and latch and not dry_run:
+        if rc == ABORTED and moves and latch and not dry_run:
             with open(latch, "w") as f:
-                f.write(f"{time.strftime('%H:%M:%S')} emote {spec.get('name')} aborted (see the emote log)\n")
+                f.write(f"{time.strftime('%H:%M:%S')} {spec.get('mode', 'emote')} {spec.get('name')} aborted "
+                        "(see the emote log)\n")
         return rc
 
 
@@ -408,7 +492,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         spec = json.loads(a.spec)
-        spec["keyframes"] = [{int(k): int(v) for k, v in f.items()} for f in spec["keyframes"]]
+        spec["keyframes"] = [{int(k): int(v) for k, v in f.items()} for f in spec.get("keyframes") or []]
+        if spec.get("home"):
+            spec["home"] = {int(k): int(v) for k, v in spec["home"].items()}
         return asyncio.run(amain(spec, a.dry_run))
     except Exception as e:  # noqa: BLE001
         print(f"emote runner failed ({type(e).__name__}): {e}")

@@ -43,8 +43,11 @@ DEFAULTS: dict = {
     "enabled": False,                 # the event hooks; `robot-pick emote <name> --real` works without it
     "bus": "5B61037142",              # the second arm (ex-leader, 7.4 V ST3215s on ~7.5 V)
     "python": "../elrobot-ik-api/.venv/bin/python",   # has the station client + protobufs
-    "speed": 200,                     # steps/s (hard cap 300)
-    "accel": 10,                      # x100 steps/s^2
+    "speed": 90,                      # steps/s (hard cap 300); operator 11:20: "very fast. it should be cute"
+    "accel": 3,                       # x100 steps/s^2: a soft ramp
+    "speeds": {"celebrate": 130},     # per emote, else speed
+    "home_speed": 80,                 # `emote home`: every motor to the recorded pose at this speed
+    "home_file": "data/emote_home.json",
     "tol_steps": 15,                  # arrived
     "stall_tol_steps": 60,            # further than this when the time is up: stalled -> hold, latch
     "log": "data/emotes.log",
@@ -57,10 +60,15 @@ DEFAULTS: dict = {
         "wrist_roll": {"id": 7, "sign": 1},    # J7
     },
     "moves": {                        # keyframes in degrees relative to the start; the start is appended at the end
-        "nod": [{"wrist_pitch": 10, "elbow2": 5}, {}, {"wrist_pitch": 10, "elbow2": 5}],
-        "shake": [{"base_yaw": 10}, {"base_yaw": -10}, {"base_yaw": 10}, {"base_yaw": -10}],
-        "celebrate": [{"wrist_roll": 12, "base_yaw": 5}, {"wrist_roll": -12, "base_yaw": -5},
-                      {"wrist_roll": 12, "base_yaw": 5}, {"wrist_roll": -12, "base_yaw": -5}],
+        # a small head tilt held through 2 slow nods
+        "nod": [{"wrist_roll": 6}, {"wrist_roll": 6, "wrist_pitch": 9}, {"wrist_roll": 6},
+                {"wrist_roll": 6, "wrist_pitch": 9}, {"wrist_roll": 6}],
+        # damped
+        "shake": [{"base_yaw": 6}, {"base_yaw": -6}, {"base_yaw": 4}, {"base_yaw": -4}],
+        # happy wiggle, looking up a little (wrist_pitch - = up, if + is down), 3 times
+        "celebrate": [{"wrist_pitch": -4, "wrist_roll": 10}, {"wrist_pitch": -4, "wrist_roll": -10},
+                      {"wrist_pitch": -4, "wrist_roll": 10}, {"wrist_pitch": -4, "wrist_roll": -10},
+                      {"wrist_pitch": -4, "wrist_roll": 10}, {"wrist_pitch": -4, "wrist_roll": -10}],
     },
     "events": {"in_cup": ["nod", "celebrate"], "missed": ["shake"], "cant_reach": ["shake"]},
 }
@@ -76,7 +84,7 @@ def settings(cfg: dict | None) -> dict:
     if not isinstance(user, dict):
         raise ValueError("config emotes: must be a mapping")
     for k, v in user.items():
-        if k in ("joints", "moves", "events") and isinstance(v, dict):
+        if k in ("joints", "moves", "events", "speeds") and isinstance(v, dict):
             s[k].update(v)
         else:
             s[k] = v
@@ -106,13 +114,19 @@ def build_spec(cfg: dict, names: list[str]) -> dict:
         raise ValueError(f"emotes.bus {bus!r} is the main arm: never")
     joints = s["joints"]
     frames: list[dict[int, int]] = []
+    speeds: list[int] = []
     motors: set[int] = set()
     for n, name in enumerate(names):
         if name not in s["moves"]:
             raise ValueError(f"unknown emote {name!r} (config emotes.moves: {', '.join(s['moves'])})")
+        sp = int((s.get("speeds") or {}).get(name, speed))
+        if not 1 <= sp <= MAX_SPEED:
+            raise ValueError(f"emotes.speeds.{name} {sp} outside 1..{MAX_SPEED} steps/s")
         if n > 0:
-            frames.append({})  # back to the start between two emotes
+            frames.append({})  # back to the start between two emotes (at the earlier one's speed)
+            speeds.append(speeds[-1])
         for frame in s["moves"][name]:
+            speeds.append(sp)
             out = {}
             for j, deg in (frame or {}).items():
                 if j not in joints:
@@ -133,9 +147,44 @@ def build_spec(cfg: dict, names: list[str]) -> dict:
         raise ValueError(f"emotes {names} move no joint")
     station = (cfg.get("station") or {}).get("url", "ws://127.0.0.1:8889/api").replace("localhost", "127.0.0.1")
     return {"name": "+".join(names), "bus": bus, "main_bus": main_bus, "station_url": station,
-            "motors": sorted(motors), "keyframes": frames, "speed": speed, "accel": accel,
+            "motors": sorted(motors), "keyframes": frames, "speed": speed, "frame_speeds": speeds, "accel": accel,
             "tol_steps": int(s["tol_steps"]), "stall_tol_steps": int(s["stall_tol_steps"]),
             "lock_path": str(_path(s["lock"])), "latch_path": str(_path(s["latch"]))}
+
+
+ARM_MOTORS = list(range(1, 9))
+MODES = ("relax", "record-home", "home")
+
+
+def load_home(cfg: dict) -> dict[int, int]:
+    """The recorded home pose {motor: steps} (`robot-pick emote record-home`). ValueError when missing or not ours."""
+    s = settings(cfg)
+    p = _path(str(s["home_file"]))
+    if not p.is_file():
+        raise ValueError(f"no home recorded ({p}): relax --real, pose the arm by hand, record-home")
+    rec = json.loads(p.read_text())
+    if str(rec.get("bus")) != str(s["bus"]):
+        raise ValueError(f"{p} was recorded on bus {rec.get('bus')}, not {s['bus']}")
+    home = {int(k): int(v) for k, v in rec["steps"].items()}
+    if sorted(home) != ARM_MOTORS:
+        raise ValueError(f"{p} has motors {sorted(home)}, expected 1-8")
+    return home
+
+
+def build_mode_spec(cfg: dict, mode: str) -> dict:
+    """relax (goal := present, torque off, all 8), record-home (read-only), home (to the recorded pose, slowly)."""
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+    s = settings(cfg)
+    base = build_spec(cfg, [next(iter(s["moves"]))])  # bus, station, paths and their checks
+    speed = int(s["home_speed"])
+    if not 1 <= speed <= MAX_SPEED:
+        raise ValueError(f"emotes.home_speed {speed} outside 1..{MAX_SPEED} steps/s")
+    spec = {**base, "name": mode, "mode": {"record-home": "read"}.get(mode, mode), "motors": ARM_MOTORS,
+            "keyframes": [], "speed": speed, "frame_speeds": [speed], "home_path": str(_path(str(s["home_file"])))}
+    if mode == "home":
+        spec["home"] = load_home(cfg)
+    return spec
 
 
 def command(cfg: dict, spec: dict, dry_run: bool = False) -> list[str]:
@@ -220,12 +269,53 @@ def event(cfg: dict, name: str) -> bool:
 
 def add_commands(sub) -> None:
     e = sub.add_parser("emote", help="SECOND arm (ex-leader): premade emote(s) nod | shake | celebrate (config "
-                       "emotes.moves). Dry run (reads the station, prints the writes, sends nothing) unless --real")
-    e.add_argument("name", nargs="+", help="one or more, run one after the other from one start")
+                       "emotes.moves), or relax | record-home | home. Dry run (reads the station, prints the writes, "
+                       "sends nothing) unless --real")
+    e.add_argument("name", nargs="+", help="emotes, one after the other from one start; or one of: relax (goal := "
+                   "present, torque OFF on all 8: hold the arm), record-home (read-only: save the present pose), home "
+                   "(slowly to the recorded pose, ends holding)")
     e.add_argument("--real", action="store_true", help="MOVE the second arm (asks you to type 'go')")
 
 
+def _confirm(prompt: str) -> bool:
+    try:
+        return input(prompt).strip() == "go"
+    except EOFError:
+        return False
+
+
+def cmd_mode(cfg: dict, args) -> int:
+    mode = args.name[0]
+    if len(args.name) != 1:
+        print(f"emote {mode}: alone, not with other emotes")
+        return 1
+    try:
+        spec = build_mode_spec(cfg, mode)
+        dry = mode != "record-home" and not args.real  # record-home only reads
+        cmd = command(cfg, spec, dry_run=dry)
+    except (ValueError, FileNotFoundError, KeyError, TypeError) as e:
+        print(f"emote {mode}: {e}")
+        return 1
+    print(f"emote {mode} on the SECOND arm, bus {spec['bus']} (never {spec['main_bus']}), all 8 motors")
+    if mode == "home":
+        print("  to " + ", ".join(f"motor {m} {v}" for m, v in spec["home"].items())
+              + f" at {spec['speed']} steps/s (refused if any motor is > 60 deg away); ends holding")
+    if mode == "relax" and args.real:
+        print("\n!! ALL 8 motors go LIMP: the operator must HOLD the second arm now, or it falls. !!")
+    if mode == "home" and args.real:
+        print("\nThe second arm moves to the recorded pose, every motor at once. Watch it.")
+    if dry:
+        print("\ndry run: reads the station, sends nothing (add --real)")
+    elif mode != "record-home" and not _confirm(f"type 'go' to {mode} the SECOND arm: "):
+        print("not done")
+        return 1
+    print(end="", flush=True)
+    return subprocess.call(cmd, cwd=str(ROOT), env=_env())
+
+
 def cmd_emote(cfg: dict, args) -> int:
+    if args.name and args.name[0] in MODES:
+        return cmd_mode(cfg, args)
     try:
         spec = build_spec(cfg, args.name)
         cmd = command(cfg, spec, dry_run=not args.real)
@@ -236,7 +326,7 @@ def cmd_emote(cfg: dict, args) -> int:
     by_id = {int(v["id"]): k for k, v in s["joints"].items()}
     named = ", ".join(f"{m} ({by_id.get(m, '?')})" for m in spec["motors"])
     print(f"emote {spec['name']} on the SECOND arm, bus {spec['bus']} (never {spec['main_bus']}): "
-          f"motors {named}, {spec['speed']} steps/s")
+          f"motors {named}, {sorted(set(spec['frame_speeds']))} steps/s, accel {spec['accel']}")
     for k, f in enumerate(spec["keyframes"]):
         print(f"  {k}: " + (", ".join(f"motor {m} {d:+d} steps ({d / STEPS_PER_DEG:+.1f} deg)" for m, d in f.items())
                             or "start"))
@@ -244,11 +334,7 @@ def cmd_emote(cfg: dict, args) -> int:
     if args.real:
         print("\nThe second arm is NOT calibrated and its joint mapping is assumed (config emotes.joints).\n"
               "Its 7.4 V servos are weak. Watch it, keep a hand near its power. Mirroring on either arm is refused.")
-        try:
-            ok = input("type 'go' to move the SECOND arm: ").strip() == "go"
-        except EOFError:
-            ok = False
-        if not ok:
+        if not _confirm("type 'go' to move the SECOND arm: "):
             print("not moved")
             return 1
     else:

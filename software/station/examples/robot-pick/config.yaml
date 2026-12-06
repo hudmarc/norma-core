@@ -237,8 +237,11 @@ emotes:                               # app/emotes.py: premade emotes on the SEC
   enabled: false                      # the event hooks only; `robot-pick emote nod` = dry run, `... --real` moves it (asks 'go')
   bus: "5B61037142"                   # second arm: 7.4 V ST3215s on ~7.5 V, NOT calibrated (raw steps, relative moves)
   python: ../elrobot-ik-api/.venv/bin/python   # the runner (app/emote_runner.py) needs the arm API's station client
-  speed: 200                          # steps/s (hard cap 300)
-  accel: 10                           # x100 steps/s^2 (this arm's registers read accel 1, speed 1-8: always written)
+  speed: 90                           # steps/s (hard cap 300); operator 11:20: "very fast. it should be cute"
+  accel: 3                            # x100 steps/s^2: a soft ramp (this arm's registers read 0-8: always written)
+  speeds: {celebrate: 130}            # per emote (a little quicker than the nod), else speed
+  home_speed: 80                      # `emote home --real`: all 8 to the recorded pose (relax --real, pose by hand,
+  home_file: data/emote_home.json     # record-home); refused if a motor is > 60 deg away. Emotes start from where it is
   joints:                             # name -> motor id, sign of a positive offset. ASSUMED standard ElRobot order:
                                       # the bus shows ids 1-8 and mirroring drove leader id n -> follower joint n; the
                                       # rebuilt arm's placement and directions are NOT verified (flip sign / change id)
@@ -247,8 +250,10 @@ emotes:                               # app/emotes.py: premade emotes on the SEC
     wrist_pitch: {id: 6, sign: 1}     # J6: + should be "down" (unverified)
     wrist_roll: {id: 7, sign: 1}      # J7
   moves:                              # keyframes, deg relative to the start (each <= 15); the start is appended
-    nod: [{wrist_pitch: 10, elbow2: 5}, {}, {wrist_pitch: 10, elbow2: 5}]
-    shake: [{base_yaw: 10}, {base_yaw: -10}, {base_yaw: 10}, {base_yaw: -10}]
-    celebrate: [{wrist_roll: 12, base_yaw: 5}, {wrist_roll: -12, base_yaw: -5}, {wrist_roll: 12, base_yaw: 5},
-                {wrist_roll: -12, base_yaw: -5}]
+    nod: [{wrist_roll: 6}, {wrist_roll: 6, wrist_pitch: 9}, {wrist_roll: 6},   # a small head tilt held through
+          {wrist_roll: 6, wrist_pitch: 9}, {wrist_roll: 6}]                      # 2 slow nods
+    shake: [{base_yaw: 6}, {base_yaw: -6}, {base_yaw: 4}, {base_yaw: -4}]      # damped
+    celebrate: [{wrist_pitch: -4, wrist_roll: 10}, {wrist_pitch: -4, wrist_roll: -10},   # happy wiggle, a slight
+                {wrist_pitch: -4, wrist_roll: 10}, {wrist_pitch: -4, wrist_roll: -10},   # look-up (pitch - = up if
+                {wrist_pitch: -4, wrist_roll: 10}, {wrist_pitch: -4, wrist_roll: -10}]   # + is down), 3 times
   events: {in_cup: [nod, celebrate], missed: [shake], cant_reach: [shake]}
