@@ -118,8 +118,8 @@ def enable(send_blueprint: bool = True) -> None:
     except Exception:
         return
     _on = True
-    try:
-        if send_blueprint:
+    try:  # ROBOT_PICK_RERUN_LAYOUT=0: keep the viewer's own layout (the panels and plots are still logged)
+        if send_blueprint and os.environ.get("ROBOT_PICK_RERUN_LAYOUT", "1") != "0":
             rr.send_blueprint(blueprint(), make_active=True, make_default=True)
     except Exception:
         pass
@@ -173,8 +173,9 @@ def _status_md() -> str:
                      + (f"  -  elapsed {_fmt_time(time.time() - S['t0'])}" if S["t0"] else ""))
     if S["result"]:
         lines += ["", f"Last: {S['result']}"]
-    lines += ["", "---", "Legend (3D): green line = twin-checked path; red boxes = keep-outs; yellow = chosen grasp; "
-              "white cylinder = the cup; orange = release path, yellow dot = release point; boxes coloured by fruit "
+    lines += ["", "---", "Legend (3D): green line = the pick checked in the twin before moving; cyan line = the move "
+              "running now (grey: earlier ones); red boxes = keep-outs; yellow = chosen grasp + target; white "
+              "cylinder = the cup; orange = release path, yellow dot = release point; boxes coloured by fruit "
               "(blue blueberry, red strawberry, pink red currant)."]
     return "\n".join(lines)
 
