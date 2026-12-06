@@ -335,3 +335,17 @@ fn test_sync_write_init_positions() {
     let expected_bytes = Bytes::from_static(&[255, 255, 254, 28, 131, 42, 2, 1, 91, 0, 2, 145, 3, 3, 229, 11, 4, 67, 3, 5, 245, 1, 6, 33, 9, 7, 93, 7, 8, 209, 14, 138]);
     assert_eq!(request.to_bytes(), expected_bytes);
 }
+
+#[test]
+fn test_blocking_errors_ignores_only_the_given_bits() {
+    use super::error::ServoError;
+    let voltage = packet::STATUS_VOLTAGE_BIT;
+    // Without a mask the voltage bit is an error, as before.
+    assert_eq!(packet::blocking_errors(voltage, 0), Some(vec![ServoError::Voltage]));
+    // With the voltage bit ignored, a voltage-only reply is accepted...
+    assert_eq!(packet::blocking_errors(voltage, voltage), None);
+    // ...but any other bit still fails the request.
+    assert_eq!(packet::blocking_errors(voltage | (1 << 5), voltage), Some(vec![ServoError::Overload]));
+    assert_eq!(packet::blocking_errors(1 << 2, voltage), Some(vec![ServoError::Overheat]));
+    assert_eq!(packet::blocking_errors(0, voltage), None);
+}

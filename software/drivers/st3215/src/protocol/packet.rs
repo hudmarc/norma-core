@@ -354,7 +354,7 @@ impl ST3215Response {
             });
         }
 
-        if let Some(errors) = super::error::ServoError::from_bits(error) {
+        if let Some(errors) = blocking_errors(error, ignored_status_bits()) {
             return Err(Error::Servo {
                 errors,
                 data: response_data.clone(),
@@ -365,6 +365,32 @@ impl ST3215Response {
 
         Self::parse_data(request, source_packet, response_data, full_packet)
     }
+}
+
+/// Voltage bit of the servo status byte (see `ServoError::from_bits`).
+pub const STATUS_VOLTAGE_BIT: u8 = 1 << 0;
+
+/// Status bits that a reply may carry without the request being treated as failed.
+///
+/// Opt-in via `ST3215_IGNORE_VOLTAGE_ERROR=1`: only the voltage bit is ignored, for supplies that sit
+/// slightly above the servos' max-voltage EEPROM limit (a servo reset restores that limit, so raising
+/// it does not survive calibration). Every other status bit stays an error. The servo still reports the
+/// voltage condition in its status register, so telemetry is unchanged.
+pub fn ignored_status_bits() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        if std::env::var("ST3215_IGNORE_VOLTAGE_ERROR").as_deref() == Ok("1") {
+            log::warn!("ST3215_IGNORE_VOLTAGE_ERROR=1: servo replies flagging only over/under-voltage are accepted");
+            STATUS_VOLTAGE_BIT
+        } else {
+            0
+        }
+    })
+}
+
+/// Servo errors in a reply's status byte after removing the `ignored` bits; `None` when nothing is left.
+pub fn blocking_errors(status: u8, ignored: u8) -> Option<Vec<super::error::ServoError>> {
+    super::error::ServoError::from_bits(status & !ignored)
 }
 
 fn calculate_checksum(packet: &[u8]) -> u8 {
