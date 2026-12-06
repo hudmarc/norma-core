@@ -186,3 +186,27 @@ agent:
 
 viz:
   rerun_app_id: robot_pick
+
+teabag:                               # app/teabag.py, `robot-pick teabag --into cup` (operator 2026-12-06): pick the tea bag
+                                      # by its green tab, lower the bag into the cup, the tab outside the rim. Every key
+                                      # has a default in teabag.DEFAULTS; these are the ones to tune on the real arm.
+  prompts: [tea bag, green tab, green label]   # Grounding DINO prompts (+ the cup and detect.prompts)
+  tab_colour: green                   # HSV mask (perception/detect/colour.py) in the tab box, else around the bag's box
+  tab_search_px: 80
+  tip_z_m: 0.016                      # MODEL jaw-tip height when closing on the flat tab: the arm sags ~1-1.4 cm, so the
+                                      # real tips end ~0-3 mm up (min_tip_z_by_object 0.016 did not touch; 0.013-0.015 did)
+  open_mm: 20                         # jaws this far apart over the tab (wider if its narrow side needs it)
+  close_frac: 0.0                     # close to the closed floor (empty jaws meet at ~0.06 = reads 3-4.4 mm)
+  grip_load_pct: 70                   # operator: under 2 mm jaw width 70 % is allowed ...
+  hold_load_pct: 20                   # ... then at once the same goal at this cap: ST3215 > ~25 % for ~2 s = overload (0x20)
+  api_max_load_pct: 50                # the arm API refuses more (elrobot-ik GripperRequest le=50): 70 needs that raised
+  hang_m: 0.07                        # tab to the bag's bottom when it hangs (the larger of this and the detection's)
+  max_hang_m: 0.12
+  hold_s: 2.0                         # held still once lifted: the bag stops swinging
+  settle_s: 1.0                       # and over the cup before lowering
+  into_m: 0.02                        # lowered until the bag's bottom is this far inside the rim (jaws stay above it)
+  out_past_rim_m: 0.015               # then a J1 swing: the tab this far outside the cup wall (string over the rim)
+  lower_outside_m: 0.03               # down this much, then open
+  max_tilt_deg: 60                    # jaws over the cup (the tab must be ~19 cm up: tilted ~40-55 deg at 19 cm out)
+  speed_fraction: 0.15                # lift and carry (a swinging bag: slow)
+  lower_speed_fraction: 0.10

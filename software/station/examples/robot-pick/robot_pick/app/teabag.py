@@ -274,6 +274,9 @@ def _boxes(cfg: dict, others) -> list:
     m = cfg.get("into", {}).get("keepout_margin_m", 0.008)
     out = []
     for o in others or []:
+        if isinstance(o, tuple):  # already a keep-out (scene._keepouts' ("box", ...))
+            out.append(o)
+            continue
         out.append(("box", float(o.centroid[0]), float(o.centroid[1]), float(getattr(o, "yaw", 0.0) or 0.0),
                     o.size[0] / 2 + m, o.size[1] / 2 + m, o.top_z + m, o.label))
     return out
@@ -575,3 +578,154 @@ def describe_plan(p: dict) -> str:
     if not p.get("ok"):
         lines.append(f"  NOT POSSIBLE: {p.get('problem')}")
     return "\n".join(lines)
+
+
+# -- the command -----------------------------------------------------------------------------------------------------
+
+def find_cup(cfg: dict, r: dict, name: str = "cup", xy=None) -> Cup | None:
+    """The cup at its known size (into.known_containers.<name>): from --cup-xy, else the best substantial detection
+    (rim-circle centre), else the detector's box alone (scene._container_from_2d, a transparent cup)."""
+    from robot_pick.app import scene
+
+    known = (cfg.get("into", {}).get("known_containers") or {}).get(name) or {"height_m": 0.09, "diameter_m": 0.08}
+    h, dia = float(known["height_m"]), float(known["diameter_m"])
+    if xy is not None:
+        return Cup(np.array([xy[0], xy[1], h / 2]), h, dia / 2)
+    words = [name, *((cfg["detect"].get("aliases") or {}).get(name) or [])]
+    cands = [o for _, o in r.get("objects", []) if o is not None and any(w == o.label or w in o.label.split() for w in words)
+             and o.n_points >= 1000 and 0.55 * h <= o.top_z <= 1.3 * h and 0.5 * dia <= max(o.size[:2]) <= 1.8 * dia]
+    if cands:
+        o = max(cands, key=lambda o: (o.label == name, o.score))
+        fit = scene._rim_centre(o, dia / 2)
+        c = fit if fit is not None else o.centroid[:2]
+    else:
+        o = scene._container_from_2d(cfg, r, name)
+        if o is None:
+            return None
+        c = o.centroid[:2]
+    return Cup(np.array([float(c[0]), float(c[1]), h / 2]), h, dia / 2)
+
+
+def _obstacles(cfg: dict, r: dict, cup: Cup, tab: Tab, bag) -> list:
+    """The other objects' keep-out boxes (scene._keepouts' filters: the jaws seen from look, one-camera phantoms),
+    without the cup (a cylinder of its own), the tea bag and its tab (they are what is picked)."""
+    from robot_pick.app import scene
+
+    t = tcfg(cfg)
+    objs = [o for _, o in r.get("objects", []) if o is not None]
+    saved = {k: scene.PICK_CONTEXT.get(k) for k in ("others", "container", "container_src")}
+    scene.PICK_CONTEXT.update(others=objs, container=None, container_src=None)
+    try:
+        boxes = scene._keepouts(cfg, None, "out")
+    finally:
+        scene.PICK_CONTEXT.update(saved)
+    near = [tab.xy] + ([np.asarray(bag).mean(axis=0)] if bag is not None else [])
+    out = []
+    for k in boxes:
+        _, cx, cy, _, _, _, _, label = k
+        if _has(label, t["bag_words"]) or _has(label, t["tab_words"]):
+            continue
+        if math.hypot(cx - cup.centroid[0], cy - cup.centroid[1]) < cup.radius + 0.02:
+            continue
+        if any(math.hypot(cx - p[0], cy - p[1]) < 0.03 for p in near):
+            continue
+        out.append(k)
+    return out
+
+
+def run_plan(cfg: dict, safe, p: dict) -> int:
+    """Execute a checked plan on the arm: each move as the joint targets the twin reached (one blended motion per
+    step with motion.blend), the grip, the pauses."""
+    from robot_pick.app import blend, scene
+
+    for name, kind, payload, frac in p["steps"]:
+        print(f"\n--- {name}")
+        if kind == "move":
+            n = len(payload)
+            res = blend.run(cfg, safe, name, [(lambda a, q=q, k=k: a.move_to_joints(q, label=f"{name} {k + 1}/{n}"))
+                                              for k, q in enumerate(payload)], fraction=frac)
+        elif kind == "gripper":
+            res = safe.gripper(float(payload))
+        elif kind == "grip":
+            res = grip_tab(safe, cfg)
+            if res.get("ok") and not res.get("holding"):
+                print("  the jaws closed further than a tab allows: probably missed it. Going on (the gap cannot tell "
+                      "for sure); watch the lift")
+        elif kind == "pause":
+            time.sleep(float(payload))
+            res = {"ok": True}
+        elif kind == "release":
+            res = safe.gripper(min(1.0, safe.arm.state().gripper + float(payload)))
+        elif kind == "look":
+            res = blend.run(cfg, safe, name, [lambda a: scene.go_view(cfg, a)])
+        else:
+            res = {"ok": False, "status": f"unknown step kind {kind}"}
+        if not res.get("ok"):
+            print(f"tea bag stopped at '{name}': {res.get('status')} {res.get('problems', '')}".rstrip()
+                  + "\n  the arm holds where it is: the operator decides (arm-gripper 1 --real opens the jaws)")
+            return 1
+    print("\ntea bag: in the cup, tab outside")
+    return 0
+
+
+def cmd_teabag(cfg: dict, args) -> int:
+    """Look, find the cup and the tea bag's green tab, plan the whole run in the twin, then (with --real) run it."""
+    from robot_pick.app import blend, scene
+
+    t = tcfg(cfg)
+    scene._SPEEDS["descent"] = cfg["grasp"].get("descent_speed_fraction", 0.10)
+    if cfg["detect"].get("ignore_tall_near_xy_r"):
+        scene._IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
+    xy = None
+    if args.cup_xy:
+        xy = [float(v) / 100 for v in args.cup_xy.split(",")]
+    safe = scene._safe(cfg, args.real)
+    sc = scene.Scene(cfg, backend=args.backend, rerun=args.rerun)
+    try:
+        if args.real:
+            if not blend.run(cfg, safe, "look", [lambda a: scene.go_view(cfg, a)]).get("ok"):
+                return 1
+        else:
+            print("SIMULATED: observing from where the real arm is now; the moves are planned and checked in the twin only")
+        if sc.self_mask is not None and abs(safe.arm.state().gripper - sc.mask_gripper) > 0.05:
+            safe.gripper(sc.mask_gripper)  # the jaws where the self mask was made: not seen as an object
+        r = sc.observe(scene._prompts(cfg, list(t["prompts"]) + [args.into]))
+        scene.print_observation(r)
+        cup = find_cup(cfg, r, args.into, xy)
+        if cup is None:
+            print(f"tea bag stopped: no {args.into!r} located (give --cup-xy X,Y in cm)")
+            return 1
+        print(f"{args.into}: ({cup.centroid[0] * 100:.1f}, {cup.centroid[1] * 100:.1f}) cm, rim {cup.top_z * 100:.1f} cm, "
+              f"{2 * cup.radius * 100:.1f} cm across" + (" (--cup-xy)" if xy else ""))
+        tab, bag, how = find_tab(cfg, r)
+        if tab is None:
+            print(f"tea bag stopped: no tab found ({how}); see the live view")
+            return 1
+        print(tab.describe())
+        hang, why = hang_from(t, tab, bag)
+        print(f"  the bag hangs {why} below the tab")
+        sim = scene._sim(cfg)
+        q0 = np.asarray(safe.arm.state().q, float)
+        p = plan_teabag(cfg, sim, q0, tab, cup, hang, _obstacles(cfg, r, cup, tab, bag))
+        print("plan (every move checked in the twin):\n" + describe_plan(p))
+        if not p["ok"]:
+            return 1
+        if not args.real:
+            print("SIMULATED: the whole run passes the twin checks; add --real to run it")
+            return 0
+        return run_plan(cfg, safe, p)
+    finally:
+        sc.close()
+
+
+def add_commands(sub) -> None:
+    tb = sub.add_parser("teabag", help="pick the tea bag by its green tab, lower the bag into the cup, the tab outside "
+                        "the rim. Planned and checked in the twin; moves only with --real")
+    tb.add_argument("--into", default="cup")
+    tb.add_argument("--cup-xy", default=None, help="the cup's centre 'X,Y' in cm (BASE) instead of detecting it")
+    tb.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    tb.add_argument("--real", action="store_true")
+    tb.add_argument("--rerun", action="store_true")
+
+
+COMMANDS = {"teabag": cmd_teabag}

@@ -269,6 +269,41 @@ def test_bag_rules():
     assert "table" in teabag.bag_problem(np.array([0.15, -0.05, 0.06]), 0.07, c, [], t)
 
 
+@pytest.mark.parametrize("blended", [False, True])
+def test_a_checked_plan_runs_on_the_arm_in_order(twin, blended):
+    """run_plan on a second twin as 'the arm' (blended: planned again in the planner's twin, one motion per step)."""
+    cfg = cfg_with(hold_s=0.01, settle_s=0.01)
+    cfg["motion"] = {**cfg.get("motion", {}), "blend": blended}
+    tab = teabag.Tab(np.array((0.16, -0.04)), 0.002, 0.3, 0.025, 0.015)
+    p = teabag.plan_teabag(cfg, twin, LOOK, tab, CUP, 0.07)
+    assert p["ok"], p.get("problem")
+    arm = twin_safe(cfg, LOOK, twin.model)
+    grips = []
+    real_gripper = arm.gripper
+    arm.gripper = lambda frac, max_load_pct=None: grips.append((round(frac, 3), max_load_pct)) or real_gripper(frac, max_load_pct)
+    assert teabag.run_plan(cfg, arm, p) == 0
+    assert grips[1:3] == [(0.0, 50.0), (0.0, 20.0)]  # open, then close at the (API-clamped) grip cap, hold at 20 %
+    assert grips[0][0] == pytest.approx(p["info"]["open_frac"], abs=1e-3) and grips[3][0] > 0.3  # let go at the end
+    assert np.allclose(arm.arm.q[:7], np.radians([0, -60, 0, 30, 0, 90, 0])[:7] + [0, 0, 0, 0, 0, 0, arm.arm.q[6]], atol=0.02)
+
+
+def test_cup_from_cup_xy_or_from_the_observation():
+    c = teabag.find_cup(CFG, {"objects": []}, "cup", (0.069, 0.174))
+    assert np.allclose(c.centroid[:2], (0.069, 0.174)) and c.top_z == 0.09 and c.radius == 0.04
+    o = SimpleNamespace(label="cup", score=0.6, n_points=4000, top_z=0.085, size=(0.08, 0.075, 0.085), yaw=0.0,
+                        centroid=np.array([0.07, 0.17, 0.04]), points=None, cameras="LR")
+    c = teabag.find_cup(CFG, {"objects": [(1, o)]}, "cup")
+    assert np.allclose(c.centroid[:2], (0.07, 0.17)) and c.top_z == 0.09  # known size, measured place
+
+
+def test_cli_parses_teabag(capsys):
+    from robot_pick.app import cli
+
+    with pytest.raises(SystemExit) as e:
+        cli.main(["teabag", "--help"])
+    assert e.value.code == 0 and "--cup-xy" in capsys.readouterr().out
+
+
 def test_a_bag_hanging_too_far_for_this_cup_is_refused_with_the_limit(twin):
     tab = teabag.Tab(np.array((0.15, 0.0)), 0.002, 0.3, 0.025, 0.015)
     p = teabag.plan_teabag(CFG, twin, LOOK, tab, CUP, 0.16)
