@@ -87,3 +87,66 @@ def test_configuration_below_table_reports_table_collision(model):
     rep = model.collisions(hit)
     assert rep.table_pairs, "expected a table collision"
     assert rep.any is True
+
+
+def _unpruned_pairs(robot, model, q):
+    """Collision pairs of a placo wrapper that was never pruned, filtered by name like collisions()."""
+    from elrobot_ik.kinematics.model import MIMIC_JOINTS, _body_link
+
+    for name, a in zip(MOTOR_JOINTS, q):
+        robot.set_joint(name, float(a))
+    for name, ratio in MIMIC_JOINTS.items():
+        robot.set_joint(name, ratio * float(q[7]))
+    robot.update_kinematics()
+    out = set()
+    for c in robot.self_collisions(False):
+        a, b = _body_link(c.bodyA), _body_link(c.bodyB)
+        if not model._is_ignored_pair(a, b):
+            out.add(frozenset((a, b)))
+    return out
+
+
+def test_pruning_keeps_every_checked_pair(model):
+    """Regression (2026-12-06): pruning removed pairs through references into a C++ vector that shift on
+    each removal, so 29 real pairs were dropped, Gripper_Jaw_01 vs the table among them."""
+    from elrobot_ik.kinematics.model import _body_link
+
+    gm = model.robot.collision_model
+    names = [g.name for g in gm.geometryObjects]
+    kept = {frozenset((_body_link(names[cp.first]), _body_link(names[cp.second]))) for cp in gm.collisionPairs}
+    for body in ("Gripper_Jaw_01_v1_1", "Gripper_Jaw_02_v1_1", "ST3215_8_v1_1", "Gripper_Base_v1_1"):
+        assert frozenset((body, TABLE_FRAME)) in kept, body
+    assert frozenset(("Joint_06_v1_1", "base_link")) in kept
+    assert not any(model._is_ignored_pair(*sorted(p)) for p in kept), "ignored pairs must be pruned"
+
+
+def test_pruned_model_reports_the_same_collisions_as_an_unpruned_one(model):
+    import placo
+
+    from elrobot_ik.kinematics.model import _quiet_stdout
+
+    fresh = _quiet_stdout(lambda: placo.RobotWrapper(str(model.urdf_path)))
+    rng = np.random.default_rng(11)
+    hits = 0
+    for _ in range(150):
+        q = [rng.uniform(lim.lower, lim.upper) for lim in model.joint_limits]
+        rep = model.collisions(q)
+        got = {frozenset(p) for p in rep.self_pairs + rep.table_pairs}
+        assert got == _unpruned_pairs(fresh, model, q), q
+        hits += bool(got)
+    assert hits >= 20  # the random set does exercise collisions
+
+
+def test_jaw_01_below_the_table_is_reported(model):
+    """Tilt the open gripper until jaw 01 dips under the table while jaw 02 does not: it must be reported."""
+    found = None
+    for q5 in np.linspace(-1.5, 1.5, 31):
+        for q2 in np.linspace(0.0, 1.5, 31):
+            q = [0.0, q2, 0.0, 0.0, q5, 1.2, 0.0, 0.0]
+            pairs = {frozenset(p) for p in model.collisions(q).table_pairs}
+            if frozenset(("Gripper_Jaw_01_v1_1", TABLE_FRAME)) in pairs and frozenset(("Gripper_Jaw_02_v1_1", TABLE_FRAME)) not in pairs:
+                found = q
+                break
+        if found:
+            break
+    assert found is not None, "no pose with only jaw 01 under the table was reported"

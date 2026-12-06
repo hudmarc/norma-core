@@ -150,13 +150,23 @@ class ElrobotModel:
         """Drop the always-touching pairs from the collision model so each check costs ~3x less.
 
         collisions() still filters by name, so a model where pruning is unavailable behaves the same.
+
+        The pairs to drop are copied as index pairs first: `collisionPairs` hands out references into
+        a C++ vector and every removal shifts the elements behind it, so removing through those
+        references dropped the WRONG pairs (29 real pairs, Gripper_Jaw_01 vs the table among them,
+        were never checked; 72 ignored ones stayed in and kept each check at ~16 ms instead of ~3 ms).
         """
         try:
             gm = self.robot.collision_model
             names = [g.name for g in gm.geometryObjects]
-            doomed = [cp for cp in gm.collisionPairs if self._is_ignored_pair(_body_link(names[cp.first]), _body_link(names[cp.second]))]
-            for cp in doomed:
-                gm.removeCollisionPair(cp)
+            pairs = list(gm.collisionPairs)
+            if not pairs:
+                return
+            pair_type = type(pairs[0])
+            doomed = [(int(cp.first), int(cp.second)) for cp in pairs
+                      if self._is_ignored_pair(_body_link(names[cp.first]), _body_link(names[cp.second]))]
+            for a, b in doomed:
+                gm.removeCollisionPair(pair_type(a, b))
         except AttributeError:  # older placo/pinocchio without these bindings
             return
 
