@@ -46,9 +46,9 @@ scan:                                 # scan_workspace: the view pose swung arou
   # `scan` command (app/scan.py): one smooth J1 swipe at the look pose, frames grabbed on the move.
   # Other keys and their defaults: app/scan.py DEFAULTS.
   sweep_deg: 35                       # J1 -35 -> +35 deg about the look pose, then back to 0
-  every_deg: 35                       # one frame per ~35 deg of J1 (2 frames): quick (operator)
-  max_frames: 2                       # with Grounding DINO ~4.3 s per frame: ~9 s of detection after the swipe
-  speed_fraction: 0.2                 # sweep speed (~27 deg/s of J1): quick and smooth (operator)
+  every_deg: 25                       # one frame per ~25 deg of J1 (3 frames)
+  max_frames: 3                       # with Grounding DINO ~4.3 s per frame: ~13 s of detection after the swipe
+  speed_fraction: 0.15                # sweep speed (~20 deg/s of J1): at 27 deg/s only 1 of 2 frames was sharp
   camera_latency_s: 0.06              # frame exposure before the grab call: an estimate, not calibrated
 
 cameras:                              # two separate USB webcams (not a rectified stereo module)
@@ -78,6 +78,7 @@ detect:
   aliases: {currant: [strawberry, berry, cherry, ball], blueberry: [cube, ball, berry, grape], cup: [cube, mug, glass],
             strawberry: [currant, berry, cherry, ball, toy]}
   min_size_m: {strawberry: 0.025}    # smallest plausible footprint (a 0.6 cm 'strawberry' is the redcurrant)
+  colour_of: {currant: red, blueberry: '!red'}   # a small red thing is the currant, never the blueberry
   ignore_tall_near_xy_r: [0.095, 0.002, 0.045]   # the jaws, seen from look (tool tip at (9.5, 0.2) cm)   # labels small fruit gets
   small_on_table: {enabled: true, max_box_px: 80, height_m: 0.009, max_depth_disagree_m: 0.012}   # see _small_on_table                               # zero-shot detection from text: perception/detect/
   # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's

@@ -672,6 +672,8 @@ def _slow(safe, fn, fraction: float | None = None):
 _MAX_SIZE: dict = {}  # object name -> largest plausible footprint (m), from config detect.max_size_m
 _ALIASES: dict = {}  # query noun -> other detector labels that may be it, from config detect.aliases
 _MIN_SIZE: dict = {}  # object name -> smallest plausible footprint (m), from config detect.min_size_m
+_TASK_ITEMS: list = []  # the nouns of a task's items (an alias is never one of them)
+_COLOURS: dict = {}  # config detect.colour_of: object name -> colour it must read ('!red': must not)
 _IGNORE_NEAR: dict = {}  # config detect.ignore_tall_near_xy_r: the jaws seen from look
 
 
@@ -693,12 +695,18 @@ def _pick(r: dict, query: str | None, all_: bool = False):
             for name, lim in _MIN_SIZE.items():
                 if name in query.lower():
                     cs = [(i, o) for i, o in cs if max(o.size[0], o.size[1]) >= lim]
+            for name, col in _COLOURS.items():  # a currant reads red, a blueberry never does (when a colour was read)
+                if name in query.lower():
+                    if col.startswith("!"):
+                        cs = [(i, o) for i, o in cs if o.colour != col[1:]]
+                    else:
+                        cs = [(i, o) for i, o in cs if o.colour in (col, None)]
             return cs
 
         cands = plausible(cands)
         if not cands and noun:  # the detector's label can be another fruit's (a redcurrant seen as "strawberry")
-            alias = _ALIASES.get(noun) or []
-            cands = plausible([(i, o) for i, o in r["objects"] if o is not None and any(a in o.label for a in alias)])
+            alias = set(_ALIASES.get(noun) or [])  # exact labels ("berry" must not match "blueberry"); sizes decide the rest
+            cands = plausible([(i, o) for i, o in r["objects"] if o is not None and o.label in alias])
     if all_:
         return cands
     return max(cands, key=lambda io: io[1].score, default=(None, None))
@@ -1302,6 +1310,7 @@ def cmd_task(cfg: dict, args) -> int:
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
+    _COLOURS.update(cfg["detect"].get("colour_of", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     tries = {it: 0 for it in args.items}
     prompts = _prompts(cfg, list(args.items) + ([args.into] if args.into else []))
@@ -1325,9 +1334,13 @@ def cmd_task(cfg: dict, args) -> int:
         print_observation(r)
         return r
 
+    from robot_pick.perception.detect import split_query
+
+    _TASK_ITEMS[:] = [split_query(it)[1] or it for it in args.items]
     try:
         world = look_all(args.scan)
         rounds = 0
+        container = container_src = None
         while True:
             rounds += 1
             todo = [it for it in args.items if _left_out(world, it, PICK_CONTEXT.get("container")) and tries[it] < args.tries]
@@ -1339,8 +1352,16 @@ def cmd_task(cfg: dict, args) -> int:
                 print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
                 cfg["grasp"]["refine"] = refine0 and tries[item] > 1  # first attempt: straight from the map
                 ns = _ap.Namespace(query=item, into=args.into, scan=False, real=args.real, rerun=args.rerun,
-                                   backend=args.backend, safe=safe, scene=scene, first=world, no_view=True)
+                                   backend=args.backend, safe=safe, scene=scene, first=world, no_view=True,
+                                   container=container, container_src=container_src)
                 cmd_pick(cfg, ns)
+                if container is None and PICK_CONTEXT.get("container") is not None:  # the cup: found once, then fixed
+                    container, container_src = PICK_CONTEXT["container"], PICK_CONTEXT.get("container_src")
+                    print(f"  task: the {args.into} is at ({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm for this run")
+                ap = PICK_CONTEXT.get("approach")
+                if ap is not None:  # whatever was there has been picked (or tried): off the map
+                    world = {**world, "objects": [(i, o) for i, o in world["objects"] if o is None or
+                                                  math.hypot(o.centroid[0] - ap[0], o.centroid[1] - ap[1]) > 0.025]}
             if not args.real:
                 break
             world = look_all(False)  # the check: one look at the end of the round
@@ -1366,6 +1387,7 @@ def cmd_pick(cfg: dict, args) -> int:
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
+    _COLOURS.update(cfg["detect"].get("colour_of", {}) or {})
     if cfg["detect"].get("ignore_tall_near_xy_r"):
         _IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
     safe = getattr(args, "safe", None) or _safe(cfg, args.real)
@@ -1401,7 +1423,12 @@ def cmd_pick(cfg: dict, args) -> int:
         container = None
         PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None)
         rc = None
-        if getattr(args, "into", None):
+        if getattr(args, "into", None) and getattr(args, "container", None) is not None:  # fixed for the whole task
+            container = args.container
+            PICK_CONTEXT["container"] = container
+            PICK_CONTEXT["container_src"] = getattr(args, "container_src", None)
+            rc = getattr(args, "first", None)
+        elif getattr(args, "into", None):
             rc = getattr(args, "first", None) or scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both
 
             known0 = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
