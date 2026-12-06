@@ -387,6 +387,30 @@ def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
     return r
 
 
+def put_into(cfg: dict, safe, plan, container) -> dict:
+    """Holding the object at the view height after a pick: carry it straight above the container at the highest
+    gripper-down height, lower slowly to just above the rim, open a little (the jaws must not hit the rim),
+    then straight up. The pick's other objects are low (fruit): the carry height clears them."""
+    from robot_pick.arm.driver import down
+
+    into = cfg.get("into", {})
+    cx, cy = float(container.centroid[0]), float(container.centroid[1])
+    z_carry = into.get("max_tool_z_m", 0.075)
+    z_release = max(container.top_z + into.get("release_above_rim_m", 0.02), cfg["grasp"]["min_tip_z_m"])
+    steps = [
+        ("up to carry height", lambda: safe.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height")),
+        ("over the container", lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container")),
+        ("lower to the rim", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower to the rim"))),
+        ("release", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+        ("up", lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="up")),
+    ]
+    for name, step in steps:
+        r = step()
+        if not r.get("ok"):
+            return {**r, "ok": False, "status": f"stopped at '{name}': {r.get('status')}"}
+    return {"ok": True, "status": "released over the container"}
+
+
 def _slow(safe, fn, fraction: float = 0.10):
     """Run one move at <= `fraction` of the API's max speed (operator 2026-12-06: descent <= 10 %)."""
     from robot_pick.arm.safety import SPEED_MAX
@@ -747,6 +771,20 @@ def cmd_pick(cfg: dict, args) -> int:
                 return 1
         else:
             print("SIMULATED pick: observing from where the real arm is now; moves only in the twin")
+        if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
+            safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
+        container = None
+        if getattr(args, "into", None):
+            rc = scene.observe(_prompts(cfg, [args.into]))
+            cid, container = _pick(rc, args.into)
+            if container is None:
+                print(f"pick stopped: no {args.into!r} located (see the live view)")
+                return 1
+            print(f"container #{cid}: {container.describe()}")
+            if container.top_z + cfg.get("into", {}).get("release_above_rim_m", 0.02) > cfg.get("into", {}).get("max_tool_z_m", 0.075):
+                print(f"pick stopped: the {args.into}'s rim is {container.top_z * 100:.1f} cm high: too high to release into "
+                      f"with the gripper pointing down (tool tips reach ~{cfg.get('into', {}).get('max_tool_z_m', 0.075) * 100:.1f} cm)")
+                return 1
         fr = find_and_refine(cfg, safe, scene, args.query, real=args.real,
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
@@ -755,6 +793,10 @@ def cmd_pick(cfg: dict, args) -> int:
         res = grasp_and_lift(cfg, safe, fr["close"], fr["yaw"], query=args.query, real=args.real,
                              backend=scene.cfg["detect"]["backend"], shift_m=fr["shift_m"])
         ok = res["picked"]
+        if ok and args.real and container is not None:
+            r = put_into(cfg, safe, res["plan"], container)
+            print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
+            return 0 if r.get("ok") else 1
         if ok and args.real:  # set it down where it was (descent <= 10 %), open, straight up: ready for the next pick
             from robot_pick.arm.driver import down
 
@@ -798,6 +840,7 @@ def add_commands(sub) -> None:
     tt.add_argument("--rerun", action="store_true")
     pk = sub.add_parser("pick", help="find an object, look again from above, grasp it, lift. Simulated unless --real")
     pk.add_argument("query", help="e.g. 'red clay'")
+    pk.add_argument("--into", default=None, help="put it into this container (e.g. 'cup') instead of back down")
     pk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     pk.add_argument("--real", action="store_true")
     pk.add_argument("--rerun", action="store_true")

@@ -92,6 +92,11 @@ touch:                                # P3 touch test
   reach_r_m: [0.09, 0.17]             # (2026-12-06: 17 cm at y -4.6 passes from look, 3 jaw turns) gripper-down hover reach, from the base axis (IK scan 2026-12-05,
                                       # yaw -84 deg, view -> above -> hover all pass the safety layer)
 
+into:                                 # pick --into <container>: carry, lower to the rim, release
+  max_tool_z_m: 0.075                 # gripper-down tool height ceiling here (J6 margin above ~8 cm)
+  release_above_rim_m: 0.02           # tool tips this far above the rim when opening
+  release_open_frac: 0.3              # open only this much more (15 mm): the jaws stay clear of the rim
+
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
   open_margin_m: 0.015                # open this much wider than the object before descending
@@ -101,7 +106,7 @@ grasp:                                # planning/grasp.py: top-down pick
                                       # not bring the jaws down onto the object before the descent)
   depth_m: 0.015                      # close with the jaw tips this far below the top (at most half its height)
   min_tip_z_m: 0.012                  # never close with the tips lower than this (table clearance is 1 cm)
-  holding_min_mm: 8                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
+  holding_min_mm: 6                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
                                       # closed jaws read 3 mm, so 3 called a miss PICKED)
   telemetry_jsonl: ../../../../logs/motion/20261206-train.jsonl   # gripper load for close_gently
   grip_load_pct: {default: 10, strawberry: 8, blueberry: 8, cup: 15}  # grip force cap per object (% of the
