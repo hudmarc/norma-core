@@ -234,7 +234,7 @@ teabag:                               # app/teabag.py, `robot-pick teabag --into
   lower_speed_fraction: 0.10
 
 emotes:                               # app/emotes.py: premade emotes on the SECOND arm (ex-leader), triggered by pick events
-  enabled: false                      # the event hooks only; `robot-pick emote nod` = dry run, `... --real` moves it (asks 'go')
+  enabled: true                      # the event hooks only; `robot-pick emote nod` = dry run, `... --real` moves it (asks 'go')
   bus: "5B61037142"                   # second arm: 7.4 V ST3215s on ~7.5 V, NOT calibrated (raw steps, relative moves)
   python: ../elrobot-ik-api/.venv/bin/python   # the runner (app/emote_runner.py) needs the arm API's station client
   speed: 90                           # steps/s (hard cap 300); operator 11:20: "very fast. it should be cute"
