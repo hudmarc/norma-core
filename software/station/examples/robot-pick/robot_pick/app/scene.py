@@ -698,6 +698,15 @@ def find_container(cfg: dict, safe, container):
     return new
 
 
+def _let_go(safe, into: dict) -> dict:
+    """Open the jaws to let go. 'timeout'/'stalled' are fine once the jaws are open: they rest a few steps short of
+    the goal (2026-12-06: a release that had opened read as failed and the task stopped)."""
+    r = safe.gripper(min(0.95, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))
+    if not r.get("ok") and r.get("status") in ("timeout", "stalled") and safe.arm.state().gripper > 0.8:
+        return {**r, "ok": True}
+    return r
+
+
 def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
     """A container too tall to lower into (operator 2026-12-06, the 9 cm paper cup): release with the held object
     just above the rim, from the LOWEST upright posture whose jaw tips clear it (tilted <= into.max_tilt_deg),
@@ -760,12 +769,12 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
 
         steps = [("up to the look posture", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up to the look posture"), sp)),
                  ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
-                 ("let go", lambda: safe.gripper(min(0.97, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+                 ("let go", lambda: _let_go(safe, into)),
                  ] if not blend.enabled(cfg) else [  # blended (config motion.blend): up to the look posture -> over the rim in one motion
                  ("over the rim", lambda: blend.run(cfg, safe, "up to the look posture, over the rim", [
                      lambda a: a.move_to_joints(q_rise, label="up to the look posture"),
                      lambda a: a.move_to_joints(q_drop, label="over the rim")], fraction=sp)),
-                 ("let go", lambda: safe.gripper(min(0.97, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+                 ("let go", lambda: _let_go(safe, into)),
                  ]  # no 'away' swing back to J1 0 after letting go (operator: unnecessary): the next move goes straight on
         for name, step in steps:
             if name == "let go" and PICK_CONTEXT.get("scene") is not None and cfg.get("into", {}).get("rim_check", False):
@@ -839,14 +848,14 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
         ("up to carry height", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height"), carry)),
         ("over the container", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container"), carry)),
         ("lower it in", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower it in"))),
-        ("let go", lambda: safe.gripper(min(0.97, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+        ("let go", lambda: _let_go(safe, into)),
         ("up", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="up"))),
     ] if not blend.enabled(cfg) else [  # blended (config motion.blend): carry in one motion; up -> look in one
         ("carry it over the container", lambda: blend.run(cfg, safe, "carry it over the container", [
             lambda a: a.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height"),
             lambda a: a.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container")], fraction=carry)),
         ("lower it in", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower it in"))),
-        ("let go", lambda: safe.gripper(min(0.97, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+        ("let go", lambda: _let_go(safe, into)),
         ("up, back to look", lambda: blend.run(cfg, safe, "up, back to look", [
             (lambda a: a.move_to(down(cx, cy, z_carry, plan.yaw), label="up"), _SPEEDS["descent"]),
             lambda a: go_view(cfg, a)])),
