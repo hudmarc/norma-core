@@ -549,7 +549,9 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
                                  bag="hang_low") if qs_up is not None else (None, why_up))
         if qs_up is not None and qs_dn is not None:
             for k in range(n_dips):
-                steps.append((f"dip {k + 1}/{n_dips}", "move", [qs_up[-1], qs_dn[-1]], t["speed_fraction"]))
+                # each its own move (two blended small steps stalled the progress check on the real arm)
+                steps.append((f"dip {k + 1}/{n_dips} up", "move", [qs_up[-1]], t["speed_fraction"]))
+                steps.append((f"dip {k + 1}/{n_dips} down", "move", [qs_dn[-1]], t["speed_fraction"]))
         else:
             print(f"  no dipping: {why_dn}")
         pl.sim.arm.q = q_in.copy()
