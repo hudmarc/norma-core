@@ -27,6 +27,12 @@ are not committed.
       Every real move asks for `go` in the terminal, and `task` has no `--auto`. Today's runs fed the confirmations
       (the output shows no typed answers, and every "moving..." line offers Ctrl+C, not SPACE), but the exact
       launch line is not recorded. **The launch mode decides the stop keys** (see "If something goes wrong").
+- [ ] **Demo buttons (alternative to the terminal):** from `software/station/examples/robot-pick` run
+      `OMP_NUM_THREADS=2 python3 scripts/demo_ui.py` and open http://127.0.0.1:8090. "Demo: berries" runs the command
+      above. "Demo: berries + tea" runs it, then `robot-pick teabag --into cup --real --rerun`, but only if the task
+      exited 0. The page answers each `go` itself. Red **STOP** sends Ctrl+C to the run and then
+      `POST /api/v1/arms/5B8E113005/hold`, and it holds even when idle. Ctrl+C in the UI's terminal does the same.
+      Models load after the click.
 - [ ] **Time the model load in rehearsal.** The run's own timer starts after the models load, so the 168 s below
       leaves the load out. With typed confirmations you can start the command before the slot: it loads the models
       and then waits at the first `go`.
@@ -106,6 +112,7 @@ The "none crushed" claim is the team's visual check: nothing measures bruising. 
    - Confirmations fed or piped: only **Ctrl+C** works. SPACE is not read, and `t` is not offered. Ctrl+C outside
      a move ends the task, and the arm keeps its last goal with torque on.
    - From any shell: `POST /api/v1/arms/5B8E113005/hold` on the arm API (port 8020) is its emergency stop.
+   - Run from the demo buttons page (:8090): the red **STOP**. It ends the run and sends that same HOLD.
 2. **Off switch:** unplug the 12 V adapter. With typed confirmations you can also press `t` after a SPACE HOLD.
    **Both drop the arm**, so support it or keep it low over the table first. The team must confirm where the
    physical switch or plug is before the slot.
