@@ -91,6 +91,11 @@ class SafeArm:
         self.paths: deque[dict] = deque(maxlen=PATH_HISTORY)
         self._path_seq = 0
         self.on_path = None  # called with the path dict on every status change
+        # >>> clearance hook (kin/clearance.py, 2026-12-06): link meshes, jaw tips, cameras, servo path
+        from robot_pick.kin.clearance import ToolClearance
+
+        self.tool_clearance = ToolClearance.from_config(model, cfg)  # None: meshes missing, origins only
+        # <<< clearance hook
 
     def health(self) -> list[str]:
         """Servo problems on the real arm (none for the twin). Checked before and after every real
@@ -155,6 +160,12 @@ class SafeArm:
         start_clear, _ = self._path_clearance(plan.q_start, plan.q_start, n=1)
         if clearance < self.min_clearance and not (start_clear < self.min_clearance and clearance >= start_clear - 1e-4):
             problems.append(f"{link} passes {clearance * 100:.1f} cm above the table (min {self.min_clearance * 100:.0f} cm)")
+        # >>> clearance hook (kin/clearance.py, 2026-12-06): second opinion on meshes, jaw tips, cameras
+        if self.tool_clearance is not None:
+            tc = self.tool_clearance.move(plan.q_start, plan.q_goal, self.min_clearance)
+            problems += tc.problems
+            clearance, link = (tc.min_clearance_m, tc.lowest) if tc.min_clearance_m < clearance else (clearance, link)
+        # <<< clearance hook
         far = math.nan
         if wa is not None:
             _, pts = self._tcp_path(plan.q_start, plan.q_goal)

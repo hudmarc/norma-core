@@ -5,11 +5,19 @@ the gripper pointing down (rpy(-pi/2, 0, yaw)), tool X in BASE is (cos yaw, sin 
 close along the direction `yaw`. To grip across an object's narrow side, yaw = long axis + 90 deg.
 The gripper is symmetric, so yaw and yaw + 180 deg are the same grasp: take the one nearest the
 current yaw (least wrist turn). Roundish footprints keep the current yaw.
+
+Heights are FK tool-point heights (tool point = closed jaws' tip edge; with the gripper vertical the
+open jaw tips sit 0-1 mm above it, so the jaws need no extra allowance). The real tips sit LOWER than
+FK: 8.8-10.8 mm at 11-17 cm reach (measured 2026-12-05, link flex + gear play). So the table floor
+`min_tip_z_m` is raised by `sag_m` (config grasp.sag_m, default SAG_M): without it a 1.2 cm floor put
+the real tips ~0.2 cm (+-0.4) above the table, and a 3 cm object's 1.5 cm grasp ~0.5 cm above it.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+
+SAG_M = 0.010  # FK tool point minus the real jaw tips, from the 2026-12-05 measurement; grasp.sag_m overrides
 
 
 @dataclass
@@ -51,7 +59,7 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
     top = obj.top_z
     table = max(obj.table_z, 0.0)
     depth = min(g["depth_m"], 0.5 * max(top - table, 0.0))
-    z_grasp = max(g["min_tip_z_m"], top - depth)
+    z_grasp = max(g["min_tip_z_m"] + g.get("sag_m", SAG_M), top - depth)  # floor for the REAL tips (see top)
     # Open at least min_open_frac: a too-narrow opening lands the jaw tips on the object and drives it
     # into the table (a close look once measured a 3.5 cm strawberry as 2 mm wide).
     open_frac = min(1.0, max(g.get("min_open_frac", 0.0), (across + g["open_margin_m"]) / max_open))

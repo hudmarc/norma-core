@@ -5,7 +5,7 @@ import numpy as np
 
 from robot_pick import load_config
 from robot_pick.perception.objects import ObjectObs
-from robot_pick.planning.grasp import combine_looks, grasp_yaw, holding, nearest_equivalent, plan_grasp
+from robot_pick.planning.grasp import SAG_M, combine_looks, grasp_yaw, holding, nearest_equivalent, plan_grasp
 
 CFG = load_config()["grasp"]
 REF = math.radians(-84)
@@ -38,10 +38,22 @@ def test_grasp_heights_and_opening():
     p = plan_grasp(obj(), REF, CFG)
     assert p.ok
     assert math.isclose(p.z_hover, 0.03 + CFG["hover_m"])
-    assert math.isclose(p.z_grasp, 0.03 - CFG["depth_m"])  # 1.5 cm into a 3 cm object
     assert math.isclose(p.open_frac, max(CFG["min_open_frac"], (0.02 + CFG["open_margin_m"]) / 0.05))
+    tall = plan_grasp(obj(height=0.05), REF, CFG)
+    assert math.isclose(tall.z_grasp, 0.05 - CFG["depth_m"])  # 1.5 cm into a 5 cm object
     flat = plan_grasp(obj(height=0.016), REF, CFG)
-    assert flat.z_grasp == CFG["min_tip_z_m"]  # half of 1.6 cm would put the tips at 0.8 cm
+    assert math.isclose(flat.z_grasp, CFG["min_tip_z_m"] + SAG_M)  # half of 1.6 cm would put the tips at 0.8 cm
+
+
+def test_grasp_floor_allows_for_the_measured_sag():
+    """Real jaw tips sat 8.8-10.8 mm under the FK tool point (2026-12-05): a 3 cm object's 1.5 cm grasp
+    (FK) put them ~0.5 cm above the table. The floor is for the real tips: min_tip_z_m + sag_m."""
+    sag = CFG.get("sag_m", SAG_M)
+    p = plan_grasp(obj(height=0.03), REF, CFG)
+    assert p.z_grasp >= CFG["min_tip_z_m"] + sag - 1e-12
+    assert p.z_grasp - 0.0108 > 0.010  # worst measured sag: the real tips stay ~1 cm above the table
+    old = plan_grasp(obj(height=0.03), REF, {**CFG, "sag_m": 0.0})
+    assert math.isclose(old.z_grasp, 0.03 - CFG["depth_m"])  # sag_m: 0 restores the FK-only floor
 
 
 def test_too_wide_or_too_flat_is_refused():
