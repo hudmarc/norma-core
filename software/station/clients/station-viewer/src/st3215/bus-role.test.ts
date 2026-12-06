@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { st3215 } from '@/api/proto.js';
-import { getBusVoltage, resolveBusRole, LEADER_MAX_VOLTAGE_DECIVOLTS } from './bus-role';
+import { st3215 } from '@/api/proto.js';
+import { getBusVoltage, resolveBusRole, stationBusRole, LEADER_MAX_VOLTAGE_DECIVOLTS } from './bus-role';
 
 const ADDR_PRESENT_VOLTAGE = 0x3e;
 
@@ -60,5 +60,17 @@ describe('resolveBusRole', () => {
   it('lets a reported voltage override the previous role', () => {
     expect(resolveBusRole([motor(120)], 'leader')).toBe('follower');
     expect(resolveBusRole([motor(50)], 'follower')).toBe('leader');
+  });
+});
+
+describe('role set on the station', () => {
+  it('wins over the supply voltage', () => {
+    expect(resolveBusRole([motor(74)], null, st3215.BusRole.BUS_ROLE_FOLLOWER)).toBe('follower');
+    expect(resolveBusRole([motor(120)], null, st3215.BusRole.BUS_ROLE_LEADER)).toBe('leader');
+  });
+
+  it('is ignored when Auto, so the voltage decides', () => {
+    expect(resolveBusRole([motor(74)], null, st3215.BusRole.BUS_ROLE_AUTO)).toBe('leader');
+    expect(stationBusRole(undefined)).toBeNull();
   });
 });

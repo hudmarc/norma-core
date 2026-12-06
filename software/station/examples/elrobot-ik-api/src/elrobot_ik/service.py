@@ -16,7 +16,7 @@ from elrobot_ik.config import ACCEL_RANGE, SPEED_RANGE, Settings, clamp
 from elrobot_ik.kinematics.ik import IKResult, IKSolver
 from elrobot_ik.kinematics.model import ElrobotModel
 from elrobot_ik.kinematics.transforms import rotation_to_rpy
-from elrobot_ik.station.arms import ELROBOT_MOTOR_IDS, BusSnapshot, find_arm, role
+from elrobot_ik.station.arms import ELROBOT_MOTOR_IDS, BusSnapshot, find_arm, role, role_source
 from elrobot_ik.station.cameras import (
     FF_JPEG,
     FF_VP8,
@@ -32,10 +32,13 @@ from elrobot_ik.station.cameras import (
     parse_camera_queues,
 )
 from elrobot_ik.station.client import StationError
+from elrobot_ik.station.proto import mirroring_pb2
 from elrobot_ik.station.commands import (
     drive_commands,
     goal_command,
     mirroring_stop_command,
+    move_duration_s,
+    synced_profile,
     torque_command,
     torque_limit_command,
 )
@@ -48,6 +51,18 @@ ARC_MISMATCH_WARN_DEG = 10.0
 LIMIT_EPS_RAD = 1e-4
 CAMERA_LIST_TTL_S = 3.0
 GRIPPER_MOTOR = 8
+NUDGE_REFERENCE_V = 12.0  # the supply max_nudge_steps was measured at
+
+
+def nudge_limit_steps(max_nudge_steps: int, supply_v: float) -> int:
+    """How far short a joint may settle and still count as load sag (nudged on) rather than blocked:
+    max_nudge_steps on a 12 V arm, scaled up by 12 V / supply for weaker servos (at most 2x)."""
+    scale = NUDGE_REFERENCE_V / supply_v if supply_v > 0 else 1.0
+    return int(round(max_nudge_steps * min(2.0, max(1.0, scale))))
+# The station's mirroring state (motors-mirroring driver): which arms a leader drives right now.
+MIRRORING_QUEUE = "inference/mirroring"
+# After a mirroring stop the station switches the arm's torque off; wait at most this long for it.
+MIRROR_RELEASE_WAIT_S = 1.0
 
 
 class ServiceError(Exception):
@@ -174,7 +189,10 @@ class ArmService:
         return {
             "id": bus.serial,
             "role": role(bus),
+            "role_source": role_source(bus),
             "calibrated": calibrated,
+            # motors without a saved range of >= 100 steps (each needs Auto Calibrate + Save, or a manual sweep)
+            "uncalibrated_motors": self.mapper.uncalibrated_motors(bus),
             "torque_enabled": all(m.torque_enabled for m in bus.motors),
             "pose": pose_dict(self.model.fk(angles)) if calibrated else None,
             "gripper": self._gripper_fraction(angles[7]) if calibrated else None,
@@ -353,7 +371,7 @@ class ArmService:
         bus = self.resolve(arm_id)
         async with self._exclusive(bus.serial):
             if enabled:
-                await self._send([mirroring_stop_command(bus.serial)])  # the leader must not fight the hold
+                await self._release_mirroring(bus.serial)  # the leader must not fight the hold
             await self._send([torque_command(bus.serial, ELROBOT_MOTOR_IDS, enabled)])
         return {"id": bus.serial, "torque_enabled": enabled}
 
@@ -367,11 +385,47 @@ class ArmService:
         async with self._exclusive(bus.serial):
             now = self.resolve(arm_id)  # the freshest snapshot, taken after any queued request
             goals = {i: s for i, s in zip(ELROBOT_MOTOR_IDS, now.steps()) if s >= 0}
-            await self._send([mirroring_stop_command(bus.serial)])
+            released = await self._release_mirroring(bus.serial)
             await self._send([goal_command(bus.serial, goals)])
+            if released:  # the station switched the mirrored arm's torque off: hold it again
+                on = [i for i in ELROBOT_MOTOR_IDS if (m := now.motor(i)) is not None and m.torque_enabled]
+                if on:
+                    await self._send([torque_command(bus.serial, on, True)])
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
     # -- motion internals ----------------------------------------------------------
+
+    async def _mirrored(self, serial: str) -> bool:
+        """Is this arm in a station mirroring (leader -> follower) right now? True when that cannot be
+        read, so the arm is still released from a leader then."""
+        try:
+            entries = await self.client.read_tail(MIRRORING_QUEUE, 1)
+        except StationError as e:
+            return e.code != "not_found"  # no mirroring driver on this station: nothing mirrors
+        if not entries:
+            return False
+        try:
+            state = mirroring_pb2.RxEnvelope.FromString(entries[-1][1]).state
+        except Exception:  # noqa: BLE001 - unreadable state: assume mirrored
+            return True
+        return any(m.source.id.unique_id == serial or any(t.id.unique_id == serial for t in m.targets)
+                   for m in state.mirroring)
+
+    async def _release_mirroring(self, serial: str) -> bool:
+        """Take the arm out of the station's mirroring, only when it is in one. The station's mirroring
+        stop switches the torque of every motor of the arm off, mirrored or not: sent before every move,
+        it left the motors that move did not command (the gripper) limp. When it is sent, wait for that
+        torque-off to land so the caller's torque-on comes after it. True when the arm was released."""
+        if not await self._mirrored(serial):
+            return False
+        await self._send([mirroring_stop_command(serial)])
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < MIRROR_RELEASE_WAIT_S:
+            await asyncio.sleep(0.05)
+            bus = find_arm(self.client.buses(), serial)
+            if bus is None or not any(m.torque_enabled for m in bus.motors):
+                break
+        return True
 
     def _collision_free(self, angles: list[float]) -> bool:
         """IK restart filter: reject solutions that collide at the target itself."""
@@ -478,31 +532,48 @@ class ArmService:
             raise self._station_error(e) from e
 
     async def _execute(self, bus: BusSnapshot, goals: dict[int, int], speed, accel, ticket: int) -> MotionResult:
-        """Drive the motors in `goals` (motor id -> steps); others are left alone."""
+        """Drive the motors in `goals` (motor id -> steps). Other motors with torque on are left alone (a
+        gripper holding an object keeps its squeeze); one with torque off (after Auto Calibrate, or a
+        release) is switched on where it is, so every move leaves the whole arm holding."""
         if self._superseded(bus.serial, ticket):  # a newer command arrived while queued: never drive stale goals
             return NOT_EXECUTED
+        goals = {**{m.id: m.steps for m in bus.motors
+                    if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled and m.steps >= 0}, **goals}
         speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
         accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
         t0 = time.monotonic()
         # Release the bus from the station's leader->follower mirroring, or the leader's goals
         # would override ours while we move; then torque, speed and accel in one write.
-        await self._send([mirroring_stop_command(bus.serial)])
-        *setup, goal = drive_commands(bus.serial, goals, speed, accel)
+        if await self._release_mirroring(bus.serial):
+            bus = find_arm(self.client.buses(), bus.serial) or bus  # its motors are limp now
+            goals = {**{m.id: m.steps for m in bus.motors
+                        if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled and m.steps >= 0}, **goals}
+        # every motor on the same trapezoid, scaled to its distance: they start, ease in, ease out and
+        # arrive together (the straight joint path the safety checks assume), instead of each joint
+        # rushing at full speed and the short ones stopping first
+        present = {i: s for i, s in zip(ELROBOT_MOTOR_IDS, bus.steps())}
+        speeds, accels = synced_profile(present, goals, speed, accel)
+        timeout_s = max(self.settings.motion_timeout_s, 1.5 * move_duration_s(present, goals, speed, accel) + 2.0)
+        *setup, goal = drive_commands(bus.serial, goals, speeds, accels)
+        arm_ids = [i for i in goals if i != GRIPPER_MOTOR]
+        if arm_ids:  # full strength for the arm (the Station leaves half after a calibration Save)
+            setup.append(torque_limit_command(bus.serial, arm_ids, self.settings.arm_torque_limit))
         if GRIPPER_MOTOR in goals:
             setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
         await self._send(setup)
 
         commanded = dict(goals)
         final = bus.steps()
+        nudge_limit = nudge_limit_steps(self.settings.max_nudge_steps, bus.voltage_v)
         for attempt in range(self.settings.max_nudges + 1):
             await self._send([goal if attempt == 0 else goal_command(bus.serial, commanded)])
-            status, final = await self._wait_settled(bus.serial, goals, final, ticket)
+            status, final = await self._wait_settled(bus.serial, goals, final, ticket, timeout_s)
             if status != "settled":
                 return MotionResult(status, int((time.monotonic() - t0) * 1000))
             residual = {i: goals[i] - final[k] for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in commanded and final[k] >= 0}
             off = {i: step_distance(goals[i], final[ELROBOT_MOTOR_IDS.index(i)]) for i in residual}
             blocked = {i: r for i, r in residual.items() if off[i] > self.settings.arrival_tolerance_steps
-                       and (i == GRIPPER_MOTOR or off[i] > self.settings.max_nudge_steps)}
+                       and (i == GRIPPER_MOTOR or off[i] > nudge_limit)}
             if blocked:
                 await self._relieve(bus, blocked, final)
                 return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
@@ -527,7 +598,8 @@ class ArmService:
             log.info("blocked motors relieved %s (residual steps %s)", goals, blocked)
             await self._send([goal_command(bus.serial, goals)])
 
-    async def _wait_settled(self, serial: str, goals: dict[int, int], last: list[int], ticket: int) -> tuple[str, list[int]]:
+    async def _wait_settled(self, serial: str, goals: dict[int, int], last: list[int], ticket: int,
+                            timeout_s: float | None = None) -> tuple[str, list[int]]:
         """Poll until reached, settled (stopped short), timeout (still moving) or unknown.
 
         Arrival is judged on the commanded motors only (a gripper command sent mid-move must not
@@ -536,7 +608,7 @@ class ArmService:
         """
         tol = self.settings.arrival_tolerance_steps
         t0 = time.monotonic()
-        deadline = t0 + self.settings.motion_timeout_s
+        deadline = t0 + (self.settings.motion_timeout_s if timeout_s is None else timeout_s)
         stable_since = t0
         final = list(last)
         while True:

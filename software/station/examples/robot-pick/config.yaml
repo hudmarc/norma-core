@@ -9,9 +9,31 @@ station:
                                       # station.yaml's work-area (sphere radius) limits every move
                                       # (arm/work_area.py); `config:` here would point at another station.yaml
 
+# Which robot: a name from `robots:` below, or auto = the one whose arm the station sees (the first
+# profile when the arm API does not answer). `--robot NAME` on any command, and the Robot Pick page, override.
+robot: auto
+
+# One profile per robot. Each has its own arm (bus serial from GET /arms) and its own calibration folder:
+# stereo.npz, hand_eye.npz, self_mask.npz and the capture images; its object memory is data/<name>/objects.db. Any other section of this
+# file can be overridden per robot here (cameras, safety, poses...); what a profile leaves out is shared.
+robots:
+  elrobot-12v:
+    description: the original follower, 12 V servos
+    arm_id: "5B8E113005"
+    calib_dir: calib/elrobot-12v
+    safety: {min_supply_v: 10}
+  elrobot-7v4:
+    description: the leader arm rebuilt as a follower (7.4 V servos), USB2.0_CAM1 stereo cameras
+    arm_id: "5B61037142"
+    calib_dir: calib/elrobot-7v4
+    safety: {min_supply_v: 5.5}       # ~7.5 V at rest, brief dips to ~6.4 V while moving; servos cut out at 4.0 V
+    detect: {cap_below_jaws: false}   # its arm model is off (hand mounted 90 deg off on joint 5; hand-eye is the
+                                      # old robot's): the jaw height it gives threw away every object
+    cameras: {left: {index: 1}, right: {index: 0}}   # ffmpeg -f avfoundation -list_devices true -i "" lists
+                                      # them; calib-solve checks left/right and swaps if needed
+
 arm_api:                              # elrobot-ik (../elrobot-ik-api): IK, collision check, motion
-  url: http://localhost:8020/api/v1
-  arm_id: "5B8E113005"                # follower bus serial, from GET /arms
+  url: http://localhost:8020/api/v1   # arm_id: from the robot profile above
 
 urdf: ../../../../hardware/elrobot/simulation/elrobot_follower.urdf
 
@@ -21,11 +43,16 @@ arm:
 
 safety:                               # enforced by arm/safety.py (SafeArm): every motion goes through it
   joint_margin_deg: 5                 # stay this far inside each URDF joint limit
-  speed_fraction: 0.2                 # of the API's max servo speed 1500 -> 300 steps/s (~26 deg/s)
+  speed_fraction: 0.12                # of the API's max servo speed 1500 -> 180 steps/s (~16 deg/s) for the joint
+                                      # with the longest way; the arm API scales the others so all arrive together
+  accel: 4                            # x 100 steps/s^2 (arm API 1..100): ~0.45 s to ease in to full speed and as long
+                                      # to ease out; lower = softer (and slower) starts and stops
   workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.01, 0.30]}   # tool point, BASE frame, m
   # plus the work-area sphere from the Station's station.yaml (work-area.radius-m), target and path
   min_clearance_m: 0.01               # tool and every link origin above the table along the path
   max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
+  min_supply_v: 10                    # servo supply below this = sagging, nothing moves (12 V servos;
+                                      # a 7.4 V arm overrides it in its robot profile)
 
 poses:                                # named tool poses, gripper pointing down: [x, y, z, yaw] (m, rad)
   # IK scan (2026-12-05): with the gripper vertical the tool reaches z <= ~0.10 m (x 0.10-0.16), but
@@ -46,8 +73,8 @@ cameras:                              # two separate USB webcams (not a rectifie
   right: {index: 0}
   width: 1920
   height: 1080
-  stereo_calib: calib/stereo.npz      # from calib-capture + calib-solve
-  hand_eye: calib/hand_eye.npz        # tool -> rectified left camera, from hand-eye-capture + hand-eye-solve
+  # calibration: the robot profile's calib_dir: stereo.npz (calib-capture + calib-solve), hand_eye.npz
+  # (hand-eye-capture + hand-eye-solve), self_mask.npz (self-mask)
 
 hand_eye_board:                       # the team's printed ChArUco board: used by every camera calibration
                                       # (stereo calib-capture/solve, depth-check, hand-eye)
@@ -62,12 +89,17 @@ depth:                                # pretrained stereo nets (ONNX, CPU); see 
   model: crestereo                    # crestereo (5 iterations) | crestereo2 | hitnet
   variant: middlebury_d400            # hitnet only
   size: 240x320                       # model input HxW: 240x320 ~1.5 s on this Mac's CPU, 360x640 ~4 s
+  correction: true                    # use <calib_dir>/depth_correction.npz when there is one: flattens a table the
+                                      # stereo depth bends (depth-calib-capture + depth-calib-solve); false = raw depth
 
 detect:                               # zero-shot detection from text: perception/detect/
   # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
   backend: grounding_dino
   prompts: [strawberry, cube, ball, cup, toy]   # always looked for, plus the query's own words
+  cap_below_jaws: true                # object points must be 1 cm below the jaw tips (by the arm model): keeps the
+                                      # jaws out when the self mask misses them. Skipped by itself when the model
+                                      # puts the jaws < 3 cm above the table; false = never
   cameras: [left, right]              # detect in both rectified images and merge the objects (3D from the one
                                       # depth map); [left] halves the detection time
   min_score: 0.1                      # drop boxes below this
@@ -85,10 +117,17 @@ detect:                               # zero-shot detection from text: perceptio
   colour:
     min_area_px: 1500
 
+table:                                # perception/table.py: every look fits the table plane in the depth and aligns
+  align: true                         # the camera pose so it sits at z = 0, level (fixes "sunken" objects and a
+  inlier_m: 0.006                     # tilted table when the arm model / hand-eye is off). Points within this of the
+  min_inlier_frac: 0.25               # plane count as table; a fit with fewer, or wanting more tilt or shift than
+  max_tilt_deg: 20                    # this, is not used (the look says why)
+  max_shift_m: 0.08
+
 touch:                                # P3 touch test
   clearance_m: 0.02                   # hover this far above the object's top
-  reach_r_m: [0.09, 0.155]            # gripper-down hover reach, from the base axis (IK scan 2026-12-05,
-                                      # yaw -84 deg, view -> above -> hover all pass the safety layer)
+  reach_r_m: [0.09, 0.155]            # informational only (IK scan 2026-12-05): nothing refuses an object for its
+                                      # distance; every move is checked by the safety layer (box + station.yaml work area)
 
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)

@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from robot_pick import load_config
+from robot_pick import load_config, select_robot  # noqa: F401  (load_config: imported from here by callers)
 
 
 def _get_json(url: str, timeout: float = 3.0):
@@ -77,7 +77,8 @@ def _depth(cfg: dict, args) -> int:
     sd = StereoDepth(cfg)
     cam = StereoCamera.from_config(cfg)
     print(f"baseline {sd.rect.baseline_m * 1000:.1f} mm, rectified fx {sd.rect.K[0, 0]:.0f} px, "
-          f"model {cfg['depth'].get('size', '240x320')}")
+          f"model {cfg['depth'].get('size', '240x320')}, depth correction "
+          f"{'on (' + sd.correction.meta.get('fitted_at', '?') + ')' if sd.correction is not None else 'off'}")
     try:
         if args.cmd == "depth-check":
             got = 0
@@ -92,6 +93,14 @@ def _depth(cfg: dict, args) -> int:
                 print(f"board at {r['board_distance_mm']:.0f} mm: median error {r['median_err_mm']:+.1f} mm, "
                       f"mean |err| {r['mean_abs_err_mm']:.1f} mm, p90 {r['p90_abs_err_mm']:.1f} mm "
                       f"({r['corners']} corners, model {sd.timings['model_ms']:.0f} ms)")
+                if sd.correction is not None:
+                    from robot_pick.perception.depth import depth_from_disparity
+
+                    raw = board_depth_error(L, depth_from_disparity(sd.last_raw_disp, K[0, 0], sd.rect.baseline_m),
+                                            K, spec, args.square_mm)
+                    if raw is not None:
+                        print(f"  without the depth correction: median {raw['median_err_mm']:+.1f} mm, "
+                              f"mean |err| {raw['mean_abs_err_mm']:.1f} mm, p90 {raw['p90_abs_err_mm']:.1f} mm")
             return 0
         server = LatestImageServer(8071, title="stereo depth")
         if not args.no_rerun:
@@ -127,6 +136,62 @@ def _depth(cfg: dict, args) -> int:
         cam.close()
 
 
+def _depth_calib(cfg: dict, args) -> int:
+    """depth-calib-capture / depth-calib-solve: perception/depth_correction.py."""
+    from robot_pick.perception import depth_correction as dcorr
+    from robot_pick.perception.stereo_calib import Rectifier
+
+    folder = dcorr.samples_dir()
+    if args.cmd == "depth-calib-capture":
+        from robot_pick.perception.camera import StereoCamera
+        from robot_pick.perception.hand_eye import BoardSpec
+        from robot_pick.perception.stereo_depth import StereoDepth
+
+        if args.fresh:
+            for f in list(folder.glob("*.npz")) + list(folder.glob("*_L.jpg")):
+                f.unlink()
+        spec = BoardSpec.from_config(cfg)
+        sd = StereoDepth(cfg, correction=False)
+        meta = {"model": dcorr.model_id(cfg["depth"]), "stereo_id": sd.rect.fingerprint,
+                "square_mm": args.square_mm or spec.square_mm}
+        cam = StereoCamera.from_config(cfg)
+        try:
+            n = dcorr.capture(sd, cam, spec, meta, target=args.target, square_mm=args.square_mm)
+        finally:
+            cam.close()
+        print(f"{n} board views in {folder}; next: depth-calib-solve")
+        return 0
+    rect = Rectifier.load()
+    model = dcorr.model_id(cfg["depth"])
+    samples = dcorr.load_samples(folder)
+    ok = [s for s in samples if s["meta"].get("stereo_id") == rect.fingerprint and s["meta"].get("model") == model]
+    if len(ok) < len(samples):
+        print(f"  {len(samples) - len(ok)} of {len(samples)} views were taken with another stereo calibration or depth "
+              "net: left out (depth-calib-capture --fresh starts over)")
+    try:
+        corr, rep = dcorr.fit(ok, rect.fingerprint, model)
+    except ValueError as e:
+        print(f"cannot fit: {e}")
+        return 1
+    print(f"{rep['views']} views, {rep['corners']} corners ({rep['outliers_dropped']} dropped as outliers), board "
+          f"{rep['board_distance_cm'][0]}-{rep['board_distance_cm'][1]} cm away; {rep['coverage']}")
+    print(f"scale {rep['scale']}, offset {rep['offset_px'][0]} .. {rep['offset_px'][1]} px of disparity")
+    print("corner depth error            median   median |err|   p90 |err|")
+    for key, name in (("without_correction", "without correction"), ("with_correction", "with correction"),
+                      ("with_correction_held_out", "with, on held-out views")):
+        e = rep[key]
+        print(f"  {name:26s} {e['median_mm']:+7.1f} mm {e['median_abs_mm']:9.1f} mm {e['p90_abs_mm']:9.1f} mm")
+    cells = dcorr.coverage(ok, ok[0]["size"])
+    if (cells > 0).mean() < 0.6:
+        print("  note: the views cover little of the image; elsewhere the correction is held to the range it saw")
+    if rep["with_correction_held_out"]["median_abs_mm"] >= rep["without_correction"]["median_abs_mm"] and not args.force:
+        print("not saved: on views it was not fitted on, it does no better than raw depth (--force saves it anyway)")
+        return 1
+    path = corr.save()
+    print(f"saved {path}: every depth map uses it from now on (restart serve); depth-check shows both numbers")
+    return 0
+
+
 def _arm(cfg: dict, args) -> int:
     import numpy as np
 
@@ -153,7 +218,10 @@ def _arm(cfg: dict, args) -> int:
                       + (f"  ERROR {m['error']}" if m.get("error") else ""))
         from robot_pick.arm.driver import health_problems
 
-        for prob in health_problems(s, expect_torque=False):
+        from robot_pick.arm.driver import MIN_SUPPLY_V
+
+        for prob in health_problems(s, expect_torque=False,
+                                    min_supply_v=float(cfg["safety"].get("min_supply_v", MIN_SUPPLY_V))):
             print(f"  PROBLEM {prob}")
         lim = np.degrees(model.limits())
         for i, (a, (lo, hi)) in enumerate(zip(np.degrees(s.q[:7]), lim)):
@@ -183,11 +251,11 @@ def _arm(cfg: dict, args) -> int:
     else:
         for name in args.pose:
             pose = cfg["poses"].get(name)
-            if isinstance(pose, dict):
-                r = safe.move_to_joints(np.radians(pose["joints_deg"]), label=name)
+            if isinstance(pose, dict):  # along a recovery route when the straight move is blocked
+                r = safe.route_to_joints(np.radians(pose["joints_deg"]), label=name)
             else:
                 x, y, z, yaw = pose if pose else ([float(v) for v in name.split(",")] + [0.0])[:4]
-                r = safe.move_to(down(x, y, z, yaw), label=name)
+                r = safe.move_to(down(x, y, z, yaw), label=name, recover=True)
             if not r.get("ok"):
                 print(f"stopped at '{name}': {r.get('status')}")
                 break
@@ -210,7 +278,7 @@ def _hand_eye(cfg: dict, args) -> int:
         res = he.solve(samples, rect.K, args.square_mm or spec.square_mm, spec.dictionary)
         he.save(res)
         print(json.dumps({k: v for k, v in res.items() if not k.startswith("T_")}, indent=2))
-        print(f"saved {he.HAND_EYE_FILE}")
+        print(f"saved {he.hand_eye_file()}")
         return 0
     from robot_pick.perception.camera import StereoCamera
 
@@ -243,7 +311,7 @@ def _hand_eye(cfg: dict, args) -> int:
         arm = RealArm(api, arm_id)
         safe = SafeArm(arm, model, cfg, real=True)
         if args.fresh:
-            for f in he.SAMPLES_DIR.glob("*"):
+            for f in he.samples_dir().glob("*"):
                 f.unlink()
         if args.yaw_deg is None:  # keep the jaw turn the arm has now: the camera turns with it
             R = arm.state().tcp[:3, :3]
@@ -255,7 +323,7 @@ def _hand_eye(cfg: dict, args) -> int:
             yaw = math.radians(args.yaw_deg)
         print(f"capture yaw {math.degrees(yaw):.1f} deg (jaw turn kept for every pose; --yaw-deg overrides)")
         n = he.capture(safe, cam, rect, spec, yaw=yaw, show=server.update)
-        print(f"{n} samples in {he.SAMPLES_DIR}.")
+        print(f"{n} samples in {he.samples_dir()}.")
         if n < 8:
             print("Fewer than 8: move the board so more of it is under the camera (hand-eye-view helps), "
                   "then run hand-eye-capture again without --fresh to add views.")
@@ -281,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("calib-capture", help="live view on :8070; auto-saves still ChArUco board pairs from both cameras")
     c.add_argument("--target", type=int, default=25, help="pairs to collect")
     c.add_argument("--fresh", action="store_true", help="delete earlier pairs first")
-    s = sub.add_parser("calib-solve", help="stereo calibration from the saved pairs -> calib/stereo.npz")
+    s = sub.add_parser("calib-solve", help="stereo calibration from the saved pairs -> <robot calib_dir>/stereo.npz")
     s.add_argument("--square-mm", type=float, default=None,
                    help="measured size of one printed square; default config hand_eye_board.square_mm")
     s.add_argument("--rational", action="store_true", help="8-coefficient lens model (very wide lenses)")
@@ -290,6 +358,14 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("depth-check", help="hold the board in view: stereo depth vs true board geometry, in mm")
     k.add_argument("--square-mm", type=float, default=None, help="default config hand_eye_board.square_mm")
     k.add_argument("--n", type=int, default=5, help="measurements")
+    dc = sub.add_parser("depth-calib-capture", help="optional depth correction (a warped table): live view on :8073, "
+                        "saves still board views. Arm at the view pose, board flat on the table, moved around")
+    dc.add_argument("--target", type=int, default=20, help="views to collect")
+    dc.add_argument("--fresh", action="store_true", help="delete earlier views first")
+    dc.add_argument("--square-mm", type=float, default=None, help="default config hand_eye_board.square_mm")
+    ds = sub.add_parser("depth-calib-solve", help="fit the depth correction from the saved views -> "
+                        "<robot calib_dir>/depth_correction.npz (used by every depth map from then on)")
+    ds.add_argument("--force", action="store_true", help="save it even if it does not help on held-out views")
     for name, hlp in (("arm-status", "print the arm's joints and tool pose (read-only)"),
                       ("arm-twin", "live Rerun twin of the real arm from its joint readback (read-only)")):
         sub.add_parser(name, help=hlp)
@@ -306,13 +382,18 @@ def main(argv: list[str] | None = None) -> int:
     he.add_argument("--fresh", action="store_true", help="delete earlier samples first")
     he.add_argument("--yaw-deg", type=float, default=None,
                     help="jaw turn for every pose (deg); default: keep the arm's current one")
-    hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> calib/hand_eye.npz")
+    hs = sub.add_parser("hand-eye-solve", help="camera-on-tool calibration from the samples -> <robot calib_dir>/hand_eye.npz")
     hs.add_argument("--square-mm", type=float, default=None, help="measured square size; default config hand_eye_board")
     from robot_pick.app import scene
 
     scene.add_commands(sub)
+    for p in sub.choices.values():  # every command works on one robot profile (config.yaml robots:)
+        p.add_argument("--robot", default=None, help="robot profile from config.yaml robots: (default: config "
+                       "`robot:`, auto = the one whose arm is connected)")
     args = ap.parse_args(argv)
-    cfg = load_config()
+    cfg, why = select_robot(args.robot)
+    if cfg.get("robots"):
+        print(f"robot: {cfg['robot']} (arm {cfg['arm_api']['arm_id']}, calibration {cfg['calib_dir']}; {why})")
     if args.cmd in scene.COMMANDS:
         return scene.COMMANDS[args.cmd](cfg, args)
     if args.cmd.startswith("arm-"):
@@ -335,8 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "calib-capture":
         from robot_pick.perception.camera import StereoCamera
-        from robot_pick.perception.stereo_calib import PAIRS_DIR, capture
+        from robot_pick.perception.stereo_calib import capture, pairs_dir
 
+        PAIRS_DIR = pairs_dir()
         if args.fresh:
             for f in PAIRS_DIR.glob("*.png"):
                 f.unlink()
@@ -348,14 +430,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{n} pairs in {PAIRS_DIR}")
         return 0
     if args.cmd == "calib-solve":
-        from robot_pick.perception.stereo_calib import STEREO_FILE, solve
+        from robot_pick.perception.stereo_calib import solve, stereo_file
 
         res = solve(spec, args.square_mm, rational=args.rational)
         print(json.dumps(res, indent=2))
-        print(f"saved {STEREO_FILE}")
+        print(f"saved {stereo_file()}")
         return 0
     if args.cmd in ("depth-live", "depth-check"):
         return _depth(cfg, args)
+    if args.cmd.startswith("depth-calib-"):
+        return _depth_calib(cfg, args)
 
     if args.cmd == "doctor":
         return 1 if doctor(cfg) else 0

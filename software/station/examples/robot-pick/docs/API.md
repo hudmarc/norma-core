@@ -19,6 +19,17 @@ Run it from `software/station/examples/robot-pick`. It needs the Station (`:8889
 (`elrobot-ik-api`, `:8020`) running. At startup it loads the cameras, the stereo depth net and the
 detector in the background. `GET /model/progress` shows how far it has got.
 
+`./start-all.sh` starts the whole stack in order:
+1. It rebuilds the viewer if its sources changed, since the Station embeds the build.
+2. It starts the Station.
+3. It starts the arm API and waits until the arm API is connected and sees an arm.
+4. It starts the viewer dev server on `:5173`.
+5. It runs `robot-pick serve` in the foreground of that terminal.
+
+Default options: `--backend yolo_world --real`. `--sim` drops `--real`, and any other option, such
+as `--auto` or `--robot elrobot-7v4`, is passed to `serve`. A component already running is reused.
+The others log to `logs/` and stop when `serve` quits. `./start-all.sh --help` has the details.
+
 ## Conventions
 
 - **Only on this machine.** The server listens on 127.0.0.1. Browsers may call it only from a page
@@ -51,6 +62,8 @@ Never wait (safe to poll): `GET /status`, `/model`, `/model/progress`, `/motion/
 | POST | `/model/load` | start loading now (in the background) |
 | GET | `/motion/path` | the current planned arm path and the recent ones, with their status |
 | GET | `/work-area` | the work-area sphere from the Station's `station.yaml` |
+| GET | `/robots` | the robot profiles: which is active, arm connected and calibrated, camera calibration present |
+| POST | `/robot` | switch to another robot profile |
 | GET | `/tools` | the tool list with JSON input schemas |
 | POST | `/tools/<name>` | run one tool |
 | GET | `/objects` | the object memory |
@@ -259,6 +272,11 @@ robot-pick finds the file through `config.yaml`. It uses `station.config` if tha
 - **Choosing the radius.** The arm reaches ~0.52 m at most. The `ready` transit pose is ~0.35 m from
   the base origin, and the stretched-out zero pose ~0.39 m. Below 0.35 m, `go_home`'s detour through
   `ready` gets blocked.
+- **Recovery route.** When a move to `home` or the view pose is blocked from an awkward pose, the arm
+  goes to `ready` first. It takes a few checked moves: the tool travels the straight line to the
+  `ready` tool point while the joints drift toward the `ready` pose. Each move is recorded as a path
+  labelled `ready, on the way to home (1/2)` and so on. Waypoints may be outside the workspace box,
+  but every path rule still holds: the sphere, table clearance, and joint turn.
 
 ### Seeing it in Rerun
 
@@ -309,6 +327,53 @@ the status colours, if you import robot_pick.)
 
 ---
 
+## Robots
+
+Each robot has a profile in `config.yaml` under `robots:`. A profile holds its arm's bus serial and its
+calibration folder: `stereo.npz`, `hand_eye.npz`, `self_mask.npz` and the capture images. It can also
+override any other section, such as camera indices or `safety.min_supply_v`; what it leaves out is
+shared. Each robot also keeps its own object memory, in `data/<robot>/objects.db`.
+
+`serve` (and every command) picks the profile by `--robot NAME`, else by `robot:` in `config.yaml`.
+`auto` means the profile whose arm the station sees; with no match, or the arm API down, it uses the
+first profile.
+
+### `GET /robots`
+
+```json
+{"ok": true, "active": "elrobot-7v4", "setting": "auto", "arm_api_answering": true,
+ "robots": [
+  {"name": "elrobot-12v", "description": "the original follower, 12 V servos", "arm_id": "5B8E113005",
+   "active": false, "connected": false, "arm_calibrated": null, "uncalibrated_motors": null,
+   "calib_dir": ".../calib/elrobot-12v", "calibration": {"stereo": true, "hand_eye": true, "self_mask": true}},
+  {"name": "elrobot-7v4", "description": "the leader arm rebuilt as a follower (7.4 V servos)", "arm_id": "5B61037142",
+   "active": true, "connected": true, "arm_calibrated": true, "uncalibrated_motors": [],
+   "calib_dir": ".../calib/elrobot-7v4", "calibration": {"stereo": false, "hand_eye": false, "self_mask": false}}
+ ]}
+```
+
+- `connected`, `arm_calibrated` and `uncalibrated_motors` come from the arm API at the time of the request.
+- `calibration` says which camera calibration files exist in that robot's folder. A look needs
+  `stereo` and `hand_eye`; `self_mask` is recommended.
+
+### `POST /robot`
+
+```
+curl -X POST http://127.0.0.1:8030/robot -d '{"name": "elrobot-12v"}'
+```
+
+Switches to that robot's arm, cameras, calibration and object memory, then reloads the cameras and
+models (unless `serve --no-preload`).
+- **Cleared on the switch:** open plans, the pictures and the chat. They were about the other robot's
+  table.
+- **Paused, then resumed:** auto-look.
+- **Refused with `409`:** while the jaws hold something (put it down first), while Claude is working,
+  or for an unknown name.
+
+The Robot Pick page shows the active robot in its header and can switch from there. Under the header,
+a banner lists what the active robot still needs: its arm connected, its motors calibrated, or a
+camera calibration command (with `--robot`) to run.
+
 ## Tools
 
 ### `GET /tools`
@@ -333,6 +398,7 @@ curl -X POST http://127.0.0.1:8030/tools/go_home
 | `describe_scene` | `{}` |
 | `find_objects` | `{"query": "red ball"}` (`""` = everything) |
 | `refresh_view` | `{"look_for": ["red ball"]}` (`[]` = only config's prompts) |
+| `look` | `{"look_for": []}`: look from wherever the arm is; never moves it. Pictures, depth and detections always; object positions only when the arm pose and the camera-on-gripper calibration are available (`positions`, `no_positions_because`) |
 | `scan_workspace` | `{"look_for": []}` |
 | `plan_grasp` | `{"object_id": 3}`. It returns `plan_id` when the grasp is feasible. |
 | `execute` | `{"plan_id": "p1"}` (used once, valid 5 minutes) |
@@ -436,11 +502,12 @@ The arm does not move, and what the jaws hold is kept.
 
 | path | what |
 |---|---|
-| `GET /frame.jpg` | the last labelled frame, both cameras |
+| `GET /frame.jpg` | the last labelled frame of this run, both cameras |
 | `GET /depth.jpg` | the last depth map in colour (near red, far blue, no depth black) |
 | `GET /anaglyph.jpg` | the last rectified pair overlaid: left blue, right red |
 
-Before the first look they return `404` and suggest `POST /tools/refresh_view`.
+They are this run's only: before the first successful look after `serve` starts they return `404` (and the
+page says "No observation yet"), never an older run's picture.
 
 ## A typical session
 

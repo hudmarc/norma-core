@@ -30,6 +30,7 @@ class MotorSnapshot:
 class BusSnapshot:
     serial: str
     motors: tuple[MotorSnapshot, ...]
+    station_role: str | None = None  # "leader" / "follower" when set on the station (Station page), else None
 
     def motor(self, motor_id: int) -> MotorSnapshot | None:
         for m in self.motors:
@@ -80,13 +81,25 @@ def parse_frame(data: bytes) -> list[BusSnapshot]:
             )
             for m in sorted(bus_state.motors, key=lambda m: m.id)
         )
-        buses.append(BusSnapshot(serial=bus_state.bus.serial_number, motors=motors))
+        buses.append(BusSnapshot(serial=bus_state.bus.serial_number, motors=motors,
+                                 station_role=_STATION_ROLES.get(bus_state.role)))
     return buses
 
 
+_STATION_ROLES = {st3215_pb2.BUS_ROLE_LEADER: "leader", st3215_pb2.BUS_ROLE_FOLLOWER: "follower"}
+
+
 def role(bus: BusSnapshot) -> str:
-    """'follower' (12 V supply) or 'leader' (5-7.4 V), from motor 1's reported voltage."""
+    """'follower' or 'leader': the role set for this arm on the station (the Station page's role picker,
+    kept per arm across restarts), else from motor 1's supply voltage (12 V follower, 5-7.4 V leader)."""
+    if bus.station_role:
+        return bus.station_role
     return "follower" if bus.voltage_v >= FOLLOWER_MIN_VOLTAGE_V else "leader"
+
+
+def role_source(bus: BusSnapshot) -> str:
+    """'station' when the role was set on the station, 'voltage' when it is guessed from the supply."""
+    return "station" if bus.station_role else "voltage"
 
 
 def find_arm(buses: list[BusSnapshot], serial: str) -> BusSnapshot | None:

@@ -77,3 +77,15 @@ it('reports the model, its load progress, the work area and each planned path', 
   expect(after.recent.map((x: { label: string }) => x.label)).toEqual(['home', 'above it, to look again', 'pre-grasp, above it', 'down to grasp height']);
   api.stop();
 });
+
+it('lists the robot profiles and switches between them', async () => {
+  const api = new MockRobotPick({ delayScale: 0 });
+  const r = await get(api, '/robots');
+  expect(r.active).toBe('elrobot-7v4');
+  expect(r.robots.map((x: { name: string }) => x.name)).toEqual(['elrobot-12v', 'elrobot-7v4']);
+  expect((await get(api, '/status')).arm_id).toBe('5B61037142');
+  expect((await post(api, '/robot', { name: 'elrobot-12v' })).ok).toBe(true);
+  expect((await get(api, '/status')).robot).toBe('elrobot-12v');
+  expect((await post(api, '/robot', { name: 'nope' })).status).toBe(409);
+  api.stop();
+});

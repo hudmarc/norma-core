@@ -9,7 +9,7 @@ const RobotRendererHostComponent = forwardRef<BaseRobotRendererRef, St3215BusPro
     const motorCount = props.bus.motors?.length ?? 0;
     const model = resolveSt3215Model(props.bus);
     // Decided here so every caller (live card, calibration, history) gets it.
-    const role = useBusRole(props.bus.motors);
+    const role = useBusRole(props.bus.motors, props.bus.role);
     // Registry entries are module-scope objects, so this identity is stable
     // while the matched device stays the same.
     const LazyRenderer = useMemo(

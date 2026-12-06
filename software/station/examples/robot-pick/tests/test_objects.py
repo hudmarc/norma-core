@@ -77,9 +77,13 @@ def test_cube_is_located_to_millimetres():
 
 
 def test_jaws_and_table_are_not_the_object():
+    """A box with only table and jaws in it: the jaws are never the object, and since a detection is
+    never dropped for being low (a coin reads as table) it is kept flat on the table. Boxes this big
+    never get here in a look: detect.max_box_frac drops them first."""
     depth, img = render(cube=(np.array([0.5, 0.5, 0.0]), np.array([0.01, 0.01, 0.01])))  # cube out of view
     whole = (0.0, 0.0, float(W), float(H))
-    assert localize(Box2D("thing", 0.5, whole), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01) is None
+    o = localize(Box2D("thing", 0.5, whole), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01)
+    assert o is not None and o.flat and o.top_z <= 0.012
 
 
 def test_visibility_and_occlusion():
@@ -192,3 +196,148 @@ def test_one_thing_two_names_is_one_object_named_as_asked():
     assert merged[0].label == "toy"
     far = replace(right, centroid=right.centroid + [0.02, 0, 0])  # 2 cm apart, different names: two things
     assert len(merge_views([left, far])[0]) == 2
+
+
+# -- why a detection is not stored, and the jaw height cap ---------------------------------------
+
+def test_a_cap_below_the_table_rejects_everything_and_says_so():
+    """elrobot-7v4, 2026-12-06: the arm model put the jaw tips at z -0.6 cm, so the cap (1 cm below
+    them) sat under the table and a ball in plain view was 'not stored'."""
+    depth, img = render()
+    why = []
+    assert localize(Box2D("cube", 0.9, _box_of()), img, depth, K, T_BC, max_z=-0.016, why=why) is None
+    assert len(why) == 1 and "above the height cap (z -1.6 cm)" in why[0]
+    assert localize(Box2D("cube", 0.9, _box_of()), img, depth, K, T_BC, max_z=0.25, why=[]) is not None
+
+
+def test_a_cube_under_the_self_mask_says_so():
+    depth, img = render()
+    why = []
+    mask = np.ones(depth.shape, bool)
+    assert localize(Box2D("cube", 0.9, _box_of()), img, depth, K, T_BC, ignore=mask, why=why) is None
+    assert "self mask" in why[0] and " 0 no depth" in why[0]
+
+
+def test_a_stored_object_leaves_no_reason():
+    depth, img = render()
+    why = []
+    assert localize(Box2D("cube", 0.9, _box_of()), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01, why=why) is not None
+    assert why == []
+
+
+def test_the_jaw_cap_steps_aside_when_the_arm_model_puts_the_jaws_on_the_table(capsys):
+    from robot_pick.app.scene import NO_CAP_Z, jaw_cap
+
+    on = {"detect": {"cap_below_jaws": True}}
+    assert jaw_cap(on, 0.08) == pytest.approx(0.07)
+    assert jaw_cap(on, -0.006) == NO_CAP_Z and "too low to be right" in capsys.readouterr().out
+    assert jaw_cap({"detect": {"cap_below_jaws": False}}, 0.08) == NO_CAP_Z
+    assert jaw_cap({}, 0.08) == pytest.approx(0.07)  # default: on
+
+
+def test_the_7v4_robot_has_the_jaw_cap_off_and_the_12v_one_on():
+    from robot_pick import load_config
+
+    assert load_config(robot="elrobot-7v4")["detect"]["cap_below_jaws"] is False
+    assert load_config(robot="elrobot-12v")["detect"]["cap_below_jaws"] is True
+
+
+# -- small objects are never dropped ---------------------------------------------------------------
+
+def test_a_coin_on_the_table_is_stored_as_flat():
+    """A 3 mm object: its depth points are all within the table band, yet it is stored, flat."""
+    coin = (np.array([0.13, 0.02, 0.0]), np.array([0.025, 0.025, 0.003]))
+    depth, img = render(cube=coin)
+    why = []
+    o = localize(Box2D("coin", 0.9, _box_of(coin)), img, depth, K, T_BC, max_z=TOOL[2, 3] - 0.01, why=why)
+    assert o is not None, why
+    assert np.linalg.norm(o.centroid[:2] - (coin[0][:2] + coin[1][:2] / 2)) < 0.006
+    assert o.top_z <= 0.012
+
+
+def test_an_object_the_depth_puts_under_the_table_is_still_stored():
+    """The arm model / hand-eye off by a centimetre: the cube reads as sunk into the table. Still stored,
+    on the table, where its box is."""
+    depth, img = render()
+    sunk = T_BC.copy()
+    sunk[2, 3] -= 0.04  # every point 4 cm lower than it is
+    o = localize(Box2D("cube", 0.9, _box_of()), img, depth, K, sunk, max_z=0.25, table_z=0.0, why=[])
+    assert o is not None
+    assert o.flat
+
+
+def test_a_box_on_the_jaws_is_still_dropped():
+    """The only drop: the detector boxed the gripper itself."""
+    depth, img = render(cube=(np.array([0.5, 0.5, 0.0]), np.array([0.01, 0.01, 0.01])))
+    jaw_box = (0.75 * W, 0.8 * H, 0.95 * W, 0.98 * H)
+    mask = np.zeros(depth.shape, bool)
+    v, u = np.mgrid[0:H, 0:W]
+    mask[(u > 0.7 * W) & (v > 0.75 * H)] = True
+    why = []
+    assert localize(Box2D("thing", 0.9, jaw_box), img, depth, K, T_BC, ignore=mask, why=why) is None
+    assert why and "gripper" in why[0]
+
+
+# -- the table plane, found in the depth ------------------------------------------------------------
+
+def _tilted(deg_x, deg_y, dz):
+    """The pose error of a wrong arm model / hand-eye: the camera believed tilted and shifted."""
+    F = make_T(rot_rpy(math.radians(deg_x), math.radians(deg_y), 0), [0, 0, dz])
+    return F @ T_BC
+
+
+def test_the_table_is_found_and_the_camera_aligned_to_it():
+    from robot_pick.perception.table import align_camera, fit_table
+
+    depth, img = render()
+    plane = fit_table(depth, K, T_BC, boxes=[_box_of()])
+    assert plane["tilt_deg"] < 0.2 and abs(plane["d"]) < 0.001 and plane["inlier_frac"] > 0.8
+    cfg = {"table": {}}
+    for err in [(4, -3, 0.012), (-6, 2, -0.02), (0, 0, 0.03)]:
+        wrong = _tilted(*err)
+        fixed, F, info = align_camera(depth, K, wrong, cfg, boxes=[_box_of()])
+        assert info["applied"], info
+        again = fit_table(depth, K, fixed, boxes=[_box_of()])
+        assert again["tilt_deg"] < 0.3 and abs(again["d"]) < 0.0015, (err, again)
+        o = localize(Box2D("cube", 0.9, _box_of()), img, depth, K, fixed, max_z=0.25, why=[])
+        assert o is not None and not o.flat
+        assert abs(o.top_z - 0.03) < 0.004, (err, o.top_z)  # the height above the table is right again
+
+
+def test_a_fit_too_far_off_is_not_used_and_says_why():
+    from robot_pick.perception.table import align_camera
+
+    depth, _ = render()
+    T, F, info = align_camera(depth, K, _tilted(0, 0, 0.2), {"table": {}}, boxes=[_box_of()])
+    assert not info["applied"] and "too far" in info["why"] and np.allclose(F, np.eye(4))
+    T, F, info = align_camera(depth, K, _tilted(4, 0, 0.01), {"table": {"align": False}})
+    assert not info["applied"] and np.allclose(T, _tilted(4, 0, 0.01))
+    T, F, info = align_camera(np.full(depth.shape, np.nan), K, T_BC, {"table": {}})
+    assert not info["applied"] and "too little" in info["why"]
+
+
+def test_a_look_with_a_wrong_arm_model_still_measures_heights_from_the_table(tmp_path, monkeypatch, capsys):
+    """Scene.observe end to end: the camera pose 4 deg and 1.5 cm off (the 7v4's arm model / hand-eye);
+    the look finds the table in the depth, aligns to it, and the cube is stored 3 cm tall."""
+    from types import SimpleNamespace as NS
+
+    import robot_pick.app.scene as scene
+    from robot_pick import load_config
+    from robot_pick.memory.db import ObjectDB
+
+    monkeypatch.setattr(scene, "ROOT", tmp_path)
+    depth, img = render()
+    right = img.copy()
+    s = scene.Scene.__new__(scene.Scene)
+    s.cfg, s.arm, s.T_tool_cam = load_config(), None, np.eye(4)
+    s.camera_pose = lambda: (NS(tcp=TOOL, gripper=0.5), _tilted(4, -2, 0.015))
+    s.cam = NS(read=lambda: (img, right, 0.0))
+    s.depth = NS(compute=lambda a, b: (img, depth, K), last_right=right, rect=NS(baseline_m=BASELINE))
+    s.detector = NS(detect=lambda image, prompts: [Box2D("cube", 0.9, _box_of())] if image is img else [])
+    s.db, s.self_mask, s.mask_gripper, s.server, s.rerun, s.last_log = ObjectDB(":memory:"), None, None, None, False, None
+    r = s.observe(["cube"], settle_s=0)
+    assert r["table"]["applied"] and 3 < r["table"]["tilt_deg"] < 5.5, r["table"]
+    [(_, o)] = r["objects"]
+    assert abs(o.top_z - 0.03) < 0.004 and not o.flat
+    scene.print_observation(r)
+    assert "camera pose aligned to it" in capsys.readouterr().out

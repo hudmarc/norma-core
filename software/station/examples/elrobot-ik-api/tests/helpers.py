@@ -54,11 +54,11 @@ def make_bus_state(serial: str, motors) -> st3215_pb2.InferenceState.BusState:
 
 
 def make_elrobot_bus(serial: str, positions: list[int] | None = None, *, calibrated: bool = True,
-                     voltage_v: float = 12.0, status: int = 0) -> st3215_pb2.InferenceState.BusState:
+                     voltage_v: float = 12.0, status: int = 0, torque_off: tuple[int, ...] = ()) -> st3215_pb2.InferenceState.BusState:
     positions = positions or [2048] * 8
     motors = [
         make_motor_state(i + 1, positions[i], range_min=CAL_MIN if calibrated else 0, range_max=CAL_MAX if calibrated else 0,
-                         frozen=calibrated, voltage_v=voltage_v, status=status)
+                         frozen=calibrated, voltage_v=voltage_v, status=status, torque=i + 1 not in torque_off)
         for i in range(8)
     ]
     return make_bus_state(serial, motors)
@@ -238,3 +238,15 @@ def make_service(model, solver, frame, *, settings: Settings | None = None, **cl
     settings = settings or Settings(**FAST)
     client = FakeStationClient(frame, **client_kw)
     return ArmService(client, model, solver, MotorMapper(model.joint_limits), settings), client
+
+
+def mirroring_queue(source: str, *targets: str) -> dict[str, list[bytes]]:
+    """The station's mirroring state queue with `source` driving `targets` (FakeStationClient queues)."""
+    from elrobot_ik.station.proto import mirroring_pb2
+
+    env = mirroring_pb2.RxEnvelope()
+    m = env.state.mirroring.add()
+    m.source.id.unique_id = source
+    for t in targets:
+        m.targets.add().id.unique_id = t
+    return {"inference/mirroring": [env.SerializeToString()]}

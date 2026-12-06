@@ -24,12 +24,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from robot_pick import ROOT
+from robot_pick import ROOT, calib_path
 from robot_pick.perception.hand_eye import BoardSpec, Detection, board_points, detect
 
 CALIB_DIR = ROOT / "calib"
-PAIRS_DIR = CALIB_DIR / "pairs"
-STEREO_FILE = CALIB_DIR / "stereo.npz"
+
+
+def pairs_dir() -> Path:  # the active robot's (config robots.<name>.calib_dir)
+    return calib_path("pairs")
+
+
+def stereo_file() -> Path:
+    return calib_path("stereo.npz")
+
 MIN_PAIR_CORNERS = 12  # corners both cameras see, per pair (and not all on one line)
 
 
@@ -97,6 +104,7 @@ def capture(cam, spec: BoardSpec, port: int = 8070, target: int = 25, still_px: 
     min_move of the width, size changed, or turned)."""
     from robot_pick.app.web import LatestImageServer
 
+    PAIRS_DIR = pairs_dir()
     PAIRS_DIR.mkdir(parents=True, exist_ok=True)
     saved = sorted(PAIRS_DIR.glob("*_L.png"))
     poses: list[np.ndarray] = []  # (cx, cy, size, angle) of saved views, left image, normalised
@@ -151,11 +159,12 @@ def capture(cam, spec: BoardSpec, port: int = 8070, target: int = 25, still_px: 
 
 # -- solve ---------------------------------------------------------------------------------------
 
-def solve(spec: BoardSpec, square_mm: float | None = None, rational: bool = False, pairs_dir: Path = PAIRS_DIR,
-          out: Path = STEREO_FILE) -> dict:
+def solve(spec: BoardSpec, square_mm: float | None = None, rational: bool = False, pairs_dir: Path | None = None,
+          out: Path | None = None) -> dict:
     """Calibrate from the pairs in pairs_dir, save out (.npz), return the numbers. square_mm overrides
     the board's (measure the print)."""
     square_mm = square_mm or spec.square_mm
+    pairs_dir, out = pairs_dir or globals()["pairs_dir"](), out or stereo_file()
     files = sorted(pairs_dir.glob("*_L.png"))
     objs, pl, pr, size = [], [], [], None
     for f in files:
@@ -221,17 +230,22 @@ class Rectifier:
     swapped: bool
     size: tuple[int, int]
     R1: np.ndarray  # rotation raw-left-camera -> rectified-left-camera
+    fingerprint: str = ""  # of the stereo.npz it came from (a depth correction belongs to one)
 
     @classmethod
-    def load(cls, path: Path = STEREO_FILE) -> "Rectifier":
+    def load(cls, path: Path | None = None) -> "Rectifier":
+        path = path or stereo_file()
         if not path.is_file():
-            raise FileNotFoundError(f"{path} missing: run calib-capture and calib-solve first")
+            raise FileNotFoundError(f"{path} missing: this robot's cameras are not calibrated yet; run calib-capture "
+                                    "and calib-solve (with --robot <name> for another robot)")
         z = np.load(path)
         size = tuple(int(v) for v in z["size"])
         m1 = cv2.initUndistortRectifyMap(z["K1"], z["D1"], z["R1"], z["P1"], size, cv2.CV_16SC2)
         m2 = cv2.initUndistortRectifyMap(z["K2"], z["D2"], z["R2"], z["P2"], size, cv2.CV_16SC2)
         baseline = float(-z["P2"][0, 3] / z["P2"][0, 0])
-        return cls((m1, m2), z["P1"], baseline, bool(z["swapped"]), size, z["R1"])
+        from robot_pick.perception.depth_correction import stereo_fingerprint
+
+        return cls((m1, m2), z["P1"], baseline, bool(z["swapped"]), size, z["R1"], stereo_fingerprint(path))
 
     @property
     def K(self) -> np.ndarray:

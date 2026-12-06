@@ -48,20 +48,21 @@ class Plan:
     raw: dict
 
 
-MIN_SUPPLY_V = 10.0  # the follower arm runs at 12 V; below this the servos brown out
+MIN_SUPPLY_V = 10.0  # default (config safety.min_supply_v): a 12 V follower; below this the servos brown out
 
 
-def health_problems(state: ArmState, *, expect_torque: bool) -> list[str]:
+def health_problems(state: ArmState, *, expect_torque: bool, min_supply_v: float = MIN_SUPPLY_V) -> list[str]:
     """What is wrong with the servos right now, in words (empty = healthy). expect_torque: the arm was
-    driven this session, so a motor without torque has switched itself off (overload, brownout)."""
+    driven this session, so a motor without torque has switched itself off (overload, brownout).
+    min_supply_v: below this the supply counts as sagging (12 V arm: 10; 7.4 V arm: 5.5, it dips to ~6.4 V while moving)."""
     out = []
     for m in state.motors or []:
         i = m.get("motor")
         if m.get("error"):
             out.append(f"motor {i}: {m['error']}")
         v = m.get("voltage_v")
-        if v is not None and 0 < v < MIN_SUPPLY_V:
-            out.append(f"motor {i}: supply {v:.1f} V (needs ~12 V: power supply sagging or off)")
+        if v is not None and 0 < v < min_supply_v:
+            out.append(f"motor {i}: supply {v:.1f} V (needs >= {min_supply_v:g} V: power supply sagging or off)")
         elif v is not None and v == 0:
             out.append(f"motor {i}: no supply voltage reading")
         if expect_torque and m.get("torque_enabled") is False:
@@ -99,7 +100,14 @@ class _Http:
         if a is None:
             raise RuntimeError(f"arm {self.arm_id} not on the station: {[x['id'] for x in arms]}")
         if not a["calibrated"]:
-            raise RuntimeError(f"arm {self.arm_id} is not calibrated (start the station from software/station/bin/station)")
+            bad = a.get("uncalibrated_motors")
+            if bad:
+                raise RuntimeError(
+                    f"arm {self.arm_id} is not calibrated: motor(s) {', '.join(map(str, bad))} have no saved range of "
+                    "at least 100 steps. Calibrate the bus again in the station UI (Auto Calibrate, or move every joint "
+                    "through its whole range by hand), check each motor goes 0-100 %, then Save")
+            raise RuntimeError(f"arm {self.arm_id} is not calibrated (start the station from software/station/bin/station, "
+                               "which holds the saved calibration, or calibrate it in the station UI)")
         p, r = a["pose"]["position"], a["pose"]["rpy"]
         return ArmState(np.array([j["angle_rad"] for j in a["joints"]]),
                         make_T(rot_rpy(r["roll"], r["pitch"], r["yaw"]), [p["x"], p["y"], p["z"]]),

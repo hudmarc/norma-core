@@ -44,9 +44,14 @@ def test_grasp_heights_and_opening():
     assert flat.z_grasp == CFG["min_tip_z_m"]  # half of 1.6 cm would put the tips at 0.8 cm
 
 
-def test_too_wide_or_too_flat_is_refused():
+def test_too_wide_is_refused_but_flat_and_sunken_are_planned():
+    """Small objects are never refused for their height (2026-12-06): a 4 mm coin, or an object whose
+    measured top is under the table, gets a grasp with the tips at the lowest safe height."""
     assert not plan_grasp(obj(length=0.08, width=0.06), REF, CFG).ok
-    assert not plan_grasp(obj(height=0.004), REF, CFG).ok
+    for o in (obj(height=0.004), obj(height=0.0, top=0.0), obj(height=0.003, top=-0.01)):
+        p = plan_grasp(o, REF, CFG)
+        assert p.ok, p.reason
+        assert p.z_grasp == CFG["min_tip_z_m"] and p.z_hover >= 0.01 + CFG["hover_m"] - 1e-9
 
 
 def test_holding():

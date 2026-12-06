@@ -121,6 +121,10 @@ message InferenceState {
         repeated MotorState motors = 10;
 
         AutoCalibrationState auto_calibration = 20;
+
+        // The role set for this arm on the station (SetBusRoleCommand), kept across restarts.
+        // BUS_ROLE_AUTO: none set, clients decide from the supply voltage (12 V follower, 5-7.4 V leader).
+        BusRole role = 21;
     }
 
     bytes last_inference_queue_ptr = 1;
@@ -140,9 +144,31 @@ message Command {
     ST3215SyncWriteCommand   sync_write            = 16;
     AutoCalibrateCommand     auto_calibrate        = 17;
     StopAutoCalibrateCommand stop_auto_calibrate   = 18;
+    SetBusRoleCommand        set_role              = 19;
 }
 
 // -- structs
+
+// Leader (the teleoperation handle) or follower (the arm that is driven). Clients take the
+// role from InferenceState.BusState.role; AUTO means they fall back to the supply voltage.
+enum BusRole {
+    BUS_ROLE_AUTO     = 0;
+    BUS_ROLE_LEADER   = 1;
+    BUS_ROLE_FOLLOWER = 2;
+}
+
+// Set (or with BUS_ROLE_AUTO clear) the role of the arm on target_bus_serial. Handled by the
+// station itself, not sent to the servos; stored in the st3215/roles queue.
+message SetBusRoleCommand {
+    BusRole role = 1;
+}
+
+// One entry of the st3215/roles queue: the latest entry per bus serial is that arm's role.
+message BusRoleRecord {
+    uint64  local_stamp_ns = 1;
+    string  bus_serial     = 2;
+    BusRole role           = 3;
+}
 
 message ResetCalibrationCommand {
     bool reset = 1;

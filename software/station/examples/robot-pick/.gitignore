@@ -3,7 +3,8 @@ __pycache__/
 .pytest_cache/
 *.rrd
 models/
-calib/pairs/
-calib/hand_eye_samples/
-calib/hand_eye_view.jpg
+calib/*/pairs/
+calib/*/hand_eye_samples/
+calib/*/hand_eye_view.jpg
 data/
+logs/

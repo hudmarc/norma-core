@@ -59,7 +59,7 @@ def test_fk_tcp_is_above_table_for_test_pose():
 def test_ok_move_executes_at_capped_speed():
     arm = FakeArm(q_goal=Q_READY + np.radians([10, 0, 0, 0, 0, 0, 0, 0]))
     r = safe(arm).move_to(down(0.16, 0, 0.06))
-    assert r["ok"] and arm.executed[0][1] == 300
+    assert r["ok"] and arm.executed[0][1] == 180  # speed_fraction 0.12 of 1500
     assert abs(r["check"].max_delta_deg - 10) < 1e-6 and r["check"].max_delta_joint == 1
 
 
@@ -160,6 +160,20 @@ def test_torque_off_before_the_first_move_is_not_a_fault():
     assert "supply 8.4 V" in health_problems(sagging, expect_torque=True)[0]
 
 
+def test_min_supply_voltage_is_configurable_for_a_7v4_arm():
+    from types import SimpleNamespace
+
+    from robot_pick.arm.driver import health_problems
+
+    arm = SimpleNamespace(motors=[{"motor": 1, "torque_enabled": True, "voltage_v": 7.5, "error": None}])
+    assert health_problems(arm, expect_torque=True, min_supply_v=6.5) == []
+    assert "supply 7.5 V" in health_problems(arm, expect_torque=True)[0]  # default: a 12 V arm
+    low = SimpleNamespace(motors=[{"motor": 1, "torque_enabled": True, "voltage_v": 6.1, "error": None}])
+    assert "needs >= 6.5 V" in health_problems(low, expect_torque=True, min_supply_v=6.5)[0]
+    cfg = {**CFG, "safety": {**CFG["safety"], "min_supply_v": 6.5}}
+    assert SafeArm(FakeArm(), MODEL, cfg, out=lambda *_: None, work_area=None).min_supply_v == 6.5
+
+
 def test_stop_holds_the_arm_and_refuses_every_move_until_cleared():
     arm = FakeArm(q_goal=Q_READY + np.radians([5, 0, 0, 0, 0, 0, 0, 0]))
     s = safe(arm)
@@ -252,3 +266,119 @@ def test_the_station_yaml_in_this_repo_sets_a_work_area_the_ready_pose_fits_in()
     assert wa is not None and wa.contains(MODEL.tcp(ready)[:3, 3])
     for name in ("home", "above_table", "view"):
         assert wa.contains(CFG["poses"][name][:3]), name
+
+
+# -- jaw clearance points and the recovery route -------------------------------------------------
+
+# The pose that blocked `home` on 2026-12-06: shoulder forward at its limit margin, elbow folded back,
+# tool 37.8 cm out and 9.6 cm up. Straight to the ready pose, joint 2 turns 121 deg and the tool swings
+# 42.5 cm out of the 40 cm sphere.
+Q_STUCK = np.radians([0, 91, 18, -99, 3, -38, 0, 0])
+Q_READY_POSE = np.radians(CFG["poses"]["ready"]["joints_deg"] + [0])
+SPHERE = WorkArea(0.40, (0.0, 0.0, 0.0), "t")
+
+
+class RouteArm(FakeArm):
+    """A fake arm whose IK returns the configuration it is seeded at (what move_to_joints asks for)."""
+
+    def __init__(self, q, real=False, **kw):
+        super().__init__(**kw)
+        self.q, self.simulated = np.asarray(q, float).copy(), not real
+
+        class Http:
+            def solve(self, T, gripper, q_start, seed=None):
+                return Plan(T, np.asarray(q_start, float).copy(), np.asarray(seed, float).copy(), gripper, True, "", {}), {}
+
+        self.http = Http()
+
+    def state(self):
+        s = super().state()
+        s.q = self.q.copy()
+        return s
+
+
+def test_jaw_clearance_is_measured_on_the_jaw_not_at_its_cad_origin():
+    """The jaw links' frames sit ~40 cm from the jaws: at Q_STUCK one is 8.7 cm *under* the table
+    while the real jaws are well above it, which blocked moves that never went near the table."""
+    frames, points = MODEL.fk_all(Q_STUCK), MODEL.body_points(Q_STUCK)
+    grip = frames["Gripper_Base_v1_1"][:3, 3]
+    for jaw in ("Gripper_Jaw_01_v1_1", "Gripper_Jaw_02_v1_1"):
+        assert np.linalg.norm(frames[jaw][:3, 3] - grip) > 0.3
+        assert np.linalg.norm(points[jaw] - grip) < 0.1
+    clearance, link = safe(FakeArm())._path_clearance(Q_STUCK, Q_STUCK, n=1)
+    assert clearance > 0.01, (clearance, link)
+
+
+def test_a_transit_waypoint_may_leave_the_box_but_not_go_under_the_table():
+    s = safe(FakeArm(), work_area=None)
+    out_of_box = Q_READY.copy()  # zero pose: tool ~39 cm out, past the box's 30 cm
+    assert any("workspace box" in p for p in s._joint_check(Q_READY, out_of_box).problems)
+    assert s._joint_check(Q_READY, out_of_box, transit=True).ok
+    under = Q_READY.copy()
+    under[1], under[2] = math.radians(30), math.radians(60)
+    assert any("above the table" in p for p in s._joint_check(Q_READY, under, transit=True).problems)
+
+
+def test_a_transit_waypoint_may_keep_a_joint_in_its_margin_but_not_push_it_further():
+    s = safe(FakeArm(), work_area=None)
+    assert any("joint 2" in p for p in s._joint_check(Q_STUCK, Q_STUCK).problems)
+    out_a_bit = Q_STUCK.copy()
+    out_a_bit[1] -= math.radians(2)
+    assert not any("joint 2" in p for p in s._joint_check(Q_STUCK, out_a_bit, transit=True).problems)
+    further = Q_STUCK.copy()
+    further[1] += math.radians(1)
+    assert any("joint 2" in p for p in s._joint_check(Q_STUCK, further, transit=True).problems)
+
+
+def test_a_recovery_route_gets_from_the_stuck_pose_to_ready():
+    s = safe(FakeArm(), work_area=SPHERE)
+    direct = s._joint_check(Q_STUCK, Q_READY_POSE)
+    assert not direct.ok and any("121 deg" in p for p in direct.problems)
+    route, problems = s.plan_route(Q_STUCK, Q_READY_POSE)
+    assert route is not None and problems == [] and 2 <= len(route) <= 4
+    assert np.allclose(route[-1], Q_READY_POSE)
+    prev = Q_STUCK
+    for k, q in enumerate(route):
+        c = s._joint_check(prev, q, transit=k < len(route) - 1)
+        assert c.ok, c.problems
+        assert c.max_work_area_m <= 0.40 + 1e-6
+        prev = q
+
+
+def test_an_easy_move_needs_no_route():
+    s = safe(FakeArm(), work_area=SPHERE)
+    q = Q_READY_POSE + np.radians([10, 0, 0, 0, 0, 0, 0, 0])
+    route, _ = s.plan_route(q, Q_READY_POSE)
+    assert len(route) == 1 and np.allclose(route[0], Q_READY_POSE)
+
+
+def test_the_real_arm_asks_once_and_runs_every_move_of_the_route():
+    arm = RouteArm(Q_STUCK, real=True)
+    asked = []
+    s = SafeArm(arm, MODEL, CFG, real=True, confirm=lambda q: asked.append(q) or "go", out=lambda *_: None,
+                work_area=SPHERE)
+    r = s.route_to_joints(Q_READY_POSE[:7], label="ready")
+    assert r["ok"] and r["route_moves"] >= 2 and len(asked) == 1
+    assert len(arm.executed) == r["route_moves"] and np.allclose(arm.q[:7], Q_READY_POSE[:7])
+    assert [p["label"] for p in s.paths][-1] == f"ready ({r['route_moves']}/{r['route_moves']})"
+
+
+def test_cancelling_the_route_moves_nothing():
+    arm = RouteArm(Q_STUCK, real=True)
+    s = SafeArm(arm, MODEL, CFG, real=True, confirm=lambda _: "no", out=lambda *_: None, work_area=SPHERE)
+    assert s.route_to_joints(Q_READY_POSE[:7], label="ready")["status"] == "cancelled" and arm.executed == []
+
+
+def test_a_blocked_move_goes_via_ready_with_recover():
+    near_ready = Q_READY_POSE + np.radians([10, 0, 0, 0, 0, 0, 0, 0])
+    arm = RouteArm(Q_STUCK, q_goal=near_ready)
+    s = safe(arm, work_area=SPHERE)
+    assert s.move_to(down(0.16, 0, 0.06), label="home")["status"] == "blocked" and arm.executed == []
+    r = s.move_to(down(0.16, 0, 0.06), label="home", recover=True)
+    assert r["ok"] and r["via_ready"] >= 2 and np.allclose(arm.q, near_ready)
+
+
+def test_recover_does_not_move_when_the_target_itself_is_out_of_bounds():
+    arm = RouteArm(Q_STUCK)
+    r = safe(arm, work_area=SPHERE).move_to(down(0.45, 0, 0.06), label="far", recover=True)
+    assert r["status"] == "blocked" and arm.executed == []

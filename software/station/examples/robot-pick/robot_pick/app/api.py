@@ -8,6 +8,9 @@
   GET  /motion/path   the current planned arm path (tool-point polyline + joint waypoints, BASE frame,
                       metres) and the last ones, with their status (planned, moving, reached, blocked...)
   GET  /work-area     the work-area sphere from the Station's station.yaml (centre, radius), or null
+  GET  /robots        the robot profiles (config.yaml robots:): active, arm connected and calibrated,
+                      which camera calibration files exist
+  POST /robot         {"name": "elrobot-7v4"}: switch to that robot (its arm, cameras, calibration, memory)
   GET  /tools         the tool list: names, descriptions, JSON input schemas
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
   POST /rerun         open the Rerun 3D viewer on this computer: point cloud, objects, live arm twin
@@ -21,7 +24,7 @@
   POST /chat/reset    start a new conversation
   POST /stop          hold the arm where it is, stop the chat, refuse every move until the next request
   GET  /objects       the object memory (same as find_objects with query "")
-  GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
+  GET  /frame.jpg     the last annotated camera frame of this run (both cameras, labels); 404 before the first look
   GET  /depth.jpg     the last depth map in colour (near red, far blue, no depth black)
   GET  /anaglyph.jpg  the last rectified pair overlaid: left in blue, right in red
 
@@ -45,11 +48,10 @@ from robot_pick.app.models import describe_models
 
 HELP = __doc__
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
-DATA = Path(__file__).resolve().parents[2] / "data"
-IMAGES = {  # path -> (RobotTools attribute with the latest file, file from an earlier run)
-    "/frame.jpg": ("last_frame", "observe_last.jpg"),
-    "/depth.jpg": ("last_depth", "depth_last.jpg"),
-    "/anaglyph.jpg": ("last_anaglyph", "anaglyph_last.jpg"),
+IMAGES = {  # path -> RobotTools attribute with this run's latest file. Pictures of an earlier run are never
+    "/frame.jpg": "last_frame",  # served: they looked current while every new look was failing.
+    "/depth.jpg": "last_depth",
+    "/anaglyph.jpg": "last_anaglyph",
 }
 
 
@@ -346,8 +348,11 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
                 wa = tools.work_area
                 self._json(200, {"ok": True, "work_area": wa.to_json() if wa else None,
                                  **({} if wa else {"note": "no work-area in station.yaml: only the workspace box applies"})})
+            elif path == "/robots":
+                self._json(200, tools.robots())
             elif path == "/status":
                 self._json(200, {"ok": True, "real": tools.real,
+                                 "robot": tools.cfg.get("robot"), "arm_id": tools.cfg["arm_api"]["arm_id"],
                                  "backend": tools.backend or tools.cfg["detect"]["backend"],
                                  "holding": tools.held["label"] if tools.held else None,
                                  "busy": gate.tool is not None, "running": gate.tool,
@@ -366,12 +371,11 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
                 with gate.request("objects"):
                     self._json(200, tools.call("find_objects", {"query": ""}))
             elif path in IMAGES:
-                attr, fallback = IMAGES[path]
-                f = getattr(tools, attr, None) or str(DATA / fallback)
-                if Path(f).exists():
+                f = getattr(tools, IMAGES[path], None)
+                if f and Path(f).exists():
                     self._send(200, Path(f).read_bytes(), "image/jpeg")
                 else:
-                    self._json(404, {"ok": False, "error": "no picture yet: POST /tools/refresh_view"})
+                    self._json(404, {"ok": False, "error": "no picture in this run yet: POST /tools/look"})
             else:
                 self._json(404, {"ok": False, "error": f"no {path}; see GET /"})
 
@@ -392,6 +396,31 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
                 print(f"\n[api] autolook {'on' if st['enabled'] else 'off'}"
                       + (f", every {st['interval_s']} s" if st["interval_s"] else ", as fast as it can" if st["enabled"] else ""))
                 self._json(200, {"ok": True, **st})
+                return
+            if path == "/robot":
+                try:
+                    n = int(self.headers.get("content-length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    name = body.get("name") if isinstance(body, dict) else None
+                except ValueError:
+                    name = None
+                if not isinstance(name, str) or not name:
+                    self._json(400, {"ok": False, "error": 'send {"name": "<robot>"}; GET /robots lists them'})
+                    return
+                if chat.running:
+                    self._json(409, {"ok": False, "error": "Claude is still working: Stop it first"})
+                    return
+                print(f"\n[api] switch robot -> {name}")
+                was = autolook.enabled
+                autolook.set(False)
+                with gate.request("robot"):
+                    result = tools.switch_robot(name, preload=getattr(httpd, "preload", True))
+                    if result.get("ok"):
+                        chat.reset()  # the conversation was about the other robot's table
+                print(f"[api] robot -> {result}")
+                if was and result.get("ok"):
+                    autolook.set(True, autolook.interval_s, autolook.look_for)
+                self._json(200 if result.get("ok") else 409, result)
                 return
             if path == "/model/load":
                 self._json(200, {"ok": True, **tools.load_models(wait=False)})
@@ -473,6 +502,10 @@ def cmd_serve(cfg: dict, args) -> int:
     terminal = Terminal()
     tools.confirm_fn = terminal.ask
     httpd = make_server(tools, args.port)
+    httpd.preload = not getattr(args, "no_preload", False)
+    if cfg.get("robots"):
+        print(f"robot {cfg['robot']}: arm {cfg['arm_api']['arm_id']}, calibration {cfg['calib_dir']} "
+              "(GET /robots, POST /robot switches)")
     if not getattr(args, "no_preload", False):
         tools.load_models(wait=False)  # cameras, depth net, detector: GET /model/progress shows how far
     if tools.auto:

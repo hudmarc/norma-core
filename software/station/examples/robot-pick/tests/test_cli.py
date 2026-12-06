@@ -22,7 +22,6 @@ def test_touch_test_refuses_without_real(capsys):
 def test_objects_on_an_empty_db(tmp_path, monkeypatch, capsys):
     from robot_pick.memory import db
 
-    monkeypatch.setattr(db, "DB_FILE", tmp_path / "o.db")
-    monkeypatch.setattr(db.ObjectDB.__init__, "__defaults__", (tmp_path / "o.db", 0.03, 2))
+    monkeypatch.setattr(db, "robot_data_path", lambda name: tmp_path / name)
     assert cli.main(["objects", "strawberry"]) == 0
     assert "no objects" in capsys.readouterr().out

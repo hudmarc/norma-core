@@ -23,10 +23,10 @@ from pathlib import Path
 
 import numpy as np
 
-from robot_pick import ROOT
+from robot_pick import robot_data_path
 from robot_pick.perception.detect import split_query
 
-DB_FILE = ROOT / "data" / "objects.db"
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS objects (
@@ -64,7 +64,8 @@ COLUMNS = ["id", "label", "caption", "colour", "x", "y", "z", "top_z", "obb", "m
 
 
 class ObjectDB:
-    def __init__(self, path: Path | str = DB_FILE, assoc_m: float = 0.03, gone_after: int = 2):
+    def __init__(self, path: Path | str | None = None, assoc_m: float = 0.03, gone_after: int = 2):
+        path = path or robot_data_path("objects.db")  # each robot remembers its own table
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # the API server calls from worker threads, one at a time (it holds a lock): share the connection

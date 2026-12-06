@@ -31,10 +31,11 @@ from tests.helpers import (
     make_service,
     vp8_camera_queues,
     vp8_packets,
+    mirroring_queue,
 )
 
 TORQUE, ACCEL, GOAL_SPEED, GOAL, TORQUE_LIMIT = 0x28, 0x29, 0x2E, 0x2A, 0x30
-DRIVE_ADDRESSES = [TORQUE, GOAL_SPEED, ACCEL, GOAL]
+DRIVE_ADDRESSES = [TORQUE, GOAL_SPEED, ACCEL, TORQUE_LIMIT, GOAL]
 
 
 def DOWN(x, y, z, rot_deg=0.0):
@@ -96,7 +97,7 @@ async def test_list_arms_reports_role_torque_joints_and_pose(model, solver):
     assert [(a["id"], a["role"]) for a in arms] == [("F1", "follower"), ("L1", "leader")]
 
     arm = arms[0]
-    assert set(arm) == {"id", "role", "calibrated", "torque_enabled", "pose", "gripper", "joints"}
+    assert set(arm) == {"id", "role", "role_source", "calibrated", "uncalibrated_motors", "torque_enabled", "pose", "gripper", "joints"}
     assert arm["calibrated"] is True and arm["torque_enabled"] is True
     assert [j["motor"] for j in arm["joints"]] == [1, 2, 3, 4, 5, 6, 7, 8]
     centers = [(l.lower + l.upper) / 2 for l in model.joint_limits]
@@ -110,7 +111,8 @@ async def test_list_arms_reports_role_torque_joints_and_pose(model, solver):
 async def test_uncalibrated_arm_is_listed_without_a_pose(model, solver):
     svc, _ = make_service(model, solver, make_frame(make_elrobot_bus("F1"), make_elrobot_bus("U1", calibrated=False)))
     arm = (await svc.list_arms())[1]
-    assert arm["id"] == "U1" and arm["calibrated"] is False
+    assert arm["id"] == "U1" and arm["calibrated"] is False and arm["uncalibrated_motors"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert (await svc.list_arms())[0]["uncalibrated_motors"] == []
     assert arm["pose"] is None and arm["gripper"] is None
     assert all(j["angle_rad"] is None and j["steps"] == 2048 for j in arm["joints"])
 
@@ -176,6 +178,19 @@ async def test_execute_without_gripper_leaves_motor_8_alone(model, solver):
     assert 8 in goal_steps(goal_writes(client))
 
 
+async def test_execute_switches_on_a_limp_gripper_where_it_is(model, solver):
+    """After Auto Calibrate every motor is limp. A move without a gripper goal still switches the
+    gripper on, at its present position, so the whole arm holds torque afterwards."""
+    limp = calibrated_frame(positions=[2048] * 7 + [2120], torque_off=(8,))
+    svc, client = make_service(model, solver, limp)
+    client.arrive_at_goals()
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True)
+    assert out.motion.status == "reached"
+    torque_on = [c for c in client.st3215_commands if c.sync_write.address == 0x28]
+    assert torque_on and 8 in {m.motor_id for m in torque_on[0].sync_write.motors}
+    assert goal_steps(goal_writes(client)[:1])[8] == 2120
+
+
 async def test_move_to_unreachable_is_422(model, solver):
     svc, _ = make_service(model, solver, calibrated_frame())
     with pytest.raises(ServiceError) as e:
@@ -220,8 +235,26 @@ async def test_execute_refuses_station_reported_motor_error(model, solver):
     assert "no response" in e.value.extra["details"][3]
 
 
-async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model, solver):
-    svc, client = make_service(model, solver, calibrated_frame())
+@pytest.fixture
+def quick_release(monkeypatch):
+    import elrobot_ik.service as service
+
+    monkeypatch.setattr(service, "MIRROR_RELEASE_WAIT_S", 0.05)
+
+
+async def test_execute_without_mirroring_sends_no_mirroring_stop(model, solver):
+    """The station's mirroring stop switches every motor of the arm off, mirrored or not: an arm no
+    leader drives must not get one (it left the gripper limp after every move)."""
+    svc, client = make_service(model, solver, calibrated_frame(), queues=mirroring_queue("L1", "OTHER"))
+    client.arrive_at_goals()
+    await point(svc, 0.21, 0.05, 0.05, execute=True)
+    await svc.hold("F1")
+    await svc.set_torque("F1", True)
+    assert 1 not in client.driver_types
+
+
+async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model, solver, quick_release):
+    svc, client = make_service(model, solver, calibrated_frame(), queues=mirroring_queue("L1", "F1"))
     client.arrive_at_goals()
     out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=800, accel=40)
     assert out.executed and out.motion.status == "reached"
@@ -229,10 +262,15 @@ async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model,
     stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
     assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
     assert addresses(client) == DRIVE_ADDRESSES
-    torque, speed, accel, goal = client.st3215_commands
+    torque, speed, accel, limit, goal = client.st3215_commands
     assert all(m.value == b"\x01" for m in torque.sync_write.motors)
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 800
-    assert accel.sync_write.motors[0].value == bytes([40])
+    # full strength for the arm: the Station leaves 500 (50 %) after a calibration Save
+    assert {int.from_bytes(m.value, "little") for m in limit.sync_write.motors} == {1000}
+    assert {m.motor_id for m in limit.sync_write.motors} == set(range(1, 8))
+    # the motor with the longest way gets the requested speed and accel, the others their share of it
+    assert max(int.from_bytes(m.value, "little") for m in speed.sync_write.motors) == 800
+    assert max(m.value[0] for m in accel.sync_write.motors) == 40
+    assert min(int.from_bytes(m.value, "little") for m in speed.sync_write.motors) >= 1
     assert list(goal_steps([goal]).values()) == out.motor_steps[:7]  # gripper omitted: motor 8 is not written
 
 
@@ -251,8 +289,8 @@ async def test_speed_and_accel_are_clamped(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
     await point(svc, 0.21, 0.05, 0.05, execute=True, speed=5, accel=999)
     _, speed, accel, *_ = client.st3215_commands
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 100
-    assert accel.sync_write.motors[0].value == bytes([100])
+    assert max(int.from_bytes(m.value, "little") for m in speed.sync_write.motors) == 100
+    assert max(m.value[0] for m in accel.sync_write.motors) == 100
 
 
 async def test_move_to_full_pose(model, solver):
@@ -261,8 +299,8 @@ async def test_move_to_full_pose(model, solver):
     assert out.tcp_pose[:3, 3] == pytest.approx([0.18, 0.0, 0.06], abs=0.003)
 
 
-async def test_set_torque(model, solver):
-    svc, client = make_service(model, solver, calibrated_frame())
+async def test_set_torque(model, solver, quick_release):
+    svc, client = make_service(model, solver, calibrated_frame(), queues=mirroring_queue("L1", "F1"))
     res = await svc.set_torque("F1", False)
     assert res == {"id": "F1", "torque_enabled": False}
     assert addresses(client) == [TORQUE]
@@ -273,12 +311,13 @@ async def test_set_torque(model, solver):
     assert client.driver_types == [1, 0]  # holding the arm first releases it from leader mirroring
 
 
-async def test_hold_writes_present_positions_as_goals(model, solver):
-    svc, client = make_service(model, solver, calibrated_frame())
+async def test_hold_writes_present_positions_as_goals(model, solver, quick_release):
+    svc, client = make_service(model, solver, calibrated_frame(), queues=mirroring_queue("L1", "F1"))
     present = find_arm(client.buses(), "F1").steps()
     res = await svc.hold("F1")
     assert res["id"] == "F1" and res["held"] is True
-    assert addresses(client) == [GOAL]  # goals only: no torque, speed or accel writes
+    # goals, then torque back on for the motors that had it (the station's mirroring stop switched it off)
+    assert addresses(client) == [GOAL, TORQUE]
     written = {m.motor_id: int.from_bytes(m.value, "little") for m in client.st3215_commands[0].sync_write.motors}
     assert sorted(written) == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [written[i] for i in range(1, 9)] == res["goal_steps"] == present
@@ -650,3 +689,12 @@ async def test_camera_calls_need_the_station(model, solver):
     with pytest.raises(ServiceError) as e:
         await svc.list_cameras()
     assert e.value.status == 503
+
+
+def test_nudge_limit_scales_with_supply_voltage():
+    from elrobot_ik.service import nudge_limit_steps
+
+    assert nudge_limit_steps(60, 12.1) == 60  # 12 V arm: as measured
+    assert nudge_limit_steps(60, 7.4) == 97  # 7.4 V servos sag ~1.6x as far
+    assert nudge_limit_steps(60, 5.0) == 120  # capped at twice
+    assert nudge_limit_steps(60, 0.0) == 60  # no reading: unscaled

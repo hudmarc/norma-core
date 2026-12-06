@@ -44,6 +44,47 @@ interface Status {
   auto?: boolean;
   chat_running?: boolean;
   stopped?: boolean;
+  robot?: string | null;
+  arm_id?: string;
+}
+/** GET /robots: the robot profiles of config.yaml (each with its own arm, cameras and calibration). */
+interface RobotProfile {
+  name: string;
+  description: string;
+  arm_id: string;
+  active: boolean;
+  connected: boolean;
+  /** leader / follower: set per arm on the Station page (arm_role_source "station"), else from the supply voltage */
+  arm_role?: 'leader' | 'follower' | null;
+  arm_role_source?: 'station' | 'voltage' | null;
+  arm_calibrated: boolean | null;
+  uncalibrated_motors: number[] | null;
+  calib_dir: string;
+  calibration: { stereo: boolean; hand_eye: boolean; self_mask: boolean };
+}
+interface RobotsInfo {
+  ok: boolean;
+  active: string | null;
+  arm_api_answering: boolean;
+  robots: RobotProfile[];
+}
+
+/** What the active robot still needs before looks and picks work, as lines for the banner. */
+export function robotProblems(r: RobotProfile, armApiAnswering: boolean): string[] {
+  const out: string[] = [];
+  const flag = ` --robot ${r.name}`;
+  if (!armApiAnswering) out.push('The arm API (port 8020) is not answering.');
+  else if (!r.connected) out.push(`Its arm ${r.arm_id} is not on the station: plug in its USB cable and power.`);
+  else if (r.arm_role === 'leader') {
+    out.push(`Its arm ${r.arm_id} is set as a leader${r.arm_role_source === 'voltage' ? ' (guessed from its supply voltage)' : ''}: on the Station page, set its Role to Follower.`);
+  } else if (r.arm_calibrated === false) {
+    const motors = r.uncalibrated_motors?.length ? `motor ${r.uncalibrated_motors.join(', ')}` : 'some motors';
+    out.push(`Its arm is not calibrated (${motors}): in the station UI, calibrate the bus again and check every motor goes 0-100 %, then Save.`);
+  }
+  if (!r.calibration.stereo) out.push(`No stereo camera calibration: uv run robot-pick calib-capture --fresh${flag}, then calib-solve${flag}.`);
+  if (!r.calibration.hand_eye) out.push(`No camera-on-gripper calibration: uv run robot-pick hand-eye-capture --real --fresh${flag}, then hand-eye-solve${flag}.`);
+  if (!r.calibration.self_mask) out.push(`No gripper self mask: over a clear table, uv run robot-pick self-mask${flag}.`);
+  return out;
 }
 interface ChatEvent {
   kind: 'user' | 'claude' | 'tool' | 'reply' | 'error';
@@ -77,6 +118,7 @@ const TOOL_LABELS: Record<string, string> = {
   describe_scene: 'Recall the scene',
   find_objects: 'Find objects',
   refresh_view: 'Look',
+  look: 'Look from here',
   plan_grasp: 'Plan a grasp',
   execute: 'Pick',
   put_down: 'Put down',
@@ -195,6 +237,8 @@ function RobotPickPage() {
   const [apiDraft, setApiDraft] = useState(apiUrl);
   const [tools, setTools] = useState<ToolSpec[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
+  const [robots, setRobots] = useState<RobotsInfo | null>(null);
+  const [switching, setSwitching] = useState<string | null>(null);
   const [connError, setConnError] = useState<string | null>(null);
   const [objects, setObjects] = useState<RobotObject[]>([]);
   const [forms, setForms] = useState<Record<string, Record<string, string>>>({});
@@ -224,6 +268,11 @@ function RobotPickPage() {
       setTools(t);
       setStatus(s);
       setConnError(null);
+      // older servers have no /robots: then there is no robot picker
+      fetch(`${apiUrl}/robots`)
+        .then((r) => (r.ok ? (r.json() as Promise<RobotsInfo>) : null))
+        .then((r) => setRobots(r?.robots?.length ? r : null))
+        .catch(() => setRobots(null));
       if (!s.busy) {
         const o = (await fetch(`${apiUrl}/objects`).then((r) => r.json())) as { objects?: RobotObject[] };
         setObjects(o.objects ?? []);
@@ -374,6 +423,29 @@ function RobotPickPage() {
   );
 
   // Non-tool actions of the API: /rerun (viewer on the host computer) and /reset (forget everything).
+  const switchRobot = useCallback(
+    async (name: string) => {
+      setSwitching(name);
+      let result: ToolResult;
+      try {
+        const r = await fetch(`${apiUrl}/robot`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        result = (await r.json()) as ToolResult;
+      } catch (e) {
+        result = { ok: false, error: `request failed: ${String(e)}` };
+      }
+      setLog((l) => [{ id: Date.now(), tool: 'switch robot', args: { name }, result, ms: 0, at: new Date().toLocaleTimeString() }, ...l].slice(0, 50));
+      setLastPlan(null);
+      setSwitching(null);
+      setFrameTick((t) => t + 1);
+      void refresh();
+    },
+    [apiUrl, refresh],
+  );
+
   const postAction = useCallback(
     async (path: '/rerun' | '/reset', label: string) => {
       setPending(label);
@@ -484,15 +556,28 @@ function RobotPickPage() {
                 AUTO: MOVES WITHOUT ASKING
               </span>
             )}
+            {robots && (
+              <label className="flex items-center gap-1 text-text-secondary" title="each robot has its own arm, cameras and calibration (config.yaml robots:)">
+                robot
+                <select
+                  value={robots.active ?? ''}
+                  disabled={busy || chatRunning || switching !== null || Boolean(status.holding)}
+                  onChange={(e) => void switchRobot(e.target.value)}
+                  className="rounded border border-border-default bg-surface-secondary px-1 py-0.5 text-xs text-text-primary disabled:opacity-50"
+                  aria-label="robot"
+                >
+                  {robots.robots.map((r) => (
+                    <option key={r.name} value={r.name}>
+                      {r.name} ({r.arm_id}){r.connected ? '' : ' - not connected'}
+                    </option>
+                  ))}
+                </select>
+                {switching && <Loader2 size={12} className="animate-spin" />}
+              </label>
+            )}
             <span className="text-text-secondary">detector {status.backend}</span>
             <span className="text-text-secondary">holding {status.holding ?? 'nothing'}</span>
           </>
-        )}
-        {busy && (
-          <span className="flex items-center gap-1 text-accent-warning">
-            <Terminal size={14} />
-            {pending ?? 'busy'} running…
-          </span>
         )}
         {busy && (
           <span className="flex items-center gap-1 text-accent-warning">
@@ -538,6 +623,24 @@ function RobotPickPage() {
           </div>
         </div>
       )}
+
+      {(() => {
+        const active = robots?.robots.find((r) => r.active);
+        const problems = active ? robotProblems(active, robots!.arm_api_answering) : [];
+        if (!active || !problems.length) return null;
+        return (
+          <div className="rounded-lg border border-accent-warning bg-accent-warning/10 px-4 py-2 text-xs text-text-secondary" role="status">
+            <div className="mb-1 font-semibold text-accent-warning">
+              {active.name}: not ready for looks and picks {active.description ? `(${active.description})` : ''}
+            </div>
+            <ul className="list-inside list-disc">
+              {problems.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </div>
+        );
+      })()}
 
       {status?.awaiting_go && (
         <div className="flex items-start gap-3 rounded-lg border-2 border-accent-warning bg-accent-warning/15 px-4 py-3" role="alert">
@@ -599,7 +702,8 @@ function RobotPickPage() {
               <button
                 type="button"
                 disabled={busy || !status}
-                onClick={() => void call('refresh_view', { look_for: [] })}
+                onClick={() => void call('look', { look_for: [] })}
+                title="look from wherever the arm is: it does not move, and pictures and depth work without the arm"
                 className="ml-auto flex items-center gap-1 rounded bg-accent-success-bg px-2 py-1 text-xs text-text-primary disabled:opacity-40"
               >
                 <Search size={12} /> Look again

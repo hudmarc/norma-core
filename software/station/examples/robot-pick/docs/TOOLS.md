@@ -12,7 +12,7 @@ takes coordinates: the code works out all positions and grasps.
 | `execute` | `plan_id` | Moves above the object, looks again close up, grasps across the narrow side, lifts and checks the grip. Returns `picked` true/false and the reason. The close look only corrects the position: its height and size are never used below the first look's, and it is ignored entirely when it has far fewer 3D points or a much smaller footprint (stereo depth is unreliable that close). The jaws open at least 40 mm, and the hover stays at least 4.5 cm above the table. |
 | `put_down` | none | Puts the held object back where it was picked, opens the jaws and lifts. |
 | `scan_workspace` | `look_for` | Visits viewpoints around the base (`config scan.angles_deg`, default ±40° in 20° steps), looks from each, then returns to the view pose. With simulated motion it looks once (the cameras did not move). A cancelled move stops the scan. |
-| `go_home` | none | Moves to the `home` pose (through the `ready` transit pose if the direct move is blocked). |
+| `go_home` | none | Moves to the `home` pose. If the direct move is blocked from an awkward pose, it first goes to the `ready` transit pose, along a recovery route of a few checked moves when needed. One `go` covers the whole route. |
 
 **Safety.** Motion is simulated (in the digital twin) unless the command has `--real`. With `--real`,
 every move still asks for `go` in the terminal running the tools, and an HTTP request waits until
@@ -55,7 +55,7 @@ the terminal; `--real --auto` runs them without asking (use the page's **STOP**)
 - `GET /tools` lists the tools with their JSON input schemas.
 - `POST /tools/<name>` runs a tool; the body is its JSON arguments.
 - `GET /objects` returns the object memory.
-- `GET /frame.jpg` returns the last labelled camera frame.
+- `GET /frame.jpg` returns the last labelled camera frame of this run (404 before the first look).
 - `POST /autolook` with `{"enabled": true, "interval_s": 1}` looks again and again from where the arm
   is; it never moves the arm. `interval_s` null (or left out) means as fast as it can: about one look
   every 4-6 s on the Intel Mac with YOLO-World, since stereo depth takes most of it. `{"enabled": false}`
@@ -72,6 +72,9 @@ the terminal; `--real --auto` runs them without asking (use the page's **STOP**)
   `POST /model/load` starts it on demand.
 - `GET /motion/path` returns the current planned arm path, with its status, and the recent ones. Each
   is the tool point's polyline and the joint waypoints, in the BASE frame.
+- `GET /robots` lists the robot profiles (`config.yaml robots:`, each with its own arm, cameras and
+  calibration folder) and which is active; `POST /robot {"name": ...}` switches. The page has a robot
+  picker in its header.
 - `GET /work-area` returns the work-area sphere, which is set in the Station's
   `bin/station/station.yaml` (`work-area.radius-m`). The safety layer refuses moves that leave it.
 - `POST /chat` with `{"message": "pick the red strawberry"}`: Claude (the agent below) runs the tools

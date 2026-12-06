@@ -7,15 +7,22 @@ import cv2
 import numpy as np
 
 from robot_pick.perception.depth import depth_from_disparity, make_model
+from robot_pick.perception.depth_correction import load_for
 from robot_pick.perception.stereo_calib import Rectifier
 
 
 class StereoDepth:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, correction: bool = True):
+        """correction: apply the robot's depth_correction.npz if it has one (perception/depth_correction.py);
+        depth-calib-capture measures without it."""
         d = cfg["depth"]
         self.rect = Rectifier.load()
         self.model = make_model(d)
+        self.correction, note = load_for(d, self.rect.fingerprint, self.rect.size) if correction else (None, None)
+        if note:
+            print(f"  note: {note}")
         self.timings: dict[str, float] = {}
+        self.last_raw_disp: np.ndarray | None = None
 
     def compute(self, raw_a: np.ndarray, raw_b: np.ndarray):
         """Raw frames in config order -> (rectified left BGR, depth m, K 3x3)."""
@@ -24,6 +31,9 @@ class StereoDepth:
         t1 = time.perf_counter()
         disp = self.model.disparity(L, R)
         t2 = time.perf_counter()
+        self.last_raw_disp = disp  # before the depth correction
+        if self.correction is not None:
+            disp = self.correction.apply(disp)
         depth = depth_from_disparity(disp, self.rect.K[0, 0], self.rect.baseline_m)
         self.timings = {"rectify_ms": (t1 - t0) * 1000, "model_ms": (t2 - t1) * 1000}
         self.last_right = R  # rectified right image: same K, camera at +baseline along x of the left one

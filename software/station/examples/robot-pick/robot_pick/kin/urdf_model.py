@@ -17,6 +17,7 @@ import numpy as np
 MOTOR_JOINTS = [f"rev_motor_0{i}" for i in range(1, 9)]
 ARM_JOINTS = MOTOR_JOINTS[:7]
 MIMIC = {"rev_motor_08_1": -0.0115, "rev_motor_08_2": 0.0115}  # jaw slide per gripper-gear radian
+OFF_PART_M = 0.10  # a link frame this far from the link's centre of mass is a CAD origin, not on the part
 BASE_YAW_AXIS_URDF_Y = 0.042489  # the arm API's world origin sits on the base yaw axis
 
 
@@ -84,6 +85,7 @@ class RobotModel:
     joints: dict[str, Joint]
     root: str
     visuals: list[Visual] = field(default_factory=list)
+    coms: dict[str, np.ndarray] = field(default_factory=dict)  # link -> centre of mass in the link frame (m)
 
     @classmethod
     def from_xml(cls, xml: str) -> "RobotModel":
@@ -99,14 +101,17 @@ class RobotModel:
                 float(lim.get("upper")) if lim is not None and lim.get("upper") else math.inf)
         children = {j.child for j in joints.values()}
         root = next(link.get("name") for link in r.findall("link") if link.get("name") not in children)
-        visuals = []
+        visuals, coms = [], {}
         for link in r.findall("link"):
+            com = link.find("inertial/origin")
+            if com is not None and com.get("xyz"):
+                coms[link.get("name")] = np.array([float(v) for v in com.get("xyz").split()])
             for v in link.findall("visual"):
                 m = v.find("geometry/mesh")
                 if m is not None:
                     sc = tuple(float(s) for s in m.get("scale", "1 1 1").split())
                     visuals.append(Visual(link.get("name"), m.get("filename").split("/")[-1], _origin(v), sc))
-        return cls(joints, root, visuals)
+        return cls(joints, root, visuals, coms)
 
     @classmethod
     def from_api(cls, base_url: str = "http://127.0.0.1:8020") -> "RobotModel":
@@ -144,6 +149,16 @@ class RobotModel:
                 raise ValueError(f"disconnected joints: {[j.name for j in rest]}")
             pending = rest
         return poses
+
+    def body_points(self, q8) -> dict[str, np.ndarray]:
+        """A point on each link (BASE, m): its frame origin, or its centre of mass where the frame lies off
+        the part. The jaws' frames are their CAD origins, ~40 cm away: the frame would put a jaw under
+        the table (or high above it) while the real jaw is at the gripper."""
+        out = {}
+        for link, T in self.fk_all(q8).items():
+            c = self.coms.get(link)
+            out[link] = T[:3, :3] @ c + T[:3, 3] if c is not None and np.linalg.norm(c) > OFF_PART_M else T[:3, 3]
+        return out
 
     def tcp(self, q8) -> np.ndarray:
         return self.fk_all(q8)["tcp"]

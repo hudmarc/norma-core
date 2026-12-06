@@ -53,7 +53,12 @@ class Scene:
         api = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1")
         self.arm = RealArm(api, cfg["arm_api"]["arm_id"])  # read-only here: state() for the camera pose
         step("hand_eye")
-        self.T_tool_cam = load_T_tool_cam()
+        # Without it a look still gives pictures, depth and 2D detections, just no 3D positions.
+        try:
+            self.T_tool_cam = load_T_tool_cam()
+        except FileNotFoundError as e:
+            self.T_tool_cam = None
+            print(f"WARNING: {e}\n  looks give pictures, depth and detections, but no object positions.")
         step("depth")
         self.depth = StereoDepth(cfg)
         print(f"detector: {cfg['detect']['backend']} (loading...)")
@@ -71,7 +76,9 @@ class Scene:
         step("self_mask")
         self.self_mask, self.mask_gripper = load_self_mask()
         if self.self_mask is None:
-            print("WARNING: no self mask (calib/self_mask.npz): the jaws may be taken for objects. Run self-mask.")
+            from robot_pick.perception.objects import self_mask_file
+
+            print(f"WARNING: no self mask ({self_mask_file()}): the jaws may be taken for objects. Run self-mask.")
         self.server = None
         if live:
             from robot_pick.app.web import LatestImageServer
@@ -93,22 +100,33 @@ class Scene:
         s = self.arm.state()
         return s, s.tcp @ self.T_tool_cam
 
+    def try_camera_pose(self):
+        """(arm state, camera pose in BASE, None) or (None, None, why not). A look never needs the arm: without a
+        pose it still gives pictures, depth and 2D detections, only no 3D positions."""
+        if self.T_tool_cam is None:
+            return None, None, "no camera-on-gripper calibration for this robot (hand-eye-capture, hand-eye-solve)"
+        try:
+            s, T = self.camera_pose()
+            return s, T, None
+        except Exception as e:  # arm API away, arm unplugged or not calibrated
+            return None, None, f"arm pose unavailable ({type(e).__name__}: {e})"
+
     def observe(self, prompts: list[str], *, settle_s: float = 0.3) -> dict:
         import cv2
 
         from dataclasses import replace
 
         from robot_pick.perception.detect import canonical_label, nms
-        from robot_pick.perception.objects import (annotate, draw_reach, localize, merge_views, should_be_visible,
+        from robot_pick.perception.objects import (annotate, localize, merge_views, should_be_visible,
                                                    table_footprint)
 
         time.sleep(settle_s)
         for _ in range(3):  # drop frames buffered while the arm was moving
             self.cam.read()
-        s0, T_bc = self.camera_pose()
+        s0, T_bc, no_pose = self.try_camera_pose()
         a, b, _ = self.cam.read()
-        s1, _ = self.camera_pose()
-        moved = np.linalg.norm(s1.tcp[:3, 3] - s0.tcp[:3, 3])
+        s1 = self.try_camera_pose()[0] if s0 is not None else None
+        moved = float(np.linalg.norm(s1.tcp[:3, 3] - s0.tcp[:3, 3])) if s0 is not None and s1 is not None else 0.0
         t0 = time.perf_counter()
         L, depth, K = self.depth.compute(a, b)
         R = self.depth.last_right
@@ -135,27 +153,34 @@ class Scene:
                     dets.append((cam, d))
             near[cam] = sorted(near[cam], key=lambda dw: -dw[0].score)[:5]
         t2 = time.perf_counter()
-        max_z = s0.tcp[2, 3] - 0.01  # below the jaw tips: the jaws hang into the view
-        if self.self_mask is not None and abs(s0.gripper - self.mask_gripper) > 0.15:
-            print(f"  note: gripper at {s0.gripper:.2f}, the self mask was made at {self.mask_gripper:.2f}: "
-                  "the jaws may be outside the mask")
-        located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask, camera=cam,
-                            baseline_m=self.depth.rect.baseline_m) for cam, d in dets]
-        idx = [i for i, o in enumerate(located) if o is not None]
-        prefer = list(dict.fromkeys(canonical_label(p) for p in prompts))
-        merged, where = merge_views([located[i] for i in idx], prefer=prefer)
-        ids = self.db.record(merged, should_see=lambda p: should_be_visible(p, T_bc, K, depth), camera=T_bc)
         det_obj = [None] * len(dets)  # per detection: (db id, merged object) or None
-        for k, i in enumerate(idx):
-            det_obj[i] = (ids[where[k]], merged[where[k]])
-        pairs = list(zip(ids, merged))
+        pairs = []
+        why: list[list[str]] = [[] for _ in dets]  # per detection: why no object came out of it
+        table_info = None
+        if T_bc is not None:  # put the table the depth sees at z = 0, level (perception/table.py)
+            from robot_pick.perception.table import align_camera
+
+            T_bc, T_fix, table_info = align_camera(depth, K, T_bc, self.cfg, ignore=self.self_mask,
+                                                   boxes=[d.box for c, d in dets if c == "L"])
+        if T_bc is not None:  # 3D positions and the object memory need to know where the camera is
+            max_z = jaw_cap(self.cfg, (T_fix @ s0.tcp)[2, 3])
+            if self.self_mask is not None and abs(s0.gripper - self.mask_gripper) > 0.15:
+                print(f"  note: gripper at {s0.gripper:.2f}, the self mask was made at {self.mask_gripper:.2f}: "
+                      "the jaws may be outside the mask")
+            located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask, camera=cam,
+                                baseline_m=self.depth.rect.baseline_m, why=w) for (cam, d), w in zip(dets, why)]
+            idx = [i for i, o in enumerate(located) if o is not None]
+            prefer = list(dict.fromkeys(canonical_label(p) for p in prompts))
+            merged, where = merge_views([located[i] for i in idx], prefer=prefer)
+            ids = self.db.record(merged, should_see=lambda p: should_be_visible(p, T_bc, K, depth), camera=T_bc)
+            for k, i in enumerate(idx):
+                det_obj[i] = (ids[where[k]], merged[where[k]])
+            pairs = list(zip(ids, merged))
         views = []
         for cam in ("L", "R"):
             sel = [i for i, (c, _) in enumerate(dets) if c == cam]
             img = annotate(images[cam], [dets[i][1] for i in sel], [det_obj[i] or (None, None) for i in sel],
                            near=near[cam])
-            if cam == "L":
-                draw_reach(img, T_bc, K, *self.cfg["touch"]["reach_r_m"])
             cv2.putText(img, "LEFT" if cam == "L" else "RIGHT" + ("" if "R" in cams else " (not searched)"),
                         (30, img.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (255, 255, 255), 5)
             views.append(cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
@@ -163,7 +188,8 @@ class Scene:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         lines = [f"{time.strftime('%H:%M:%S')}  {self.cfg['detect']['backend']}  min score {min_score:.2f}  "
                  f"prompts: {', '.join(prompts)}",
-                 "green = object stored   red = detected, no 3D object there   grey = near miss (reason)"]
+                 "green = object stored   red = detected, no 3D object there   grey = near miss (reason)"
+                 if T_bc is not None else f"no object positions: {no_pose}"]
         scale = both.shape[1] / 1920
         bar = np.zeros((int(70 * scale) + 10, both.shape[1], 3), np.uint8)
         for k, line in enumerate(lines):
@@ -184,14 +210,17 @@ class Scene:
         cv2.imwrite(str(stereo_img), cv2.resize(anaglyph(L, R), None, **half))
         if self.server:
             self.server.update(both)
-        self.last_log = (L, depth, K, T_bc, pairs)  # for a Rerun viewer opened later
-        if self.rerun:
+        self.last_log = (L, depth, K, T_bc, pairs) if T_bc is not None else self.last_log  # for a Rerun viewer opened later
+        if self.rerun and T_bc is not None:
             self._log_rerun(L, depth, K, T_bc, pairs)
-        return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc, "tool": s0.tcp,
+        return {"image": L, "right": R, "depth": depth, "K": K, "T_base_cam": T_bc,
+                "tool": s0.tcp if s0 is not None else None, "no_pose": no_pose,
                 "detections": [(cam, d, o) for (cam, d), o in zip(dets, det_obj)], "cameras": cams,
+                "why_not_stored": [w[0] if w else "" for w in why], "table": table_info,
                 "near": near, "min_score": min_score, "frame": frame, "depth_image": depth_img,
                 "anaglyph_image": stereo_img,
-                "objects": pairs, "footprint": table_footprint(T_bc, K, depth.shape), "moved_m": moved,
+                "objects": pairs, "moved_m": moved,
+                "footprint": table_footprint(T_bc, K, depth.shape) if T_bc is not None else None,
                 "ms": {"depth": (t1 - t0) * 1000, "detect": (t2 - t1) * 1000, **{f"detect_{c}": v for c, v in det_ms.items()}}}
 
     def _log_rerun(self, L, depth, K, T_bc, pairs) -> None:
@@ -216,10 +245,21 @@ class Scene:
 
 
 def print_observation(r: dict) -> None:
-    fp = r["footprint"] * 100
     per_cam = ", ".join(f"{c} {r['ms'][f'detect_{c}']:.0f}" for c in r["cameras"])
-    print(f"camera sees the table between ({', '.join(f'({x:.0f}, {y:.0f})' for x, y in fp)}) cm   "
-          f"depth {r['ms']['depth']:.0f} ms, detect {r['ms']['detect']:.0f} ms ({per_cam})")
+    timing = f"depth {r['ms']['depth']:.0f} ms, detect {r['ms']['detect']:.0f} ms ({per_cam})"
+    if r.get("footprint") is not None:
+        fp = r["footprint"] * 100
+        print(f"camera sees the table between ({', '.join(f'({x:.0f}, {y:.0f})' for x, y in fp)}) cm   {timing}")
+    else:
+        print(f"{timing}\n  no object positions this look: {r.get('no_pose')}")
+    t = r.get("table")
+    if t:
+        if t.get("applied"):
+            print(f"  table: found in the depth {t['tilt_deg']:.1f} deg tilted and {t['height_cm']:+.1f} cm off z = 0 "
+                  f"({t['inlier_frac'] * 100:.0f} % of the view): camera pose aligned to it")
+        else:
+            print(f"  table: not aligned ({t['why']})" + (f"; it looked {t['tilt_deg']:.1f} deg tilted, "
+                                                          f"{t['height_cm']:+.1f} cm off" if "tilt_deg" in t else ""))
     if r["moved_m"] > 0.002:
         print(f"  WARNING: the arm moved {r['moved_m'] * 1000:.0f} mm during the capture")
     n = {c: sum(1 for cam, _, _ in r["detections"] if cam == c) for c in r["cameras"]}
@@ -234,10 +274,11 @@ def print_observation(r: dict) -> None:
                                                    f"{d.score:.2f} ({why})" for d, why, c in best))
         else:
             print("  the detector returned nothing at all for these prompts")
-    for cam, d, o in r["detections"]:
+    whys = r.get("why_not_stored") or [""] * len(r["detections"])
+    for (cam, d, o), why in zip(r["detections"], whys):
         if o is None:
             print(f"  ({'left' if cam == 'L' else 'right'}) {d.label} {d.score:.2f} box {[int(v) for v in d.box]}: "
-                  "no 3D points above the table (flat, on the jaws, or no depth there), not stored")
+                  f"not stored: {why or 'no 3D points above the table'}")
     print(f"  frame: {r['frame']}")
 
 
@@ -256,11 +297,30 @@ def _safe(cfg: dict, real: bool):
     return SafeArm(arm, model, cfg, real=real)
 
 
+JAW_CAP_MIN_Z = 0.03  # a jaw-tip height cap below this leaves no room for any object: the arm model is off
+NO_CAP_Z = 0.25  # localize's own ceiling
+
+
+def jaw_cap(cfg: dict, tool_z: float) -> float:
+    """Highest BASE z an object point may have: 1 cm below the jaw tips (the jaws hang into the view; the
+    self mask is the first line against them), unless config detect.cap_below_jaws is false, or the arm
+    model puts the jaw tips under JAW_CAP_MIN_Z, where the cap would throw away every object (seen on
+    elrobot-7v4: the model said -0.6 cm with the jaws well above the table)."""
+    if not cfg.get("detect", {}).get("cap_below_jaws", True):
+        return NO_CAP_Z
+    cap = tool_z - 0.01
+    if cap < JAW_CAP_MIN_Z:
+        print(f"  note: the arm model puts the jaw tips at z {tool_z * 100:.1f} cm, too low to be right: no height cap "
+              "below the jaws this look (is the arm model or the hand-eye calibration off?)")
+        return NO_CAP_Z
+    return cap
+
+
 def go_view(cfg: dict, safe) -> dict:
     from robot_pick.arm.driver import down
 
     x, y, z, yaw = cfg["poses"]["view"]
-    return safe.move_to(down(x, y, z, yaw), label="view")
+    return safe.move_to(down(x, y, z, yaw), label="view", recover=True)  # via the ready pose when blocked
 
 
 def hover_over(cfg: dict, safe, xyz_top: np.ndarray, clearance: float = 0.02) -> dict:
@@ -330,7 +390,7 @@ def cmd_self_mask(cfg: dict, args) -> int:
     from robot_pick.arm.driver import RealArm
     from robot_pick.perception.camera import StereoCamera
     from robot_pick.perception.hand_eye import load_T_tool_cam
-    from robot_pick.perception.objects import SELF_MASK_FILE, build_self_mask, save_self_mask
+    from robot_pick.perception.objects import build_self_mask, save_self_mask, self_mask_file
     from robot_pick.perception.stereo_depth import StereoDepth
 
     arm = RealArm(cfg["arm_api"]["url"].replace("localhost", "127.0.0.1"), cfg["arm_api"]["arm_id"])
@@ -358,7 +418,7 @@ def cmd_self_mask(cfg: dict, args) -> int:
     out = ROOT / "data" / "self_mask_view.jpg"
     out.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out), view)
-    print(f"masked {100 * mask.mean():.0f} % of the image; saved {SELF_MASK_FILE}; red overlay: {out}")
+    print(f"masked {100 * mask.mean():.0f} % of the image; saved {self_mask_file()}; red overlay: {out}")
     return 0
 
 
@@ -426,11 +486,6 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
     if o1 is None:
         return {"ok": False, "reason": f"no {query!r} located (see the live view)"}
     print(f"first sighting #{oid}: {o1.describe()}")
-    lo, hi = cfg["touch"]["reach_r_m"]
-    rad = math.hypot(o1.centroid[0], o1.centroid[1])
-    if not lo <= rad <= hi:
-        return {"ok": False, "first": o1, "reason": f"{rad * 100:.1f} cm from the base axis, outside the reachable "
-                f"band {lo * 100:.0f}-{hi * 100:.0f} cm (light blue arcs in the live view)"}
     yaw = yaw_for(o1) if yaw_for else _yaw(cfg)
     return approach_and_refine(cfg, safe, scene, query, o1, yaw=yaw, real=real)
 
@@ -488,9 +543,7 @@ def cmd_touch_test(cfg: dict, args) -> int:
                 if not go_view(cfg, safe).get("ok"):
                     print("could not reach the view pose; stopping")
                     break
-                lo, hi = cfg["touch"]["reach_r_m"]
-                print(f"put it {lo * 100:.0f}-{hi * 100:.0f} cm from the base's rotation axis, in front "
-                      f"(between the light blue arcs in the live view http://localhost:{LIVE_PORT})")
+                print(f"put it on the table in front of the arm (live view http://localhost:{LIVE_PORT})")
                 if input(f"Place the {args.prompt} at a new spot, hands clear, then Enter (q quits): ").strip() == "q":
                     break
                 fr = find_and_refine(cfg, safe, scene, args.prompt, real=True)

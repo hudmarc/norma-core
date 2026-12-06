@@ -16,6 +16,7 @@ import BusWebGLRenderer from '@/st3215/BusWebGLRenderer';
 import CameraHudControls, { type CameraLayoutMode } from '@/usbvideo/CameraHudControls';
 import MotorDataTable from '@/st3215/MotorDataTable';
 import { ADDR_GOAL_POSITION, getMotorPosition } from '@/st3215/motor-parser';
+import { getBusVoltage, resolveBusRole } from '@/st3215/bus-role';
 
 interface LatencyReading {
   timestamp: number;
@@ -333,6 +334,18 @@ const BusCard: React.FC<BusCardProps> = ({
     }
   }, [bus.motors, busSerialNumber, setWebControlledState]);
 
+  // Leader / follower is stored per arm on the station (kept across restarts); Auto guesses from the supply.
+  const stationRole = bus.role ?? st3215.BusRole.BUS_ROLE_AUTO;
+  const busVoltage = getBusVoltage(bus.motors);
+  const voltageRole = resolveBusRole(bus.motors);
+  const autoRoleLabel = voltageRole
+    ? `Auto: ${voltageRole}${busVoltage !== null ? ` (${(busVoltage / 10).toFixed(1)} V)` : ''}`
+    : 'Auto';
+  const handleRoleChange = useCallback(async (role: st3215.BusRole) => {
+    if (!busSerialNumber) return;
+    await commandManager.sendSt3215Command({ targetBusSerial: busSerialNumber, setRole: { role } });
+  }, [busSerialNumber]);
+
   // Function to calculate moving average for latency (15 second window)
   const getMovingAverageLatency = (
     key: string,
@@ -551,6 +564,23 @@ const BusCard: React.FC<BusCardProps> = ({
             <span className="text-text-muted">Port:</span>
             <span className="text-accent-data">{bus.bus?.portName || "N/A"}</span>
           </div>
+          <label
+            className="flex items-center gap-1.5"
+            title="Leader: the teleoperation handle. Follower: the arm that is driven (mirroring, the arm API, robot-pick). Stored for this arm on the station; Auto decides from the supply voltage (12 V follower, 5-7.4 V leader)."
+          >
+            <span className="text-text-muted">Role:</span>
+            <select
+              value={stationRole}
+              onChange={(e) => void handleRoleChange(Number(e.target.value) as st3215.BusRole)}
+              disabled={!busSerialNumber}
+              aria-label="Arm role"
+              className="h-7 rounded-md border border-border-subtle bg-surface-secondary pl-2 pr-8 text-sm text-text-primary focus:border-accent-success-deep focus:outline-none disabled:opacity-60"
+            >
+              <option value={st3215.BusRole.BUS_ROLE_AUTO}>{autoRoleLabel}</option>
+              <option value={st3215.BusRole.BUS_ROLE_LEADER}>Leader</option>
+              <option value={st3215.BusRole.BUS_ROLE_FOLLOWER}>Follower</option>
+            </select>
+          </label>
           <span className={`${getLatencyTextColor(busLatency)}`}>
             {busLatencyAvg.avg < 1000
               ? `${busLatencyAvg.avg.toFixed(0)}ms`

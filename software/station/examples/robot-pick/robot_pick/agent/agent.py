@@ -29,7 +29,7 @@ not found, call scan_workspace (it looks around the whole work area) before sayi
 (describe each by colour and position hint). Do not guess.
 4. If the object is "gone" (looked where it was and it was not there), say so and do not move.
 5. To pick: plan_grasp with the object's id; if it is feasible, execute the plan_id. If it is not feasible, \
-say why in plain words (e.g. out of reach: ask the operator to move it closer) and stop.
+say why in plain words (e.g. a move was blocked by the safety layer: ask the operator to move it closer) and stop.
 6. If execute fails or picks nothing, say what happened. You may try once more (refresh_view, plan_grasp, \
 execute); then stop and report.
 

@@ -11,6 +11,11 @@ use station_iface::{Backpressure, SnapshotGate, WRITE_TIMEOUT, enqueue_with, try
 type MotorBounds = HashMap<String, HashMap<u32, (u32, u32, bool)>>;
 type CalibrationStops = HashMap<String, Arc<AtomicBool>>;
 
+/// Queue of BusRoleRecord: the role set for each arm (bus serial); the latest record per serial wins.
+pub const ROLES_QUEUE_ID: &str = "st3215/roles";
+/// Records read back at startup (one per role change, so this is plenty).
+const ROLES_READ_BACK: u64 = 4096;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CalibrationStatus {
     InProgress,
@@ -35,6 +40,9 @@ pub struct ST3215BusCommunicator {
     bounds: Arc<parking_lot::RwLock<MotorBounds>>,
     calibration_stops: Arc<parking_lot::RwLock<CalibrationStops>>,
     snapshot_gate: SnapshotGate,
+    roles_queue_id: normfs::QueueId,
+    /// bus serial -> st3215_proto::BusRole, from the roles queue (AUTO entries removed)
+    roles: Arc<parking_lot::RwLock<HashMap<String, i32>>>,
 }
 
 impl ST3215BusCommunicator {
@@ -53,6 +61,12 @@ impl ST3215BusCommunicator {
         normfs
             .ensure_queue_exists_for_write(&inference_queue_id)
             .await?;
+        let roles_queue_id = normfs.resolve(ROLES_QUEUE_ID);
+        normfs.ensure_queue_exists_for_write(&roles_queue_id).await?;
+        let roles = Self::load_roles(&normfs, &roles_queue_id).await;
+        if !roles.is_empty() {
+            log::info!("ST3215 arm roles set on the station: {:?}", roles);
+        }
         Ok(Self {
             normfs,
             rx_queue_id,
@@ -64,7 +78,73 @@ impl ST3215BusCommunicator {
             bounds: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             calibration_stops: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             snapshot_gate,
+            roles_queue_id,
+            roles: Arc::new(parking_lot::RwLock::new(roles)),
         })
+    }
+
+    /// The roles queue folded to bus serial -> role (latest record wins; AUTO clears).
+    async fn load_roles(normfs: &Arc<NormFS>, queue: &normfs::QueueId) -> HashMap<String, i32> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<normfs::ReadEntry>(64);
+        let collect = tokio::spawn(async move {
+            let mut records = Vec::new();
+            while let Some(entry) = rx.recv().await {
+                match st3215_proto::BusRoleRecord::decode(entry.data) {
+                    Ok(r) => records.push(r),
+                    Err(e) => warn!("Failed to decode bus role record at {:?}: {e}", entry.id),
+                }
+            }
+            records
+        });
+        if let Err(e) = normfs
+            .read(
+                queue,
+                normfs::ReadPosition::ShiftFromTail(UintN::U64(ROLES_READ_BACK)),
+                ROLES_READ_BACK,
+                1,
+                tx,
+            )
+            .await
+        {
+            log::debug!("No ST3215 arm roles read ({e}): every arm is AUTO");
+        }
+        fold_roles(collect.await.unwrap_or_default())
+    }
+
+    /// The role set for a bus (st3215_proto::BusRole as i32; 0 = AUTO).
+    pub fn role(&self, bus_serial: &str) -> i32 {
+        self.roles.read().get(bus_serial).copied().unwrap_or(0)
+    }
+
+    /// Store the role of an arm (kept across restarts) and publish it in the inference state.
+    pub async fn set_role(&self, bus_serial: &str, role: i32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let role = if st3215_proto::BusRole::try_from(role).is_ok() { role } else { 0 };
+        let record = st3215_proto::BusRoleRecord {
+            local_stamp_ns: normfs_time::local_stamp_ns(),
+            bus_serial: bus_serial.to_string(),
+            role,
+        };
+        enqueue_with(&self.normfs, &self.roles_queue_id, Self::encode(&record), Backpressure::Keep).await?;
+        {
+            let mut roles = self.roles.write();
+            if role == 0 {
+                roles.remove(bus_serial);
+            } else {
+                roles.insert(bus_serial.to_string(), role);
+            }
+        }
+        log::info!("ST3215 arm {bus_serial}: role set to {:?}", st3215_proto::BusRole::try_from(role));
+        {
+            let mut state = self.state.write();
+            for b in state.state.buses.iter_mut() {
+                if b.bus.as_ref().map(|b| b.serial_number.as_str()) == Some(bus_serial) {
+                    b.role = role;
+                }
+            }
+            state.state.last_inference_queue_ptr = self.get_last_inference_id_bytes();
+        }
+        self.publish_inference_state_now();
+        Ok(())
     }
 
     pub fn set_calibration_stop(&self, bus_serial: &str, stop_flag: Arc<AtomicBool>) {
@@ -230,6 +310,7 @@ impl ST3215BusCommunicator {
                 app_start_id: envelope.app_start_id,
                 motors: Vec::new(),
                 auto_calibration: None,
+                role: self.role(&bus_info.serial_number),
             });
     }
 
@@ -543,5 +624,40 @@ impl ST3215BusCommunicator {
         ) {
             warn!("Failed to publish ST3215 inference state: {e}");
         }
+    }
+}
+
+/// Roles queue records, oldest first, folded to bus serial -> role: the latest wins, AUTO (0) clears.
+pub fn fold_roles(records: Vec<st3215_proto::BusRoleRecord>) -> HashMap<String, i32> {
+    let mut roles = HashMap::new();
+    for r in records {
+        if r.role == 0 {
+            roles.remove(&r.bus_serial);
+        } else {
+            roles.insert(r.bus_serial, r.role);
+        }
+    }
+    roles
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    fn rec(serial: &str, role: st3215_proto::BusRole) -> st3215_proto::BusRoleRecord {
+        st3215_proto::BusRoleRecord { local_stamp_ns: 0, bus_serial: serial.into(), role: role as i32 }
+    }
+
+    #[test]
+    fn latest_record_wins_and_auto_clears() {
+        use st3215_proto::BusRole::*;
+        let roles = fold_roles(vec![
+            rec("A", Leader),
+            rec("B", Follower),
+            rec("A", Follower),
+            rec("B", Auto),
+        ]);
+        assert_eq!(roles.get("A"), Some(&(Follower as i32)));
+        assert_eq!(roles.get("B"), None);
     }
 }

@@ -41,7 +41,7 @@ TOOL_SPECS: list[dict] = [
                        "an empty query lists everything. Returns up to 5 objects, best first, each with id, label, "
                        "measured colour, status (present = seen in the latest look; remembered = not seen lately, "
                        "maybe hidden or out of view; gone = looked where it was and it was not there), age_s since it "
-                       "was last seen, confidence, a position hint in words, and whether the arm can reach it.",
+                       "was last seen, confidence, and a position hint in words.",
         "input_schema": _schema({"query": {"type": "string", "description": "what to look for; '' for all"}},
                                 ["query"]),
     },
@@ -51,6 +51,16 @@ TOOL_SPECS: list[dict] = [
                        "the move) and run detection with both cameras, updating the object memory. Optional extra "
                        "words to look for, e.g. ['red ball']: detection always looks for its standard list too. "
                        "Returns what was seen, what is new, and what was expected but missing.",
+        "input_schema": _schema({"look_for": {"type": "array", "items": {"type": "string"},
+                                              "description": "extra object descriptions to detect; [] for none"}},
+                                ["look_for"]),
+    },
+    {
+        "name": "look",
+        "description": "Look with both cameras from wherever the arm is now: the arm does not move. Always gives the "
+                       "pictures, the depth map and the detections; object positions (and the object memory) are "
+                       "updated only when the arm's pose and the camera-on-gripper calibration are available. "
+                       "Optional extra words to look for, e.g. ['red ball'].",
         "input_schema": _schema({"look_for": {"type": "array", "items": {"type": "string"},
                                               "description": "extra object descriptions to detect; [] for none"}},
                                 ["look_for"]),
@@ -95,13 +105,12 @@ TOOL_SPECS += [
 TOOL_NAMES = {t["name"] for t in TOOL_SPECS}
 
 
-def position_hint(x: float, y: float, reach: tuple[float, float]) -> str:
-    """BASE x forward, y left -> words, e.g. '14 cm out, a little left, within reach'."""
+def position_hint(x: float, y: float, reach=None) -> str:
+    """BASE x forward, y left -> words, e.g. '14 cm out, a little left'. No reach verdict: whether the arm
+    gets there is the safety layer's call at motion time (workspace box, the station.yaml work area)."""
     r = math.hypot(x, y)
     side = "straight ahead" if abs(y) < 0.02 else ("a little " if abs(y) < 0.05 else "") + ("left" if y > 0 else "right")
-    lo, hi = reach
-    where = "within reach" if lo <= r <= hi else ("too close to the base" if r < lo else "too far to reach")
-    return f"{r * 100:.0f} cm out, {side}, {where}"
+    return f"{r * 100:.0f} cm out, {side}"
 
 
 def obs_from_row(o: dict):
@@ -254,7 +263,7 @@ class RobotTools:
             def follow():
                 while True:
                     try:
-                        s = scene.arm.state()
+                        s = self._scene.arm.state()  # the current robot's arm, also after a switch
                         twin.log(s.q, f"z {s.tcp[2, 3] * 100:.1f} cm")
                     except Exception:
                         pass  # arm API briefly away: keep trying
@@ -270,6 +279,62 @@ class RobotTools:
     def close(self) -> None:
         if self._scene is not None:
             self._scene.close()
+
+    # -- robot profiles ------------------------------------------------------------------------
+
+    def robots(self) -> dict:
+        """Every robot profile in config.yaml: which is active, whose arm is connected and calibrated, and
+        which of its camera calibration files exist (GET /robots)."""
+        from robot_pick import ROOT, connected_arms
+
+        arms = connected_arms(self.cfg)
+        by_id = {a["id"]: a for a in arms or []}
+        out = []
+        for name, p in (self.cfg.get("robots") or {}).items():
+            arm = by_id.get(str(p["arm_id"]))
+            d = (ROOT / p.get("calib_dir", f"calib/{name}")).resolve()
+            out.append({"name": name, "description": p.get("description", ""), "arm_id": str(p["arm_id"]),
+                        "active": name == self.cfg.get("robot"), "connected": arm is not None,
+                        "arm_role": None if arm is None else arm.get("role"),
+                        "arm_role_source": None if arm is None else arm.get("role_source", "voltage"),
+                        "arm_calibrated": None if arm is None else bool(arm.get("calibrated")),
+                        "uncalibrated_motors": None if arm is None else arm.get("uncalibrated_motors"),
+                        "calib_dir": str(d),
+                        "calibration": {k: (d / f).is_file() for k, f in
+                                        (("stereo", "stereo.npz"), ("hand_eye", "hand_eye.npz"), ("self_mask", "self_mask.npz"))}})
+        return {"ok": True, "active": self.cfg.get("robot"), "setting": self.cfg.get("robot_setting"),
+                "arm_api_answering": arms is not None, "robots": out}
+
+    def switch_robot(self, name: str, preload: bool = True) -> dict:
+        """Make robot profile `name` the active one: its arm, cameras, calibration and object memory. Closes
+        the cameras and forgets open plans and pictures; refused while the jaws hold something."""
+        from robot_pick import load_config
+
+        if self.held:
+            return {"ok": False, "error": f"holding the {self.held['label']}: put it down before switching robots"}
+        try:
+            cfg = load_config(robot=name)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        if self._scene is not None:
+            self._scene.close()
+        if self._load_thread is not None and self._load_thread.is_alive():
+            self._load_thread.join()  # a load in progress finishes first, then is dropped
+            if self._scene is not None:
+                self._scene.close()
+        from robot_pick.app.models import LoadProgress
+
+        self.cfg = cfg
+        self._scene = self._safe = self._db = None
+        self._load_thread = None
+        self.loading = LoadProgress()
+        self.plans.clear()
+        self.last_frame = self.last_depth = self.last_anaglyph = None
+        self.n_looks += 1  # the page reloads its pictures (none yet for this robot)
+        if preload:
+            self.load_models()
+        return {"ok": True, "robot": name, "arm_id": cfg["arm_api"]["arm_id"], "calib_dir": cfg["calib_dir"],
+                "loading": preload}
 
     def call(self, name: str, args: dict | None = None) -> dict:
         """Run a tool by name. Never raises for bad input or a failed step: returns {ok: false, error}."""
@@ -287,13 +352,10 @@ class RobotTools:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     def _entry(self, o: dict, now: float) -> dict:
-        reach = tuple(self.cfg["touch"]["reach_r_m"])
         obb = o["obb"] or {}
-        r = math.hypot(o["x"], o["y"])
         return {"id": o["id"], "label": o["label"], "colour": o["colour"], "status": o["status"],
                 "age_s": round(now - o["last_seen"]), "confidence": round(o["confidence"] or 0.0, 2),
-                "position_hint": position_hint(o["x"], o["y"], reach),
-                "reachable": reach[0] <= r <= reach[1],
+                "position_hint": position_hint(o["x"], o["y"]),
                 "size_cm": [round(obb.get(k, 0.0) * 100, 1) for k in ("length", "width", "height")],
                 "position_cm": [round(o["x"] * 100, 1), round(o["y"] * 100, 1), round(o["top_z"] * 100, 1)]}
 
@@ -306,7 +368,7 @@ class RobotTools:
             return {"ok": True, "text": "I don't remember any objects yet; refresh_view looks at the table.",
                     "objects": []}
         parts = [f"#{o['id']} {o['colour'] + ' ' if o['colour'] and o['colour'] not in o['label'] else ''}{o['label']} ({o['status']}, "
-                 f"{position_hint(o['x'], o['y'], tuple(self.cfg['touch']['reach_r_m']))})" for o in objs[:10]]
+                 f"{position_hint(o['x'], o['y'])})" for o in objs[:10]]
         return {"ok": True, "text": "; ".join(parts), "objects": [self._entry(o, now) for o in objs[:10]],
                 "holding": self.held["label"] if self.held else None}
 
@@ -318,12 +380,21 @@ class RobotTools:
         return {"ok": True, "query": query, "objects": [self._entry(o, now) for o in found[:5]]}
 
     def refresh_view(self, look_for: list[str]) -> dict:
-        from robot_pick.app.scene import _prompts, go_view
+        from robot_pick.app.scene import go_view
 
         if self.real:
             m = go_view(self.cfg, self.safe)
             if not m.get("ok"):
                 return {"ok": False, "error": f"could not move to the viewing pose: {m.get('status')}"}
+        return self._look_report(look_for, moved_to_view=self.real)
+
+    def look(self, look_for: list[str]) -> dict:
+        """Look from where the arm is: no motion, and no arm needed for the pictures and depth."""
+        return self._look_report(look_for, moved_to_view=False)
+
+    def _look_report(self, look_for: list[str], *, moved_to_view: bool) -> dict:
+        from robot_pick.app.scene import _prompts
+
         before = {o["id"]: o["status"] for o in self.db.list(include_gone=True)}
         r = self._look(_prompts(self.cfg, look_for))
         now = time.time()
@@ -331,7 +402,13 @@ class RobotTools:
         seen = sorted({oid for oid, _ in r["objects"]})
         new = [oid for oid in seen if oid not in before]
         missing = [oid for oid, st in before.items() if st == "present" and after[oid]["status"] != "present"]
-        return {"ok": True, "moved_to_view": self.real,
+        return {"ok": True, "moved_to_view": moved_to_view,
+                "positions": r.get("no_pose") is None, "no_positions_because": r.get("no_pose"),
+                "detections": [{"camera": cam, "label": d.label, "score": round(float(d.score), 2),
+                                "box": [int(v) for v in d.box], "stored": o is not None,
+                                **({} if o is not None or not why else {"why_not_stored": why})}
+                               for (cam, d, o), why in zip(r["detections"],
+                                                           r.get("why_not_stored") or [""] * len(r["detections"]))],
                 "seen": [self._entry(after[i], now) for i in seen],
                 "new_ids": new,
                 "missing": [self._entry(after[i], now) for i in missing],
@@ -393,12 +470,9 @@ class RobotTools:
         from robot_pick.arm.driver import down
 
         x, y, z, yaw = self.cfg["poses"]["home"]
-        r = self.safe.move_to(down(x, y, z, yaw), label="home")
-        if not r.get("ok") and r.get("status") == "blocked":  # e.g. elbow on the other side: via the transit pose
-            ready = self.cfg["poses"]["ready"]["joints_deg"]
-            via = self.safe.move_to_joints(np.radians(ready), label="ready (transit)")
-            if via.get("ok"):
-                r = self.safe.move_to(down(x, y, z, yaw), label="home")
+        # blocked from an awkward pose (elbow on the other side, arm stretched out): a checked route to the
+        # ready pose first, then home from there
+        r = self.safe.move_to(down(x, y, z, yaw), label="home", recover=True)
         return {"ok": bool(r.get("ok")), "simulated": not self.real,
                 **({} if r.get("ok") else {"error": f"could not go home: {r.get('status')} {r.get('problems', '')}".strip()})}
 
@@ -425,13 +499,9 @@ class RobotTools:
             return {"ok": False, "error": f"no object #{object_id}"}
         if o["status"] == "gone":
             return {"ok": False, "error": f"#{object_id} is gone (looked where it was, not there): refresh_view"}
-        reach = tuple(self.cfg["touch"]["reach_r_m"])
-        r = math.hypot(o["x"], o["y"])
         obs = obs_from_row(o)
         g = plan_grasp(obs, _yaw(self.cfg), self.cfg["grasp"])
-        feasible, reason = g.ok, g.reason
-        if not reach[0] <= r <= reach[1]:
-            feasible, reason = False, f"{position_hint(o['x'], o['y'], reach)} (reach {reach[0] * 100:.0f}-{reach[1] * 100:.0f} cm)"
+        feasible, reason = g.ok, g.reason  # no reach band: the safety layer checks every move it leads to
         pid = f"p{len(self.plans) + 1}"
         if feasible:
             self.plans[pid] = _Plan(object_id, o["label"], obs, time.time())

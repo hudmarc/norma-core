@@ -64,6 +64,15 @@ const VIEW: Vec3 = [0.12, 0.0, 0.08]; // config.yaml poses.view
 const WORK_AREA = { shape: 'sphere', radius_m: 0.4, center_m: [0, 0, 0], frame: 'BASE', units: 'm',
   source: 'mock (the real one: software/station/bin/station/station.yaml work-area)' };
 const PATH_HISTORY = 20;
+// config.yaml robots: two profiles, each with its own arm, cameras and calibration. In the mock the
+// rebuilt 7.4 V arm is connected and its cameras are not calibrated yet, so the page's banner shows.
+const MOCK_ROBOTS = [
+  { name: 'elrobot-12v', description: 'the original follower, 12 V servos', arm_id: '5B8E113005', connected: false,
+    arm_role: null, arm_role_source: null,
+    calibration: { stereo: true, hand_eye: true, self_mask: true } },
+  { name: 'elrobot-7v4', description: 'the leader arm rebuilt as a follower (7.4 V servos), USB2.0_CAM1 stereo cameras',
+    arm_id: '5B61037142', connected: true, arm_role: 'follower', arm_role_source: 'station', calibration: { stereo: false, hand_eye: false, self_mask: false } },
+];
 const PATH_SAMPLES = 25;
 // app/models.py STAGES, with the seconds one real load took (grounding_dino); the mock runs them 3x faster
 const LOAD_STAGES: [string, string, number][] = [
@@ -106,6 +115,11 @@ export const TOOL_SPECS = [
     input_schema: schema({ look_for: LOOK_FOR }, ['look_for']),
   },
   {
+    name: 'look',
+    description: "Look with both cameras from wherever the arm is now: the arm does not move. Always gives the pictures, the depth map and the detections; object positions (and the object memory) are updated only when the arm's pose and the camera-on-gripper calibration are available. Optional extra words to look for, e.g. ['red ball'].",
+    input_schema: schema({ look_for: LOOK_FOR }, ['look_for']),
+  },
+  {
     name: 'plan_grasp',
     description: "Plan a top-down grasp of one object from memory by its id. No motion. Returns a plan_id, whether it is feasible and why not, the jaw opening and the object's width across the jaws.",
     input_schema: schema({ object_id: { type: 'integer' } }, ['object_id']),
@@ -136,6 +150,7 @@ const TOOL_NAMES = new Set(TOOL_SPECS.map((t) => t.name));
 // How long each simulated call takes, so the page's busy and polling states show.
 const TOOL_DELAY_MS: Record<string, number> = {
   refresh_view: 700,
+  look: 400,
   scan_workspace: 2500,
   execute: 2000,
   put_down: 1200,
@@ -185,13 +200,14 @@ export class MockRobotPick {
   private loadStartedAt = 0; // ms
   private tool: Vec3 = [...VIEW];
   private paths: Json[] = [];
+  private robot = 'elrobot-7v4';
   private nPaths = 0;
 
   /** delayScale: 0 makes every simulated call instant (tests). */
   constructor({ delayScale = 1 }: { delayScale?: number } = {}) {
     this.delayScale = delayScale;
     this.loadStartedAt = Date.now();
-    this.look(); // the real server shows the last pictures of an earlier run; start with one look
+    this.look(); // start with one look, so the page has pictures to show
   }
 
   private async delay(name: string): Promise<void> {
@@ -223,6 +239,8 @@ export class MockRobotPick {
             chat_running: this.chatRunning,
             stopped: this.stopped,
             models: this.loadProgress().state,
+            robot: this.robot,
+            arm_id: MOCK_ROBOTS.find((r) => r.name === this.robot)?.arm_id,
           });
         case '/chat':
           return json(200, { ok: true, running: this.chatRunning, events: [...this.chatEvents] });
@@ -242,6 +260,14 @@ export class MockRobotPick {
         case '/motion/path':
           return json(200, { ok: true, frame: 'BASE', units: 'm', real: false,
             current: this.paths.at(-1) ?? null, recent: this.paths.slice(0, -1), work_area: WORK_AREA });
+        case '/robots':
+          return json(200, {
+            ok: true, active: this.robot, setting: 'auto', arm_api_answering: true,
+            robots: MOCK_ROBOTS.map((r) => ({
+              ...r, active: r.name === this.robot, arm_calibrated: r.connected ? true : null,
+              uncalibrated_motors: r.connected ? [] : null, calib_dir: `mock/calib/${r.name}`,
+            })),
+          });
         case '/work-area':
           return json(200, { ok: true, work_area: WORK_AREA });
         case '/':
@@ -273,6 +299,19 @@ export class MockRobotPick {
     const a = args as Json;
 
     if (path === '/autolook') return this.setAutolook(a);
+    if (path === '/robot') {
+      const name = typeof a.name === 'string' ? a.name : '';
+      if (!name) return json(400, { ok: false, error: 'send {"name": "<robot>"}; GET /robots lists them' });
+      if (this.chatRunning) return json(409, { ok: false, error: 'Claude is still working: Stop it first' });
+      if (this.held) return json(409, { ok: false, error: `holding the ${this.held.label}: put it down before switching robots` });
+      const r = MOCK_ROBOTS.find((x) => x.name === name);
+      if (!r) return json(409, { ok: false, error: `no robot '${name}' in config.yaml robots: ${MOCK_ROBOTS.map((x) => x.name).join(', ')}` });
+      this.robot = name;
+      this.plans.clear();
+      this.chatEvents = [];
+      this.loadStartedAt = Date.now();
+      return json(200, { ok: true, robot: name, arm_id: r.arm_id, calib_dir: `mock/calib/${name}`, loading: true });
+    }
     if (path === '/model/load') return json(200, { ok: true, ...this.loadProgress() }); // loading since start
     if (path === '/stop') {
       this.stopped = true;
@@ -325,6 +364,7 @@ export class MockRobotPick {
       case 'describe_scene': return this.describeScene();
       case 'find_objects': return this.findObjects(String(args.query ?? ''));
       case 'refresh_view': return this.refreshView();
+      case 'look': return this.refreshView();
       case 'plan_grasp': return this.planGrasp(Number(args.object_id));
       case 'execute': return this.execute(String(args.plan_id ?? ''));
       case 'put_down': return this.putDown();
@@ -444,6 +484,8 @@ export class MockRobotPick {
     return {
       ok: true,
       moved_to_view: false,
+      positions: true,
+      no_positions_because: null,
       seen: seen.map((o) => this.entry(o)),
       new_ids: seen.filter((o) => !before.has(o.id)).map((o) => o.id),
       missing: [],

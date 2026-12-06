@@ -25,12 +25,13 @@ The default port is 8010. On a Mac with OrbStack, 8010 and 8011 may already be f
 |---|---|---|
 | `STATION_URL` | `ws://localhost:8889/api` | Station WebSocket endpoint |
 | `IK_HOST` / `IK_PORT` | `0.0.0.0` / `8010` | Where this API listens |
-| `MOTION_SPEED` / `MOTION_ACCEL` | `600` / `30` | Default servo speed and acceleration |
+| `ARM_TORQUE_LIMIT` | `1000` | Torque limit of the arm motors (0–1000 = 0–100 %) written at the start of every move. The Station leaves 500 after a calibration Save, too weak for a 7.4 V shoulder to lift the arm. The servos' overload protection still applies |
+| `MOTION_SPEED` / `MOTION_ACCEL` | `400` / `8` | Default speed (steps/s) and acceleration (× 100 steps/s²) of the motor with the longest way. Every other motor gets the same fraction of both, so all ease in, ease out and arrive together |
 | `STALE_AFTER_MS` | `500` | Reject requests when motor state is older than this |
 
 ## Arm id
 
-Every arm route takes the arm's bus serial from `GET /api/v1/arms`. That one call returns every arm with its `role` (`follower`, 12 V, the one to drive; `leader`, the teleoperation handle), torque state, joints and the current tool point pose. There is no default arm.
+Every arm route takes the arm's bus serial from `GET /api/v1/arms`. That one call returns every arm with its `role` (`follower`, the one to drive; `leader`, the teleoperation handle; set per arm on the Station page, else guessed from the supply voltage: 12 V follower, 5-7.4 V leader, see `role_source`), torque state, joints and the current tool point pose. There is no default arm.
 
 ## Coordinates
 
@@ -48,7 +49,7 @@ The tool point is the center of the closed jaws' tip edge, 0.104 beyond the wris
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Station connection and frame age |
-| GET | `/arms` | Every arm: `id`, `role`, `calibrated`, `torque_enabled`, tool point `pose` (position, rpy, jaw rotation), `gripper` opening, `joints` (angle, steps) |
+| GET | `/arms` | Every arm: `id`, `role`, `calibrated` (and `uncalibrated_motors`: the motor ids without a saved range), `torque_enabled`, tool point `pose` (position, rpy, jaw rotation), `gripper` opening, `joints` (angle, steps) |
 | POST | `/arms/{id}/move-to` | `{position, orientation: {rpy | quaternion}, gripper?, execute=false, speed?, accel?}` full pose |
 | POST | `/arms/{id}/gripper` | `{open, speed?, accel?}` open (1) or close (0) the jaws |
 | POST | `/arms/{id}/torque` | `{enabled}` hold or release all motors |
@@ -68,7 +69,7 @@ curl -s localhost:8020/api/v1/arms/5AB9067054/move-to -H 'content-type: applicat
   -d '{"position": {"x": 0.20, "y": 0.05, "z": 0.05}, "orientation": {"rpy": {"roll": -1.5708, "pitch": 0, "yaw": 0}}}' | jq .
 ```
 
-Add `"execute": true` to move; `motor_steps` in the solve-only response is exactly what an execute would write (motor 8, the gripper, is only written when `gripper` is given). The call returns when every commanded motor is within 15 steps of its goal (`motion.status = "reached"`). The servos run P-only and stop a little short under load, so when they settle a little outside tolerance (at most 60 steps, `max_nudge_steps`) the goals are re-sent corrected by the residual, up to twice; if the arm still stops short the status is `"stalled"`. A motor that stops further short than that is blocked (jaws on the table, an object in the way): it is never pushed further, which would hold it at full torque until its overload protection cuts the output and the arm drops. Its goal is set to where it stopped and the status is `"stalled"`. `"timeout"` means the arm was still moving after 8 s. If the station disconnects, stops publishing state, or loses the arm's bus after the goal was sent, or a newer command for the arm takes over, the status is `"unknown"`: the service stopped watching before the move ended. Every solution is checked for self-collision and table collision at the target and along the way before anything is sent. One command drives an arm at a time, and the newest wins: an `execute`, gripper or torque request that arrives while the arm is moving stops the motion in flight and runs instead. Solve-only requests are always allowed.
+Add `"execute": true` to move; `motor_steps` in the solve-only response is exactly what an execute would write (motor 8, the gripper, is only written when `gripper` is given). The call returns when every commanded motor is within 15 steps of its goal (`motion.status = "reached"`). The servos run P-only and stop a little short under load, so when they settle a little outside tolerance (at most 60 steps, `max_nudge_steps`, on a 12 V arm; scaled by 12 V / supply voltage, at most twice, for weaker servos: 97 steps on a 7.4 V arm) the goals are re-sent corrected by the residual, up to twice; if the arm still stops short the status is `"stalled"`. A motor that stops further short than that is blocked (jaws on the table, an object in the way): it is never pushed further, which would hold it at full torque until its overload protection cuts the output and the arm drops. Its goal is set to where it stopped and the status is `"stalled"`. `"timeout"` means the arm was still moving after 8 s. If the station disconnects, stops publishing state, or loses the arm's bus after the goal was sent, or a newer command for the arm takes over, the status is `"unknown"`: the service stopped watching before the move ended. Every solution is checked for self-collision and table collision at the target and along the way before anything is sent. One command drives an arm at a time, and the newest wins: an `execute`, gripper or torque request that arrives while the arm is moving stops the motion in flight and runs instead. Solve-only requests are always allowed.
 
 ## Errors
 

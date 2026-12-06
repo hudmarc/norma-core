@@ -475,7 +475,7 @@ impl ST3215Calibrator {
         self.send_reset(motor_id).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let pid = pid_config_for_motor_count(max_motors_cnt);
+        let pid = calibration_pid_config_for_motor_count(max_motors_cnt);
         info!("Motor {} - Setting EEPROM parameters (PID: p={}, i={}, d={})", motor_id, pid.p, pid.i, pid.d);
         self.send_eeprom_write_verified(motor_id, EepromRegister::Mode.address(), vec![0]).await?;
         self.send_eeprom_write_verified(motor_id, EepromRegister::PCoef.address(), vec![pid.p]).await?;
@@ -497,6 +497,7 @@ impl ST3215Calibrator {
         self.send_eeprom_write(motor_id, EepromRegister::MaxTorque.address(), DEFAULT_MAX_TORQUE.to_le_bytes().to_vec()).await?;
         self.send_eeprom_write(motor_id, EepromRegister::ProtectionCurrent.address(), DEFAULT_PROTECTION_CURRENT.to_le_bytes().to_vec()).await?;
         self.send_eeprom_write(motor_id, EepromRegister::OverloadTorque.address(), vec![DEFAULT_OVERLOAD_TORQUE]).await?;
+        self.send_eeprom_write(motor_id, EepromRegister::ProtectionTime.address(), vec![DEFAULT_PROTECTION_TIME]).await?;
         self.send_eeprom_write(motor_id, EepromRegister::Offset.address(), vec![0,0]).await?;
 
         self.send_write(motor_id, RamRegister::GoalSpeed.address(), vec![0,0]).await?;

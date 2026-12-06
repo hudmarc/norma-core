@@ -36,11 +36,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from robot_pick import ROOT
+from robot_pick import calib_path
 from robot_pick.kin.urdf_model import make_T, rot_rpy
 
-HAND_EYE_FILE = ROOT / "calib" / "hand_eye.npz"
-SAMPLES_DIR = ROOT / "calib" / "hand_eye_samples"
+def hand_eye_file() -> Path:  # the active robot's (config robots.<name>.calib_dir)
+    return calib_path("hand_eye.npz")
+
+
+def samples_dir() -> Path:
+    return calib_path("hand_eye_samples")
+
 
 MIN_CORNERS = 6  # per view; they must also span at least 2 columns and 2 rows (not on one line)
 
@@ -217,14 +222,17 @@ def solve(samples: list[tuple], K: np.ndarray, square_mm: float, dictionary: str
     }
 
 
-def save(result: dict, path: Path = HAND_EYE_FILE) -> None:
+def save(result: dict, path: Path | None = None) -> None:
+    path = path or hand_eye_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, T_tool_cam=np.array(result["T_tool_cam"]), meta=json.dumps(result))
 
 
-def load_T_tool_cam(path: Path = HAND_EYE_FILE) -> np.ndarray:
+def load_T_tool_cam(path: Path | None = None) -> np.ndarray:
+    path = path or hand_eye_file()
     if not path.is_file():
-        raise FileNotFoundError(f"{path} missing: run hand-eye-capture then hand-eye-solve")
+        raise FileNotFoundError(f"{path} missing: this robot's camera-on-gripper calibration is not done yet; run "
+                                "hand-eye-capture then hand-eye-solve (with --robot <name> for another robot)")
     return np.load(path)["T_tool_cam"]
 
 
@@ -232,6 +240,7 @@ def capture(safe, cam, rect, spec: BoardSpec, *, center=(0.13, 0.0), z=0.07, yaw
             out=print, show=None) -> int:
     """Visit capture_poses through SafeArm; save (encoder tool pose, corner ids, corners, rectified
     left image) per pose. Poses where the board is not seen enough are skipped, not fatal."""
+    SAMPLES_DIR = samples_dir()
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
     n = len(list(SAMPLES_DIR.glob("*.npz")))
     for name, T in capture_poses(center, z, yaw):
@@ -263,4 +272,4 @@ def capture(safe, cam, rect, spec: BoardSpec, *, center=(0.13, 0.0), z=0.07, yaw
 
 def load_samples() -> list[tuple]:
     return [(z["T_base_tool"], z["ids"], z["corners"], tuple(int(v) for v in z["squares"]), bool(z["legacy"]))
-            for z in (np.load(f) for f in sorted(SAMPLES_DIR.glob("*.npz"))) if "squares" in z]
+            for z in (np.load(f) for f in sorted(samples_dir().glob("*.npz"))) if "squares" in z]

@@ -64,6 +64,8 @@ const St3215BusCalibrationPage: React.FC = () => {
     (motor: st3215.InferenceState.IMotorState) => getMotorRange(motor) < MIN_CALIBRATED_RANGE
   ) ?? [];
   const allMotorsNarrow = motorsWithNarrowRange.length === (currentBusState?.motors?.length ?? 0);
+  // Saving with a motor that was never moved stores an empty range (it then reads as uncalibrated).
+  const unmovedMotorIds = motorsWithNarrowRange.map((motor) => motor.id).filter((id): id is number => id != null);
   const showMoveOverlay = !isCalibrationFrozen && !showResetConfirmation && allMotorsNarrow;
 
   const calibrationState = currentBusState?.autoCalibration;
@@ -198,7 +200,8 @@ const St3215BusCalibrationPage: React.FC = () => {
       return (
         <button
           onClick={handleFreeze}
-          disabled={!hasValidMotors || isSavePending}
+          disabled={!hasValidMotors || isSavePending || unmovedMotorIds.length > 0}
+          title={unmovedMotorIds.length > 0 ? `Move motor ${unmovedMotorIds.join(', ')} through its full range first` : undefined}
           className={`${actionButtonClasses} bg-accent-info-bg text-text-primary shadow-lg shadow-accent-info-deep/30 hover:bg-accent-info-deep hover:scale-105 active:scale-95`}
         >
           {isSavePending ? <ButtonLoadingLabel label="Saving..." /> : 'Save'}
@@ -246,6 +249,11 @@ const St3215BusCalibrationPage: React.FC = () => {
             {!hasValidMotors && (
               <div className="px-4 py-2 bg-accent-warning/10 border border-accent-warning-deep rounded text-accent-warning">
                 Power disconnected or motors not detected. Calibration is unavailable.
+              </div>
+            )}
+            {!isCalibrationFrozen && !isCalibrating && hasValidMotors && unmovedMotorIds.length > 0 && !allMotorsNarrow && (
+              <div className="px-4 py-2 bg-accent-warning/10 border border-accent-warning-deep rounded text-accent-warning">
+                Save is held back until every motor has been moved: move motor {unmovedMotorIds.join(', ')} by hand from one end stop to the other.
               </div>
             )}
             {isLowVoltage && hasValidMotors && (

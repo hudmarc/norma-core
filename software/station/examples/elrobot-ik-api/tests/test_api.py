@@ -27,7 +27,7 @@ def test_health_and_arms(model, solver):
     arms = c.get("/api/v1/arms").json()
     assert [(a["id"], a["role"]) for a in arms] == [("F1", "follower"), ("L1", "leader")]
     arm = arms[0]
-    assert set(arm) == {"id", "role", "calibrated", "torque_enabled", "pose", "gripper", "joints"}
+    assert set(arm) == {"id", "role", "role_source", "calibrated", "uncalibrated_motors", "torque_enabled", "pose", "gripper", "joints"}
     assert arm["calibrated"] is True and arm["torque_enabled"] is True
     assert set(arm["pose"]) == {"position", "rpy", "rotation_deg"}
     assert arm["pose"]["position"]["x"] == pytest.approx(0.3180, abs=0.003)
@@ -99,14 +99,19 @@ def test_move_to_not_calibrated_execute_is_409(model, solver):
     assert station.sent == []
 
 
-def test_move_to_execute_stops_mirroring_then_drives(model, solver):
+def test_move_to_execute_stops_mirroring_then_drives(model, solver, monkeypatch):
+    import elrobot_ik.service as service
+    from tests.helpers import mirroring_queue
+
+    monkeypatch.setattr(service, "MIRROR_RELEASE_WAIT_S", 0.05)
     c, station = make_client(model, solver, FRAME)
+    station.queues.update(mirroring_queue("L1", "F1"))
     r = c.post(MOVE, json=down(0.21, 0.0, execute=True, speed=300))
     assert r.status_code == 200, r.text
     assert r.json()["executed"] is True and r.json()["motion"]["status"] == "stalled"  # fake arm never moves
     assert station.driver_types[0] == 1
     # setup, the goal, then (blocked: far from its goal) the goal pulled back to where it stopped
-    assert [c.sync_write.address for c in station.st3215_commands] == [0x28, 0x2E, 0x29, 0x2A, 0x2A]
+    assert [c.sync_write.address for c in station.st3215_commands] == [0x28, 0x2E, 0x29, 0x30, 0x2A, 0x2A]
 
 
 def test_move_to_with_rpy_and_with_quaternion(model, solver):

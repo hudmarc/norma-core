@@ -65,6 +65,7 @@ impl St3215Driver {
         );
 
         let com4commands = com.clone();
+        let runtime = tokio::runtime::Handle::current();
         let commands_queue_id = normfs.resolve("commands");
         normfs.subscribe(
             &commands_queue_id,
@@ -84,6 +85,19 @@ impl St3215Driver {
                                 continue;
                             }
                             let command = command.unwrap();
+
+                            // An arm's role is station state, not a servo write: store it here.
+                            if let Some(set_role) = &command.set_role {
+                                let com = com4commands.clone();
+                                let serial = command.target_bus_serial.clone();
+                                let role = set_role.role;
+                                runtime.spawn(async move {
+                                    if let Err(e) = com.set_role(&serial, role).await {
+                                        error!("Failed to store the role of arm {serial}: {e}");
+                                    }
+                                });
+                                continue;
+                            }
 
                             let envelope = TxEnvelope {
                                 command_id: cmd.command_id.clone(),

@@ -21,7 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from robot_pick import ROOT
+from robot_pick import calib_path
 from robot_pick.perception.detect import Box2D
 from robot_pick.perception.detect.colour import COLOURS, colour_mask
 
@@ -42,6 +42,7 @@ class ObjectObs:
     points: np.ndarray | None = None  # (N,3) BASE, subsampled, for the viewer
     table_z: float = 0.0  # local table height under it (m, BASE)
     cameras: str = "L"  # which cameras' detections it came from: "L", "R" or "LR"
+    flat: bool = False  # no points clearly above the table: placed on it, height not measured (FLAT_HEIGHT_M)
 
     def hover(self, clearance: float = 0.02) -> np.ndarray:
         """Tool point `clearance` above the object's top, over its centroid."""
@@ -52,20 +53,68 @@ class ObjectObs:
         l, w, h = (v * 100 for v in self.size)
         return (f"{self.label:18s} {self.score:4.2f}  at ({c[0]:5.1f}, {c[1]:5.1f}) cm  top {self.top_z * 100:4.1f} cm  "
                 f"size {l:.1f} x {w:.1f} x {h:.1f} cm  colour {self.colour or '-':6s} cameras {self.cameras:2s} "
-                f"({self.n_points} pts)")
+                f"({self.n_points} pts)" + ("  flat/low: height not measured" if self.flat else ""))
+
+
+FLAT_HEIGHT_M = 0.01  # height given to an object the depth does not see above the table
+ON_JAWS_FRAC = 0.6  # a box this much on the self mask or above the jaw cap is the gripper, not an object
+
+
+def _on_table(box, K: np.ndarray, T_cam: np.ndarray, z: float) -> np.ndarray | None:
+    """(5, 3) BASE points where the box's centre and corners' rays meet the plane at height z (None if a
+    ray misses it)."""
+    x0, y0, x1, y1 = box
+    out = []
+    for u, v in (((x0 + x1) / 2, (y0 + y1) / 2), (x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        d = T_cam[:3, :3] @ np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0])
+        if d[2] > -1e-6:
+            return None
+        t = (z - T_cam[2, 3]) / d[2]
+        out.append(T_cam[:3, 3] + t * d)
+    return np.array(out)
 
 
 def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, T_base_cam: np.ndarray, *,
              table_z: float = 0.0, min_height: float = 0.005, max_z: float = 0.25, shrink: float = 0.1,
              stride: int = 2, min_points: int = 30, ignore: np.ndarray | None = None,
-             camera: str = "L", baseline_m: float | None = None) -> ObjectObs | None:
+             camera: str = "L", baseline_m: float | None = None, why: list[str] | None = None) -> ObjectObs | None:
     """det: a box in the rectified LEFT image (camera "L") or the rectified RIGHT image (camera "R").
     All 3D comes from the one depth map, in left pixels: for a right-image box, the left pixels used are
     those whose point projects into the box in the right image (same row, u_right = u_left - disparity,
     disparity = fx * baseline / depth). img_bgr, depth, ignore and T_base_cam are always the left ones.
     ignore: (H, W) bool, left pixels never to use (the self mask: jaws and other parts of the gripper).
     Heights are measured from the local table: the median height of a ring of pixels around the box
-    (the stereo depth's table error varies by up to ~1 cm across the view)."""
+    (the stereo depth's table error varies by up to ~1 cm across the view).
+    Small, flat or "sunken" objects are never dropped: when the depth shows nothing clearly above the
+    table in the box (an object a few mm tall, or one the depth reads under the table: an optical
+    effect, the object is on it), the object is placed on the table from the box's own depth points or,
+    with none, from where the box's rays meet the table, with flat=True and FLAT_HEIGHT_M. The only box
+    not turned into an object is one lying on the gripper itself (self mask or above the jaw cap).
+    why: a list; when no object comes out, the reason is appended to it, in words."""
+    def no(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
+
+    cam_T = T_base_cam if camera == "L" else T_base_cam @ np.array(
+        [[1, 0, 0, baseline_m or 0.0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], float)
+
+    def flat(pts: np.ndarray | None, table: float, colour: str | None, hsv, n: int) -> ObjectObs | None:
+        """The object laid on the table: from its depth points if any, else from the box's rays."""
+        if pts is None or len(pts) < 5:
+            on = _on_table(det.box, K, cam_T, table)
+            if on is None:
+                return no("no depth in the box and its rays miss the table")
+            cxy, (length, width, ang) = on[0, :2], footprint(on[1:, :2])
+            sub = on
+        else:
+            cxy = np.median(pts[:, :2], axis=0)
+            length, width, ang = footprint(pts[:, :2]) if len(pts) >= 10 else (0.01, 0.01, 0.0)
+            sub = pts[:: max(1, len(pts) // 2000)]
+        top = table + FLAT_HEIGHT_M
+        return ObjectObs(det.label, det.score, det.box, np.array([cxy[0], cxy[1], table + FLAT_HEIGHT_M / 2]), top,
+                         (max(length, 0.005), max(width, 0.005), FLAT_HEIGHT_M), ang, hsv, colour, n, points=sub,
+                         table_z=table, cameras=camera, flat=True)
+
     H, W = depth.shape
     x0, y0, x1, y1 = det.box
     dx, dy = shrink * (x1 - x0) / 2, shrink * (y1 - y0) / 2
@@ -73,8 +122,8 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
     v0, v1 = int(max(0, by0)), int(min(H, by1))
     if camera == "L":
         u0, u1 = int(max(0, bx0)), int(min(W, bx1))
-        if u1 - u0 < 2 * stride or v1 - v0 < 2 * stride:
-            return None
+        if u1 - u0 < 2 * stride or v1 - v0 < 2 * stride:  # tiny: on the table where its rays meet it
+            return flat(None, table_z, None, (0.0, 0.0, 0.0), 0)
         v, u = np.mgrid[v0:v1:stride, u0:u1:stride]
         inside = np.ones(v.shape, bool)
         ring_box = det.box
@@ -82,29 +131,43 @@ def localize(det: Box2D, img_bgr: np.ndarray, depth: np.ndarray, K: np.ndarray, 
         if baseline_m is None:
             raise ValueError("a right-camera box needs baseline_m")
         if bx1 - bx0 < 2 * stride or v1 - v0 < 2 * stride:
-            return None
+            return flat(None, table_z, None, (0.0, 0.0, 0.0), 0)
         # a point at u_left lands at u_left - disparity >= ... in the right image: scan from the box's left edge
         v, u = np.mgrid[v0:v1:stride, int(max(0, bx0)):W:stride]
         with np.errstate(divide="ignore", invalid="ignore"):
             u_right = u - K[0, 0] * baseline_m / depth[v, u]
         inside = np.isfinite(u_right) & (u_right >= bx0) & (u_right < bx1)
-        if inside.sum() < min_points:
-            return None
+        if inside.sum() < min_points:  # too little depth maps into it: on the table, from the right camera's rays
+            return flat(None, table_z, None, (0.0, 0.0, 0.0), int(inside.sum()))
         cols = u[inside]
         ring_box = (float(cols.min()), y0, float(cols.max()), y1)  # the same region, in left pixels
     else:
         raise ValueError(f"camera {camera!r}: L or R")
     table = local_table_z(ring_box, depth, K, T_base_cam, table_z=table_z, ignore=ignore)
-    P, ok = _base_points(u, v, depth, K, T_base_cam, ignore)
-    keep = inside & ok & (P[..., 2] > table + min_height) & (P[..., 2] < max_z)
+    P, has_depth = _base_points(u, v, depth, K, T_base_cam)
+    masked = ignore[v, u] if ignore is not None else np.zeros(v.shape, bool)
+    ok = has_depth & ~masked
+    low, high = P[..., 2] <= table + min_height, P[..., 2] >= max_z
+    keep = inside & ok & ~low & ~high
     m = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-    if n < 2:
-        return None
-    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    sel = lab == best
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) if n >= 2 else 0
+    sel = lab == best if best else np.zeros(v.shape, bool)
     if sel.sum() < min_points:
-        return None
+        c = lambda a: int((inside & a).sum())  # noqa: E731
+        counts = (f"{c(np.ones(v.shape, bool))} pixels sampled: {c(~has_depth)} no depth, {c(has_depth & masked)} self mask, "
+                  f"{c(ok & low)} not {min_height * 1000:.0f} mm above the table (z {table * 100:.1f} cm here), "
+                  f"{c(ok & high)} above the height cap (z {max_z * 100:.1f} cm)")
+        if c(masked | (has_depth & high)) > ON_JAWS_FRAC * max(c(np.ones(v.shape, bool)), 1):
+            return no(counts + ": the box is on the gripper itself")
+        # Nothing clearly above the table: small, flat, or read "under" it. Still an object, laid on the table.
+        on = inside & ok & ~high
+        colour, hsv = None, (0.0, 0.0, 0.0)
+        if on.sum() >= 5:
+            patch = img_bgr[v[on], u[on]].reshape(-1, 1, 3)
+            colour = next((name for name in COLOURS if float((colour_mask(patch, name) > 0).mean()) > 0.3), None)
+            hsv = tuple(_circular_hsv_mean(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(float)))
+        return flat(P[on] if on.sum() >= 5 else None, table, colour, hsv, int(on.sum()))
     pts = P[sel]
     top = float(np.percentile(pts[:, 2], 90))
     # xy from the top band only: the camera also sees the side facing it, which would pull the
@@ -207,7 +270,8 @@ def local_table_z(box, depth, K, T_base_cam, *, table_z: float = 0.0, ring: floa
     return float(np.clip(np.median(z), table_z - max_offset, table_z + max_offset))
 
 
-SELF_MASK_FILE = ROOT / "calib" / "self_mask.npz"
+def self_mask_file() -> Path:  # the active robot's (config robots.<name>.calib_dir)
+    return calib_path("self_mask.npz")
 
 
 def build_self_mask(frames: list[tuple[np.ndarray, np.ndarray]], K: np.ndarray, *, above_m: float = 0.012,
@@ -226,12 +290,14 @@ def build_self_mask(frames: list[tuple[np.ndarray, np.ndarray]], K: np.ndarray, 
     return cv2.dilate(mask, k).astype(bool)
 
 
-def save_self_mask(mask: np.ndarray, gripper: float, path: Path = SELF_MASK_FILE) -> None:
+def save_self_mask(mask: np.ndarray, gripper: float, path: Path | None = None) -> None:
+    path = path or self_mask_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, mask=mask, gripper=gripper)
 
 
-def load_self_mask(path: Path = SELF_MASK_FILE) -> tuple[np.ndarray | None, float | None]:
+def load_self_mask(path: Path | None = None) -> tuple[np.ndarray | None, float | None]:
+    path = path or self_mask_file()
     if not path.is_file():
         return None, None
     z = np.load(path)

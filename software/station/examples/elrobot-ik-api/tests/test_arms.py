@@ -1,4 +1,4 @@
-from elrobot_ik.station.arms import ELROBOT_MOTOR_IDS, find_arm, parse_frame, role
+from elrobot_ik.station.arms import ELROBOT_MOTOR_IDS, find_arm, parse_frame, role, role_source
 from tests.helpers import make_bus_state, make_elrobot_bus, make_frame, make_motor_state
 
 
@@ -33,6 +33,20 @@ def test_role_from_supply_voltage():
     leader = parse_frame(make_frame(make_elrobot_bus("LEAD", voltage_v=7.4)))[0]
     follower = parse_frame(make_frame(make_elrobot_bus("FOLL", voltage_v=12.1)))[0]
     assert role(leader) == "leader" and role(follower) == "follower"
+
+
+def test_role_set_on_the_station_overrides_the_voltage():
+    from elrobot_ik.station.proto import st3215_pb2
+
+    rebuilt = make_elrobot_bus("LEAD", voltage_v=7.4)
+    rebuilt.role = st3215_pb2.BUS_ROLE_FOLLOWER
+    demoted = make_elrobot_bus("FOLL", voltage_v=12.0)
+    demoted.role = st3215_pb2.BUS_ROLE_LEADER
+    a, b = parse_frame(make_frame(rebuilt, demoted))
+    assert (role(a), role_source(a)) == ("follower", "station")
+    assert (role(b), role_source(b)) == ("leader", "station")
+    plain = parse_frame(make_frame(make_elrobot_bus("X", voltage_v=7.4)))[0]
+    assert (role(plain), role_source(plain)) == ("leader", "voltage")
 
 
 def test_station_error_field_marks_motor_error():

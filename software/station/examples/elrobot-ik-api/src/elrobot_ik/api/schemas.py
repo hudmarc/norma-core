@@ -49,8 +49,10 @@ class Orientation(BaseModel):
 
 
 class ServoOptions(BaseModel):
-    speed: int | None = Field(default=None, description=f"servo goal speed, clamped to {SPEED_RANGE[0]}..{SPEED_RANGE[1]} (default 600)")
-    accel: int | None = Field(default=None, description=f"servo acceleration, clamped to {ACCEL_RANGE[0]}..{ACCEL_RANGE[1]} (default 30)")
+    speed: int | None = Field(default=None, description=f"goal speed (steps/s) of the motor with the longest way; the others are scaled to arrive "
+                                 f"with it. Clamped to {SPEED_RANGE[0]}..{SPEED_RANGE[1]} (default 400)")
+    accel: int | None = Field(default=None, description=f"acceleration of that motor (x 100 steps/s^2; the others scaled with it), clamped to "
+                                 f"{ACCEL_RANGE[0]}..{ACCEL_RANGE[1]} (default 8): lower = gentler start and stop")
 
 
 class MotionOptions(ServoOptions):
@@ -116,7 +118,10 @@ class JointOut(BaseModel):
 class ArmOut(BaseModel):
     id: str = Field(description="bus serial; use it as {arm_id}")
     role: str = Field(description="follower (12 V, the one to drive) or leader (teleoperation handle)")
+    role_source: str = Field(default="voltage", description="station: set on the Station page (per arm, kept across restarts); voltage: guessed from the supply (12 V follower, 5-7.4 V leader)")
     calibrated: bool = Field(description="every motor has a frozen arc; pose, gripper and angles are null otherwise")
+    uncalibrated_motors: list[int] = Field(default_factory=list, description="motor ids without a frozen arc of at least "
+                                           "100 steps: recalibrate the bus in the station UI")
     torque_enabled: bool = Field(description="every motor holds torque")
     pose: PoseOut | None = Field(description="tool point (jaw tip edge center) in the world frame")
     gripper: float | None = Field(description="0 = closed .. 1 = open")

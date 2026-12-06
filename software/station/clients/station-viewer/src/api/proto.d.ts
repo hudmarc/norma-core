@@ -1889,6 +1889,9 @@ export namespace st3215 {
 
             /** BusState autoCalibration */
             autoCalibration?: (st3215.IAutoCalibrationState|null);
+
+            /** BusState role */
+            role?: (st3215.BusRole|null);
         }
 
         /** Represents a BusState. */
@@ -1917,6 +1920,9 @@ export namespace st3215 {
 
             /** BusState autoCalibration. */
             public autoCalibration?: (st3215.IAutoCalibrationState|null);
+
+            /** BusState role. */
+            public role: st3215.BusRole;
 
             /**
              * Creates a new BusState instance using the specified properties.
@@ -2029,6 +2035,9 @@ export namespace st3215 {
 
         /** Command stopAutoCalibrate */
         stopAutoCalibrate?: (st3215.IStopAutoCalibrateCommand|null);
+
+        /** Command setRole */
+        setRole?: (st3215.ISetBusRoleCommand|null);
     }
 
     /** Represents a Command. */
@@ -2069,6 +2078,9 @@ export namespace st3215 {
 
         /** Command stopAutoCalibrate. */
         public stopAutoCalibrate?: (st3215.IStopAutoCalibrateCommand|null);
+
+        /** Command setRole. */
+        public setRole?: (st3215.ISetBusRoleCommand|null);
 
         /**
          * Creates a new Command instance using the specified properties.
@@ -2142,6 +2154,219 @@ export namespace st3215 {
 
         /**
          * Gets the default type url for Command
+         * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns The default type url
+         */
+        public static getTypeUrl(typeUrlPrefix?: string): string;
+    }
+
+    /** BusRole enum. */
+    enum BusRole {
+        BUS_ROLE_AUTO = 0,
+        BUS_ROLE_LEADER = 1,
+        BUS_ROLE_FOLLOWER = 2
+    }
+
+    /** Properties of a SetBusRoleCommand. */
+    interface ISetBusRoleCommand {
+
+        /** SetBusRoleCommand role */
+        role?: (st3215.BusRole|null);
+    }
+
+    /** Represents a SetBusRoleCommand. */
+    class SetBusRoleCommand implements ISetBusRoleCommand {
+
+        /**
+         * Constructs a new SetBusRoleCommand.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: st3215.ISetBusRoleCommand);
+
+        /** SetBusRoleCommand role. */
+        public role: st3215.BusRole;
+
+        /**
+         * Creates a new SetBusRoleCommand instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns SetBusRoleCommand instance
+         */
+        public static create(properties?: st3215.ISetBusRoleCommand): st3215.SetBusRoleCommand;
+
+        /**
+         * Encodes the specified SetBusRoleCommand message. Does not implicitly {@link st3215.SetBusRoleCommand.verify|verify} messages.
+         * @param message SetBusRoleCommand message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encode(message: st3215.ISetBusRoleCommand, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified SetBusRoleCommand message, length delimited. Does not implicitly {@link st3215.SetBusRoleCommand.verify|verify} messages.
+         * @param message SetBusRoleCommand message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encodeDelimited(message: st3215.ISetBusRoleCommand, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a SetBusRoleCommand message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns SetBusRoleCommand
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): st3215.SetBusRoleCommand;
+
+        /**
+         * Decodes a SetBusRoleCommand message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns SetBusRoleCommand
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): st3215.SetBusRoleCommand;
+
+        /**
+         * Verifies a SetBusRoleCommand message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        public static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a SetBusRoleCommand message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns SetBusRoleCommand
+         */
+        public static fromObject(object: { [k: string]: any }): st3215.SetBusRoleCommand;
+
+        /**
+         * Creates a plain object from a SetBusRoleCommand message. Also converts values to other types if specified.
+         * @param message SetBusRoleCommand
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        public static toObject(message: st3215.SetBusRoleCommand, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this SetBusRoleCommand to JSON.
+         * @returns JSON object
+         */
+        public toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the default type url for SetBusRoleCommand
+         * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns The default type url
+         */
+        public static getTypeUrl(typeUrlPrefix?: string): string;
+    }
+
+    /** Properties of a BusRoleRecord. */
+    interface IBusRoleRecord {
+
+        /** BusRoleRecord localStampNs */
+        localStampNs?: (Long|null);
+
+        /** BusRoleRecord busSerial */
+        busSerial?: (string|null);
+
+        /** BusRoleRecord role */
+        role?: (st3215.BusRole|null);
+    }
+
+    /** Represents a BusRoleRecord. */
+    class BusRoleRecord implements IBusRoleRecord {
+
+        /**
+         * Constructs a new BusRoleRecord.
+         * @param [properties] Properties to set
+         */
+        constructor(properties?: st3215.IBusRoleRecord);
+
+        /** BusRoleRecord localStampNs. */
+        public localStampNs: Long;
+
+        /** BusRoleRecord busSerial. */
+        public busSerial: string;
+
+        /** BusRoleRecord role. */
+        public role: st3215.BusRole;
+
+        /**
+         * Creates a new BusRoleRecord instance using the specified properties.
+         * @param [properties] Properties to set
+         * @returns BusRoleRecord instance
+         */
+        public static create(properties?: st3215.IBusRoleRecord): st3215.BusRoleRecord;
+
+        /**
+         * Encodes the specified BusRoleRecord message. Does not implicitly {@link st3215.BusRoleRecord.verify|verify} messages.
+         * @param message BusRoleRecord message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encode(message: st3215.IBusRoleRecord, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Encodes the specified BusRoleRecord message, length delimited. Does not implicitly {@link st3215.BusRoleRecord.verify|verify} messages.
+         * @param message BusRoleRecord message or plain object to encode
+         * @param [writer] Writer to encode to
+         * @returns Writer
+         */
+        public static encodeDelimited(message: st3215.IBusRoleRecord, writer?: $protobuf.Writer): $protobuf.Writer;
+
+        /**
+         * Decodes a BusRoleRecord message from the specified reader or buffer.
+         * @param reader Reader or buffer to decode from
+         * @param [length] Message length if known beforehand
+         * @returns BusRoleRecord
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decode(reader: ($protobuf.Reader|Uint8Array), length?: number): st3215.BusRoleRecord;
+
+        /**
+         * Decodes a BusRoleRecord message from the specified reader or buffer, length delimited.
+         * @param reader Reader or buffer to decode from
+         * @returns BusRoleRecord
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        public static decodeDelimited(reader: ($protobuf.Reader|Uint8Array)): st3215.BusRoleRecord;
+
+        /**
+         * Verifies a BusRoleRecord message.
+         * @param message Plain object to verify
+         * @returns `null` if valid, otherwise the reason why it is not
+         */
+        public static verify(message: { [k: string]: any }): (string|null);
+
+        /**
+         * Creates a BusRoleRecord message from a plain object. Also converts values to their respective internal types.
+         * @param object Plain object
+         * @returns BusRoleRecord
+         */
+        public static fromObject(object: { [k: string]: any }): st3215.BusRoleRecord;
+
+        /**
+         * Creates a plain object from a BusRoleRecord message. Also converts values to other types if specified.
+         * @param message BusRoleRecord
+         * @param [options] Conversion options
+         * @returns Plain object
+         */
+        public static toObject(message: st3215.BusRoleRecord, options?: $protobuf.IConversionOptions): { [k: string]: any };
+
+        /**
+         * Converts this BusRoleRecord to JSON.
+         * @returns JSON object
+         */
+        public toJSON(): { [k: string]: any };
+
+        /**
+         * Gets the default type url for BusRoleRecord
          * @param [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
          * @returns The default type url
          */

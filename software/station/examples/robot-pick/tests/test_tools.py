@@ -41,18 +41,18 @@ def test_find_objects_and_hints(tools):
     r = tools.call("find_objects", {"query": "red ball"})
     assert r["ok"] and [o["label"] for o in r["objects"]] == ["ball"]
     o = r["objects"][0]
-    assert o["status"] == "present" and o["reachable"] and o["colour"] == "red"
-    assert "within reach" in o["position_hint"] and "left" in o["position_hint"]
+    assert o["status"] == "present" and o["colour"] == "red" and "reachable" not in o
+    assert "left" in o["position_hint"] and "reach" not in o["position_hint"]
     assert len(tools.call("find_objects", {"query": ""})["objects"]) == 3
-    assert position_hint(0.25, 0.0, (0.09, 0.155)).endswith("too far to reach")
+    assert position_hint(0.25, 0.0) == "25 cm out, straight ahead"  # no reach verdict: the safety layer decides
 
 
 def test_plan_grasp_feasible_and_not(tools):
     ids = {o["label"]: o["id"] for o in tools.call("find_objects", {"query": ""})["objects"]}
     ok = tools.call("plan_grasp", {"object_id": ids["ball"]})
     assert ok["feasible"] and ok["plan_id"] in tools.plans
-    far = tools.call("plan_grasp", {"object_id": ids["cube"]})
-    assert not far["feasible"] and far["plan_id"] is None and "too far" in far["reason"]
+    far = tools.call("plan_grasp", {"object_id": ids["cube"]})  # 19+ cm out: no reach band refuses it
+    assert far["feasible"] and far["plan_id"] in tools.plans
     wide = tools.call("plan_grasp", {"object_id": ids["cup"]})
     assert not wide["feasible"] and "wider than the jaws" in wide["reason"]
     assert not tools.call("plan_grasp", {"object_id": 999})["ok"]
@@ -168,10 +168,11 @@ def test_api_rerun_launch_is_local_only(tools, monkeypatch):
 
 class FakeSafe:
     def __init__(self, answers):
-        self.answers, self.moves = list(answers), []
+        self.answers, self.moves, self.recovering = list(answers), [], []
 
-    def move_to(self, T, gripper=None, *, label=""):
+    def move_to(self, T, gripper=None, *, label="", recover=False):
         self.moves.append(label)
+        self.recovering.append(recover)
         return {"ok": True} if not self.answers else self.answers.pop(0)
 
 
@@ -620,3 +621,131 @@ def test_rerun_drawing_of_work_area_and_paths():
             "target": {"position_m": [0.12, 0, 0.08]}}
     viz.log_motion(path, [{**path, "id": 1, "status": "reached"}, path])
     viz.log_motion(None)
+
+
+def test_pictures_are_this_runs_only(tools, tmp_path):
+    """Before this run's first look: 404, never an earlier run's picture (it looked current)."""
+    httpd, base = _serve_api(tools)
+    try:
+        for path in ("/frame.jpg", "/depth.jpg", "/anaglyph.jpg"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(base + path)
+            assert e.value.code == 404 and "this run" in json.load(e.value)["error"]
+        f = tmp_path / "frame.jpg"
+        f.write_bytes(b"\xff\xd8 this run")
+        tools.last_frame = str(f)
+        assert urllib.request.urlopen(base + "/frame.jpg").read() == b"\xff\xd8 this run"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_uncalibrated_arm_error_names_the_motor(monkeypatch):
+    from robot_pick.arm.driver import _Http
+
+    h = _Http("http://x/api/v1", "A1")
+    monkeypatch.setattr(h, "call", lambda *a, **k: [{"id": "A1", "calibrated": False, "uncalibrated_motors": [7]}])
+    with pytest.raises(RuntimeError, match=r"motor\(s\) 7 have no saved range"):
+        h.state()
+
+
+# -- robot profiles ------------------------------------------------------------------------------
+
+def test_robot_profiles_have_their_own_arm_calibration_and_memory(tmp_path):
+    import robot_pick
+    from robot_pick import ROOT, apply_robot, calib_path, detect_robot, load_config, robot_data_path
+
+    a, b = load_config(robot="elrobot-12v"), load_config(robot="elrobot-7v4")
+    assert a["arm_api"]["arm_id"] == "5B8E113005" and b["arm_api"]["arm_id"] == "5B61037142"
+    assert a["safety"]["min_supply_v"] == 10 and b["safety"]["min_supply_v"] == 5.5
+    assert a["safety"]["speed_fraction"] == b["safety"]["speed_fraction"]  # shared unless a profile overrides it
+    assert calib_path("stereo.npz") == ROOT / "calib" / "elrobot-7v4" / "stereo.npz"  # the last one applied
+    assert robot_data_path("objects.db") == ROOT / "data" / "elrobot-7v4" / "objects.db"
+    apply_robot(a, "elrobot-12v")
+    assert calib_path("hand_eye.npz").parent.name == "elrobot-12v"
+    with pytest.raises(ValueError):
+        load_config(robot="nope")
+    # auto: the profile whose arm the station sees; none or no answer: the first one
+    assert detect_robot(a, [{"id": "5B61037142"}])[0] == "elrobot-7v4"
+    assert detect_robot(a, [{"id": "5B8E113005"}, {"id": "X"}])[0] == "elrobot-12v"
+    assert detect_robot(a, [])[0] == "elrobot-12v"
+    import unittest.mock as um
+
+    with um.patch.object(robot_pick, "connected_arms", lambda cfg, timeout=2.0: None):  # arm API down
+        name, why = detect_robot(a)
+        assert name == "elrobot-12v" and "not answering" in why
+    assert "all connected" in detect_robot(a, [{"id": "5B8E113005"}, {"id": "5B61037142"}])[1]
+    robot_pick.apply_robot(load_config(), CFG["robot"])  # back to the suite's profile
+
+
+def test_switching_robots_over_the_api(tools, monkeypatch):
+    import robot_pick
+
+    monkeypatch.setattr(robot_pick, "connected_arms", lambda cfg, timeout=2.0: [
+        {"id": "5B61037142", "calibrated": False, "uncalibrated_motors": [7]}])
+    httpd, base = _serve_api(tools)
+    httpd.preload = False
+
+    def post(name):
+        req = urllib.request.Request(f"{base}/robot", data=json.dumps({"name": name}).encode(), method="POST")
+        try:
+            return json.load(urllib.request.urlopen(req))
+        except urllib.error.HTTPError as e:
+            return {"status": e.code, **json.load(e)}
+    try:
+        r = _get(base, "/robots")
+        rows = {x["name"]: x for x in r["robots"]}
+        assert rows["elrobot-7v4"]["connected"] and rows["elrobot-7v4"]["uncalibrated_motors"] == [7]
+        assert not rows["elrobot-12v"]["connected"] and set(rows["elrobot-12v"]["calibration"]) == {"stereo", "hand_eye", "self_mask"}
+        tools.last_frame = "old.jpg"
+        r = post("elrobot-7v4")
+        assert r["ok"] and r["arm_id"] == "5B61037142" and tools.cfg["robot"] == "elrobot-7v4"
+        assert tools.last_frame is None and _get(base, "/status")["robot"] == "elrobot-7v4"
+        assert _get(base, "/robots")["active"] == "elrobot-7v4"
+        assert post("nope")["status"] == 409
+        tools.held = {"label": "ball"}
+        assert "put it down" in post("elrobot-12v")["error"] and tools.cfg["robot"] == "elrobot-7v4"
+        tools.held = None
+        assert post("elrobot-12v")["ok"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        robot_pick.apply_robot(robot_pick.load_config(), CFG["robot"])
+
+
+def test_a_look_needs_no_arm_and_no_hand_eye_calibration(tmp_path, monkeypatch):
+    """Pictures, depth and 2D detections come from the cameras alone: with the arm API away and no
+    camera-on-gripper calibration a look still gives them, only without object positions."""
+    import robot_pick.app.scene as scene
+    from robot_pick.perception.detect import Box2D
+
+    monkeypatch.setattr(scene, "ROOT", tmp_path)
+    img = np.full((240, 320, 3), 128, np.uint8)
+
+    class NoArm:
+        def state(self):
+            raise RuntimeError("arm 5B61037142 not on the station: []")
+
+    s = scene.Scene.__new__(scene.Scene)
+    s.cfg, s.arm, s.T_tool_cam = CFG, NoArm(), None
+    s.cam = NS(read=lambda: (img, img, 0.0))
+    s.depth = NS(compute=lambda a, b: (img, np.full((240, 320), 0.3, np.float32), np.eye(3)), last_right=img,
+                 rect=NS(baseline_m=0.07))
+    s.detector = NS(detect=lambda image, prompts: [Box2D("ball", 0.9, (10, 10, 60, 60))])
+    s.db, s.self_mask, s.mask_gripper, s.server, s.rerun, s.last_log = ObjectDB(":memory:"), None, None, None, False, None
+    r = s.observe(["ball"], settle_s=0)
+    assert r["objects"] == [] and r["footprint"] is None and "camera-on-gripper" in r["no_pose"]
+    assert any(d.label == "ball" for _, d, _ in r["detections"])
+    assert r["depth_image"].is_file() and r["frame"].is_file() and r["anaglyph_image"].is_file()
+    s.T_tool_cam = np.eye(4)  # calibrated, but the arm API is away: the reason says so
+    assert "arm pose unavailable" in s.observe(["ball"], settle_s=0)["no_pose"]
+
+
+def test_look_tool_never_moves_the_arm(tools, monkeypatch):
+    calls = []
+    monkeypatch.setattr(tools, "_look", lambda prompts: calls.append(prompts) or {
+        "objects": [], "detections": [], "no_pose": "no camera-on-gripper calibration", "frame": "f.jpg"})
+    monkeypatch.setattr("robot_pick.app.scene.go_view", lambda cfg, safe: pytest.fail("look must not move the arm"))
+    r = tools.call("look", {"look_for": ["red ball"]})
+    assert r["ok"] and r["moved_to_view"] is False and r["positions"] is False and calls
+    assert "camera-on-gripper" in r["no_positions_because"]

@@ -401,8 +401,9 @@ read as more than 2 cm high in a wedge at the bottom left.
 - No CLIP embeddings: the cut list drops them, and colour comes from HSV.
 
 **Reach:** a gripper-down hover (view → above → hover, all through the safety layer) reaches 8–16 cm
-from the base axis, in front (IK scan). `touch.reach_r_m: [0.09, 0.155]`. The live view draws that band.
-The camera sees far more of the table than the arm can reach.
+from the base axis, in front (IK scan). `touch.reach_r_m: [0.09, 0.155]`. The camera sees far more of
+the table than the arm can reach. **Since 2026-12-06 this band is informational only:** nothing in the
+picker refuses an object for its distance (see the last section).
 
 **Commands:**
 - `self-mask`: read-only.
@@ -504,3 +505,107 @@ Tests: 87 passing.
   Asking for it by name (look_for / the query) is what makes the name stick.
 
 Tests: 95 passing.
+
+## Two robots (2026-12-06)
+
+The leader arm `5B61037142` was rebuilt as a second follower. It has 7.4 V servos and its own
+USB2.0_CAM1 stereo cameras (1920×1080 at 30 fps, AVFoundation indices 0 and 1).
+- **Profiles.** `config.yaml` now has a profile per robot under `robots:`: `elrobot-12v` (the original,
+  `5B8E113005`) and `elrobot-7v4`. Each has its own calibration folder, `calib/<name>/`, and its own
+  object memory, `data/<name>/objects.db`.
+- **Original robot's files.** The calibration results named above (`calib/stereo.npz`,
+  `calib/hand_eye.npz`, the self mask) moved to `calib/elrobot-12v/`.
+- **Choosing the profile.** `serve` and every command pick the profile whose arm is connected.
+  `--robot` overrides that, and the Robot Pick page can switch.
+- **Same workflow.** Every robot is calibrated with the same commands, each with its own
+  `--robot <name>`, and its files go to its own `calib/<name>/`. The stereo calibration that
+  overwrote `calib/stereo.npz` on 2026-12-06 was the new robot's, so it moved to `calib/elrobot-7v4/`.
+  The old robot's committed file went back to `calib/elrobot-12v/`. `elrobot-7v4` still needs its
+  hand-eye and self-mask calibration.
+- **Arm role.** Leader or follower is now stored per arm on the Station: the Role picker on each arm's
+  card on the Station page, kept across restarts in the `st3215/roles` queue. Auto guesses from the
+  supply voltage, which reads the rebuilt 7.4 V arm as a leader, so it is set to Follower there. The
+  arm API's `GET /arms` reports `role` and `role_source` (`station` or `voltage`) and
+  `uncalibrated_motors`. The Robot Pick page asks to set the role when the active robot's arm is a
+  leader. The `FOLLOWER_ARMS` setting is gone.
+- **Motor 7 calibration.** Motor 7 (the wrist roll) was once saved with a 52-step range, which made the
+  arm "not calibrated". Auto Calibrate drives motor 7 with a current limit of 15, and on 7.4 V servos it
+  may stall at once. Check that every motor goes 0–100 % before Save.
+- **Pictures.** The API no longer serves an earlier run's pictures. They looked current while every new
+  look was failing.
+
+## Recovery route (2026-12-06)
+
+`home` was blocked from a stretched-out pose: shoulder forward at 91°, elbow folded back, tool 37.8 cm
+out and 9.6 cm up. Straight to `ready`, joint 2 would turn 121° and the tool would swing 42.5 cm out
+of the 40 cm sphere. Going to `ready` first, the old fallback, was blocked the same way.
+- **Route.** `SafeArm.plan_route` follows the tool's straight line to the `ready` tool point. Damped
+  least squares keeps the tool on that line, while the null space pulls the joints toward `ready`. A
+  binary search then cuts that fine path into the fewest straight joint moves that each pass the checks.
+  From that pose: 2 moves, the tool 39.1 → 37.5 → 34.5 cm from the centre.
+- **Waypoint rules.** Waypoints skip the target box and sphere checks. A joint already inside its 5°
+  limit margin may stay there if it moves no closer to the limit. Every path rule still holds, and the
+  last move gets the full check.
+- **Where it is used.** `move_to(..., recover=True)` tries the move; if it is blocked by anything but
+  the target itself, it routes to `ready` and tries again. `go_home`, the view pose (looks, scans) and
+  `arm-goto` use it. `arm-goto ready` routes directly.
+- **One confirmation.** The route is printed and confirmed once. Each move is still checked, recorded
+  and health-checked, and the first one that fails stops the route.
+- **Jaw clearance.** The two jaw links' URDF frames are their CAD origins, 41–43 cm from the jaws. The
+  table check measured those frames, so at that pose a jaw read 8.7 cm *under* the table. It now
+  measures each jaw at its centre of mass (`RobotModel.body_points`). This was probably also the
+  "jaw −5.6 cm" block seen earlier on 2026-12-06.
+
+## Objects not stored on elrobot-7v4, and the depth correction (2026-12-06)
+
+- **Ball "not stored".** A red ball at 0.97 was not stored, nor was anything else. Object points must
+  lie between 5 mm above the local table and 1 cm below the jaw tips, the cap that keeps the jaws out.
+  The arm model put the jaw tips at z −0.6 cm (joints [2, −83.5, 81.4, 26.3, −23.8, 12.7, 21.9]), so the
+  cap sat at −1.6 cm. The local table is clamped to within ±1.5 cm of z = 0, so the window was empty.
+  - The cap now steps aside by itself when the model puts the jaws under 3 cm (`scene.jaw_cap`).
+  - It can be switched off with `detect.cap_below_jaws`, and it is off for elrobot-7v4.
+  - A detection that is not stored now says why: pixels without depth, under the self mask, too low,
+    or above the cap.
+- **This robot's arm model is still off.** `calib/elrobot-7v4/hand_eye.npz` and `self_mask.npz` are the
+  old robot's (Dec 5), and the hand is mounted 90° off on joint 5. Object positions on this robot are
+  not to be trusted until the joint-5 offset is in and its hand-eye and self mask are redone.
+- **Depth correction (optional).** `depth-calib-capture` (:8073) and `depth-calib-solve` fit a correction
+  from board views: true disparity = scale × measured + a cubic in the pixel position. It goes to
+  `<calib_dir>/depth_correction.npz`, and every depth map then uses it.
+  - It is ignored if the stereo calibration or the depth net changes, and `depth.correction: false`
+    switches it off.
+  - Solve reports the corner depth error without it, with it, and on views left out of the fit. It is
+    not saved when it does not beat raw depth on the held-out views.
+  - The fitted offset is held to the range seen at the corners, so it cannot run away outside them.
+  - On synthetic views with a known warp and a 0.97 scale: median |error| 3.2 mm → 0.11 mm
+    (0.14 mm held out).
+
+## No reach limit, no dropped small objects, table from the depth (2026-12-06)
+
+- **No reach limit in the picker.** `plan_grasp` refused a ball 19 cm out as beyond "reach 9-16 cm",
+  a band from the old robot's IK scan that ignored `station.yaml`'s work area. The check is gone from
+  `plan_grasp`, `find_and_refine`, the find_objects hints and the touch prompt. What can be reached is
+  now decided only by the IK, the safety layer and the Station's work area at the moment of the move.
+- **Small objects are never dropped.** Before, an object whose depth points all lay within 5 mm of the
+  table (a coin, a flat sticker, or anything the pose error put "into" the table) gave no object.
+  - Now `localize` lays such a detection on the table where its box is (from its depth points, or the
+    box's rays when there are too few), stores it with `flat=True`, and says "height not measured".
+  - `plan_grasp` no longer refuses low objects; their grasp goes to the lowest safe tip height
+    (`grasp.min_tip_z_m`).
+  - The only drop left: more than 60 % of the box is the gripper itself (under the self mask or above
+    the jaw cap).
+  - Boxes larger than `detect.max_box_frac` of the image are still dropped earlier, as "too big".
+- **Table plane from the depth.** On elrobot-7v4 the camera pose (arm model × the old hand-eye) put the
+  table tilted and centimetres off z = 0, so heights were wrong and objects read as sunk.
+  - Every look now fits the table in the depth (`perception/table.py`). It uses RANSAC over
+    near-horizontal planes, leaving out the detections and the self mask.
+  - It then corrects the camera pose with the smallest turn and lift that put that plane at z = 0, level.
+  - The look prints the tilt and offset it found and whether it was used. Config `table:` sets
+    `align`, `min_inlier_frac` 0.25, `max_tilt_deg` 20 and `max_shift_m` 0.08. A fit beyond those is
+    not used.
+  - Tests: a pose 4–6° and 1–3 cm off is brought back to under 0.3° and 1.5 mm. Heights come out within
+    4 mm, including through `Scene.observe`.
+  - This fixes heights and tilt, not x/y: an x/y error from the wrong hand-eye remains until it is
+    redone.
+
+Tests: 168 passing (robot-pick); arm API 145 passing, plus the one timing test that already failed.

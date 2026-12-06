@@ -1323,6 +1323,14 @@ impl St3215Port {
             Bytes::from_static(&[DEFAULT_OVERLOAD_TORQUE]),
         )
         .await?;
+        // Set Protection Time (how long the overload torque may last)
+        all_verified &= Self::reg_write_with_action(
+            port,
+            motor_id,
+            protocol::EepromRegister::ProtectionTime,
+            Bytes::from_static(&[DEFAULT_PROTECTION_TIME]),
+        )
+        .await?;
 
         // Set Acceleration in RAM (best-effort: some motor firmware clamps this register,
         // so verify mismatches must not fail the whole freeze).

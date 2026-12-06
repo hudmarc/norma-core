@@ -6232,6 +6232,7 @@ export const st3215 = $root.st3215 = (() => {
              * @property {Long|null} [appStartId] BusState appStartId
              * @property {Array.<st3215.InferenceState.IMotorState>|null} [motors] BusState motors
              * @property {st3215.IAutoCalibrationState|null} [autoCalibration] BusState autoCalibration
+             * @property {st3215.BusRole|null} [role] BusState role
              */
 
             /**
@@ -6299,6 +6300,14 @@ export const st3215 = $root.st3215 = (() => {
             BusState.prototype.autoCalibration = null;
 
             /**
+             * BusState role.
+             * @member {st3215.BusRole} role
+             * @memberof st3215.InferenceState.BusState
+             * @instance
+             */
+            BusState.prototype.role = 0;
+
+            /**
              * Creates a new BusState instance using the specified properties.
              * @function create
              * @memberof st3215.InferenceState.BusState
@@ -6339,6 +6348,8 @@ export const st3215 = $root.st3215 = (() => {
                         $root.st3215.InferenceState.MotorState.encode(message.motors[i], writer.uint32(/* id 10, wireType 2 =*/82).fork(), q + 1).ldelim();
                 if (message.autoCalibration != null && Object.hasOwnProperty.call(message, "autoCalibration"))
                     $root.st3215.AutoCalibrationState.encode(message.autoCalibration, writer.uint32(/* id 20, wireType 2 =*/162).fork(), q + 1).ldelim();
+                if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                    writer.uint32(/* id 21, wireType 0 =*/168).int32(message.role);
                 return writer;
             };
 
@@ -6415,6 +6426,10 @@ export const st3215 = $root.st3215 = (() => {
                             message.autoCalibration = $root.st3215.AutoCalibrationState.decode(reader, reader.uint32(), undefined, long + 1);
                             break;
                         }
+                    case 21: {
+                            message.role = reader.int32();
+                            break;
+                        }
                     default:
                         reader.skipType(tag & 7, long);
                         break;
@@ -6487,6 +6502,15 @@ export const st3215 = $root.st3215 = (() => {
                     if (error)
                         return "autoCalibration." + error;
                 }
+                if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                    switch (message.role) {
+                    default:
+                        return "role: enum value expected";
+                    case 0:
+                    case 1:
+                    case 2:
+                        break;
+                    }
                 return null;
             };
 
@@ -6555,6 +6579,26 @@ export const st3215 = $root.st3215 = (() => {
                         throw TypeError(".st3215.InferenceState.BusState.autoCalibration: object expected");
                     message.autoCalibration = $root.st3215.AutoCalibrationState.fromObject(object.autoCalibration, long + 1);
                 }
+                switch (object.role) {
+                default:
+                    if (typeof object.role === "number") {
+                        message.role = object.role;
+                        break;
+                    }
+                    break;
+                case "BUS_ROLE_AUTO":
+                case 0:
+                    message.role = 0;
+                    break;
+                case "BUS_ROLE_LEADER":
+                case 1:
+                    message.role = 1;
+                    break;
+                case "BUS_ROLE_FOLLOWER":
+                case 2:
+                    message.role = 2;
+                    break;
+                }
                 return message;
             };
 
@@ -6595,6 +6639,7 @@ export const st3215 = $root.st3215 = (() => {
                     } else
                         object.appStartId = options.longs === String ? "0" : typeof BigInt !== "undefined" && options.longs === BigInt ? BigInt("0") : 0;
                     object.autoCalibration = null;
+                    object.role = options.enums === String ? "BUS_ROLE_AUTO" : 0;
                 }
                 if (message.bus != null && Object.hasOwnProperty.call(message, "bus"))
                     object.bus = $root.st3215.ST3215Bus.toObject(message.bus, options, q + 1);
@@ -6626,6 +6671,8 @@ export const st3215 = $root.st3215 = (() => {
                 }
                 if (message.autoCalibration != null && Object.hasOwnProperty.call(message, "autoCalibration"))
                     object.autoCalibration = $root.st3215.AutoCalibrationState.toObject(message.autoCalibration, options, q + 1);
+                if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                    object.role = options.enums === String ? $root.st3215.BusRole[message.role] === undefined ? message.role : $root.st3215.BusRole[message.role] : message.role;
                 return object;
             };
 
@@ -6677,6 +6724,7 @@ export const st3215 = $root.st3215 = (() => {
          * @property {st3215.IST3215SyncWriteCommand|null} [syncWrite] Command syncWrite
          * @property {st3215.IAutoCalibrateCommand|null} [autoCalibrate] Command autoCalibrate
          * @property {st3215.IStopAutoCalibrateCommand|null} [stopAutoCalibrate] Command stopAutoCalibrate
+         * @property {st3215.ISetBusRoleCommand|null} [setRole] Command setRole
          */
 
         /**
@@ -6775,6 +6823,14 @@ export const st3215 = $root.st3215 = (() => {
         Command.prototype.stopAutoCalibrate = null;
 
         /**
+         * Command setRole.
+         * @member {st3215.ISetBusRoleCommand|null|undefined} setRole
+         * @memberof st3215.Command
+         * @instance
+         */
+        Command.prototype.setRole = null;
+
+        /**
          * Creates a new Command instance using the specified properties.
          * @function create
          * @memberof st3215.Command
@@ -6822,6 +6878,8 @@ export const st3215 = $root.st3215 = (() => {
                 $root.st3215.AutoCalibrateCommand.encode(message.autoCalibrate, writer.uint32(/* id 17, wireType 2 =*/138).fork(), q + 1).ldelim();
             if (message.stopAutoCalibrate != null && Object.hasOwnProperty.call(message, "stopAutoCalibrate"))
                 $root.st3215.StopAutoCalibrateCommand.encode(message.stopAutoCalibrate, writer.uint32(/* id 18, wireType 2 =*/146).fork(), q + 1).ldelim();
+            if (message.setRole != null && Object.hasOwnProperty.call(message, "setRole"))
+                $root.st3215.SetBusRoleCommand.encode(message.setRole, writer.uint32(/* id 19, wireType 2 =*/154).fork(), q + 1).ldelim();
             return writer;
         };
 
@@ -6910,6 +6968,10 @@ export const st3215 = $root.st3215 = (() => {
                     }
                 case 18: {
                         message.stopAutoCalibrate = $root.st3215.StopAutoCalibrateCommand.decode(reader, reader.uint32(), undefined, long + 1);
+                        break;
+                    }
+                case 19: {
+                        message.setRole = $root.st3215.SetBusRoleCommand.decode(reader, reader.uint32(), undefined, long + 1);
                         break;
                     }
                 default:
@@ -7004,6 +7066,11 @@ export const st3215 = $root.st3215 = (() => {
                 if (error)
                     return "stopAutoCalibrate." + error;
             }
+            if (message.setRole != null && Object.hasOwnProperty.call(message, "setRole")) {
+                let error = $root.st3215.SetBusRoleCommand.verify(message.setRole, long + 1);
+                if (error)
+                    return "setRole." + error;
+            }
             return null;
         };
 
@@ -7072,6 +7139,11 @@ export const st3215 = $root.st3215 = (() => {
                     throw TypeError(".st3215.Command.stopAutoCalibrate: object expected");
                 message.stopAutoCalibrate = $root.st3215.StopAutoCalibrateCommand.fromObject(object.stopAutoCalibrate, long + 1);
             }
+            if (object.setRole != null) {
+                if (!$util.isObject(object.setRole))
+                    throw TypeError(".st3215.Command.setRole: object expected");
+                message.setRole = $root.st3215.SetBusRoleCommand.fromObject(object.setRole, long + 1);
+            }
             return message;
         };
 
@@ -7103,6 +7175,7 @@ export const st3215 = $root.st3215 = (() => {
                 object.syncWrite = null;
                 object.autoCalibrate = null;
                 object.stopAutoCalibrate = null;
+                object.setRole = null;
             }
             if (message.targetBusSerial != null && Object.hasOwnProperty.call(message, "targetBusSerial"))
                 object.targetBusSerial = message.targetBusSerial;
@@ -7124,6 +7197,8 @@ export const st3215 = $root.st3215 = (() => {
                 object.autoCalibrate = $root.st3215.AutoCalibrateCommand.toObject(message.autoCalibrate, options, q + 1);
             if (message.stopAutoCalibrate != null && Object.hasOwnProperty.call(message, "stopAutoCalibrate"))
                 object.stopAutoCalibrate = $root.st3215.StopAutoCalibrateCommand.toObject(message.stopAutoCalibrate, options, q + 1);
+            if (message.setRole != null && Object.hasOwnProperty.call(message, "setRole"))
+                object.setRole = $root.st3215.SetBusRoleCommand.toObject(message.setRole, options, q + 1);
             return object;
         };
 
@@ -7154,6 +7229,617 @@ export const st3215 = $root.st3215 = (() => {
         };
 
         return Command;
+    })();
+
+    /**
+     * BusRole enum.
+     * @name st3215.BusRole
+     * @enum {number}
+     * @property {number} BUS_ROLE_AUTO=0 BUS_ROLE_AUTO value
+     * @property {number} BUS_ROLE_LEADER=1 BUS_ROLE_LEADER value
+     * @property {number} BUS_ROLE_FOLLOWER=2 BUS_ROLE_FOLLOWER value
+     */
+    st3215.BusRole = (function() {
+        const valuesById = {}, values = Object.create(valuesById);
+        values[valuesById[0] = "BUS_ROLE_AUTO"] = 0;
+        values[valuesById[1] = "BUS_ROLE_LEADER"] = 1;
+        values[valuesById[2] = "BUS_ROLE_FOLLOWER"] = 2;
+        return values;
+    })();
+
+    st3215.SetBusRoleCommand = (function() {
+
+        /**
+         * Properties of a SetBusRoleCommand.
+         * @memberof st3215
+         * @interface ISetBusRoleCommand
+         * @property {st3215.BusRole|null} [role] SetBusRoleCommand role
+         */
+
+        /**
+         * Constructs a new SetBusRoleCommand.
+         * @memberof st3215
+         * @classdesc Represents a SetBusRoleCommand.
+         * @implements ISetBusRoleCommand
+         * @constructor
+         * @param {st3215.ISetBusRoleCommand=} [properties] Properties to set
+         */
+        function SetBusRoleCommand(properties) {
+            if (properties)
+                for (let keys = Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        }
+
+        /**
+         * SetBusRoleCommand role.
+         * @member {st3215.BusRole} role
+         * @memberof st3215.SetBusRoleCommand
+         * @instance
+         */
+        SetBusRoleCommand.prototype.role = 0;
+
+        /**
+         * Creates a new SetBusRoleCommand instance using the specified properties.
+         * @function create
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {st3215.ISetBusRoleCommand=} [properties] Properties to set
+         * @returns {st3215.SetBusRoleCommand} SetBusRoleCommand instance
+         */
+        SetBusRoleCommand.create = function create(properties) {
+            return new SetBusRoleCommand(properties);
+        };
+
+        /**
+         * Encodes the specified SetBusRoleCommand message. Does not implicitly {@link st3215.SetBusRoleCommand.verify|verify} messages.
+         * @function encode
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {st3215.ISetBusRoleCommand} message SetBusRoleCommand message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SetBusRoleCommand.encode = function encode(message, writer, q) {
+            if (!writer)
+                writer = $Writer.create();
+            if (q === undefined)
+                q = 0;
+            if (q > $util.recursionLimit)
+                throw Error("max depth exceeded");
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                writer.uint32(/* id 1, wireType 0 =*/8).int32(message.role);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified SetBusRoleCommand message, length delimited. Does not implicitly {@link st3215.SetBusRoleCommand.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {st3215.ISetBusRoleCommand} message SetBusRoleCommand message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        SetBusRoleCommand.encodeDelimited = function encodeDelimited(message, writer) {
+            return this.encode(message, writer && writer.len ? writer.fork() : writer).ldelim();
+        };
+
+        /**
+         * Decodes a SetBusRoleCommand message from the specified reader or buffer.
+         * @function decode
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {st3215.SetBusRoleCommand} SetBusRoleCommand
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SetBusRoleCommand.decode = function decode(reader, length, error, long) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (long === undefined)
+                long = 0;
+            if (long > $Reader.recursionLimit)
+                throw Error("maximum nesting depth exceeded");
+            let end, message;
+            if (length === undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = new $root.st3215.SetBusRoleCommand();
+            while (reader.pos < end) {
+                let tag = reader.uint32();
+                if (tag === error)
+                    break;
+                switch (tag >>> 3) {
+                case 1: {
+                        message.role = reader.int32();
+                        break;
+                    }
+                default:
+                    reader.skipType(tag & 7, long);
+                    break;
+                }
+            }
+            if (length !== undefined) {
+                if (reader.pos !== end)
+                    throw RangeError("index out of range");
+                reader.len = length;
+            }
+            return message;
+        };
+
+        /**
+         * Decodes a SetBusRoleCommand message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {st3215.SetBusRoleCommand} SetBusRoleCommand
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        SetBusRoleCommand.decodeDelimited = function decodeDelimited(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.uint32());
+        };
+
+        /**
+         * Verifies a SetBusRoleCommand message.
+         * @function verify
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        SetBusRoleCommand.verify = function verify(message, long) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (long === undefined)
+                long = 0;
+            if (long > $util.recursionLimit)
+                return "maximum nesting depth exceeded";
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                switch (message.role) {
+                default:
+                    return "role: enum value expected";
+                case 0:
+                case 1:
+                case 2:
+                    break;
+                }
+            return null;
+        };
+
+        /**
+         * Creates a SetBusRoleCommand message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {st3215.SetBusRoleCommand} SetBusRoleCommand
+         */
+        SetBusRoleCommand.fromObject = function fromObject(object, long) {
+            if (object instanceof $root.st3215.SetBusRoleCommand)
+                return object;
+            if (!$util.isObject(object))
+                throw TypeError(".st3215.SetBusRoleCommand: object expected");
+            if (long === undefined)
+                long = 0;
+            if (long > $util.recursionLimit)
+                throw Error("maximum nesting depth exceeded");
+            let message = new $root.st3215.SetBusRoleCommand();
+            switch (object.role) {
+            default:
+                if (typeof object.role === "number") {
+                    message.role = object.role;
+                    break;
+                }
+                break;
+            case "BUS_ROLE_AUTO":
+            case 0:
+                message.role = 0;
+                break;
+            case "BUS_ROLE_LEADER":
+            case 1:
+                message.role = 1;
+                break;
+            case "BUS_ROLE_FOLLOWER":
+            case 2:
+                message.role = 2;
+                break;
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a SetBusRoleCommand message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {st3215.SetBusRoleCommand} message SetBusRoleCommand
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        SetBusRoleCommand.toObject = function toObject(message, options, q) {
+            if (!options)
+                options = {};
+            if (q === undefined)
+                q = 0;
+            if (q > $util.recursionLimit)
+                throw Error("max depth exceeded");
+            let object = {};
+            if (options.defaults)
+                object.role = options.enums === String ? "BUS_ROLE_AUTO" : 0;
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                object.role = options.enums === String ? $root.st3215.BusRole[message.role] === undefined ? message.role : $root.st3215.BusRole[message.role] : message.role;
+            return object;
+        };
+
+        /**
+         * Converts this SetBusRoleCommand to JSON.
+         * @function toJSON
+         * @memberof st3215.SetBusRoleCommand
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        SetBusRoleCommand.prototype.toJSON = function toJSON() {
+            return this.constructor.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the default type url for SetBusRoleCommand
+         * @function getTypeUrl
+         * @memberof st3215.SetBusRoleCommand
+         * @static
+         * @param {string} [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns {string} The default type url
+         */
+        SetBusRoleCommand.getTypeUrl = function getTypeUrl(typeUrlPrefix) {
+            if (typeUrlPrefix === undefined) {
+                typeUrlPrefix = "type.googleapis.com";
+            }
+            return typeUrlPrefix + "/st3215.SetBusRoleCommand";
+        };
+
+        return SetBusRoleCommand;
+    })();
+
+    st3215.BusRoleRecord = (function() {
+
+        /**
+         * Properties of a BusRoleRecord.
+         * @memberof st3215
+         * @interface IBusRoleRecord
+         * @property {Long|null} [localStampNs] BusRoleRecord localStampNs
+         * @property {string|null} [busSerial] BusRoleRecord busSerial
+         * @property {st3215.BusRole|null} [role] BusRoleRecord role
+         */
+
+        /**
+         * Constructs a new BusRoleRecord.
+         * @memberof st3215
+         * @classdesc Represents a BusRoleRecord.
+         * @implements IBusRoleRecord
+         * @constructor
+         * @param {st3215.IBusRoleRecord=} [properties] Properties to set
+         */
+        function BusRoleRecord(properties) {
+            if (properties)
+                for (let keys = Object.keys(properties), i = 0; i < keys.length; ++i)
+                    if (properties[keys[i]] != null && keys[i] !== "__proto__")
+                        this[keys[i]] = properties[keys[i]];
+        }
+
+        /**
+         * BusRoleRecord localStampNs.
+         * @member {Long} localStampNs
+         * @memberof st3215.BusRoleRecord
+         * @instance
+         */
+        BusRoleRecord.prototype.localStampNs = $util.Long ? $util.Long.fromBits(0,0,true) : 0;
+
+        /**
+         * BusRoleRecord busSerial.
+         * @member {string} busSerial
+         * @memberof st3215.BusRoleRecord
+         * @instance
+         */
+        BusRoleRecord.prototype.busSerial = "";
+
+        /**
+         * BusRoleRecord role.
+         * @member {st3215.BusRole} role
+         * @memberof st3215.BusRoleRecord
+         * @instance
+         */
+        BusRoleRecord.prototype.role = 0;
+
+        /**
+         * Creates a new BusRoleRecord instance using the specified properties.
+         * @function create
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {st3215.IBusRoleRecord=} [properties] Properties to set
+         * @returns {st3215.BusRoleRecord} BusRoleRecord instance
+         */
+        BusRoleRecord.create = function create(properties) {
+            return new BusRoleRecord(properties);
+        };
+
+        /**
+         * Encodes the specified BusRoleRecord message. Does not implicitly {@link st3215.BusRoleRecord.verify|verify} messages.
+         * @function encode
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {st3215.IBusRoleRecord} message BusRoleRecord message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        BusRoleRecord.encode = function encode(message, writer, q) {
+            if (!writer)
+                writer = $Writer.create();
+            if (q === undefined)
+                q = 0;
+            if (q > $util.recursionLimit)
+                throw Error("max depth exceeded");
+            if (message.localStampNs != null && Object.hasOwnProperty.call(message, "localStampNs"))
+                writer.uint32(/* id 1, wireType 0 =*/8).uint64(message.localStampNs);
+            if (message.busSerial != null && Object.hasOwnProperty.call(message, "busSerial"))
+                writer.uint32(/* id 2, wireType 2 =*/18).string(message.busSerial);
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                writer.uint32(/* id 3, wireType 0 =*/24).int32(message.role);
+            return writer;
+        };
+
+        /**
+         * Encodes the specified BusRoleRecord message, length delimited. Does not implicitly {@link st3215.BusRoleRecord.verify|verify} messages.
+         * @function encodeDelimited
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {st3215.IBusRoleRecord} message BusRoleRecord message or plain object to encode
+         * @param {$protobuf.Writer} [writer] Writer to encode to
+         * @returns {$protobuf.Writer} Writer
+         */
+        BusRoleRecord.encodeDelimited = function encodeDelimited(message, writer) {
+            return this.encode(message, writer && writer.len ? writer.fork() : writer).ldelim();
+        };
+
+        /**
+         * Decodes a BusRoleRecord message from the specified reader or buffer.
+         * @function decode
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @param {number} [length] Message length if known beforehand
+         * @returns {st3215.BusRoleRecord} BusRoleRecord
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        BusRoleRecord.decode = function decode(reader, length, error, long) {
+            if (!(reader instanceof $Reader))
+                reader = $Reader.create(reader);
+            if (long === undefined)
+                long = 0;
+            if (long > $Reader.recursionLimit)
+                throw Error("maximum nesting depth exceeded");
+            let end, message;
+            if (length === undefined)
+                end = reader.len;
+            else {
+                end = reader.pos + length;
+                if (end > reader.len)
+                    throw RangeError("index out of range");
+                length = reader.len;
+                reader.len = end;
+            }
+            message = new $root.st3215.BusRoleRecord();
+            while (reader.pos < end) {
+                let tag = reader.uint32();
+                if (tag === error)
+                    break;
+                switch (tag >>> 3) {
+                case 1: {
+                        message.localStampNs = reader.uint64();
+                        break;
+                    }
+                case 2: {
+                        message.busSerial = reader.string();
+                        break;
+                    }
+                case 3: {
+                        message.role = reader.int32();
+                        break;
+                    }
+                default:
+                    reader.skipType(tag & 7, long);
+                    break;
+                }
+            }
+            if (length !== undefined) {
+                if (reader.pos !== end)
+                    throw RangeError("index out of range");
+                reader.len = length;
+            }
+            return message;
+        };
+
+        /**
+         * Decodes a BusRoleRecord message from the specified reader or buffer, length delimited.
+         * @function decodeDelimited
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {$protobuf.Reader|Uint8Array} reader Reader or buffer to decode from
+         * @returns {st3215.BusRoleRecord} BusRoleRecord
+         * @throws {Error} If the payload is not a reader or valid buffer
+         * @throws {$protobuf.util.ProtocolError} If required fields are missing
+         */
+        BusRoleRecord.decodeDelimited = function decodeDelimited(reader) {
+            if (!(reader instanceof $Reader))
+                reader = new $Reader(reader);
+            return this.decode(reader, reader.uint32());
+        };
+
+        /**
+         * Verifies a BusRoleRecord message.
+         * @function verify
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {Object.<string,*>} message Plain object to verify
+         * @returns {string|null} `null` if valid, otherwise the reason why it is not
+         */
+        BusRoleRecord.verify = function verify(message, long) {
+            if (typeof message !== "object" || message === null)
+                return "object expected";
+            if (long === undefined)
+                long = 0;
+            if (long > $util.recursionLimit)
+                return "maximum nesting depth exceeded";
+            if (message.localStampNs != null && Object.hasOwnProperty.call(message, "localStampNs"))
+                if (!$util.isInteger(message.localStampNs) && !(message.localStampNs && $util.isInteger(message.localStampNs.low) && $util.isInteger(message.localStampNs.high)))
+                    return "localStampNs: integer|Long expected";
+            if (message.busSerial != null && Object.hasOwnProperty.call(message, "busSerial"))
+                if (!$util.isString(message.busSerial))
+                    return "busSerial: string expected";
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                switch (message.role) {
+                default:
+                    return "role: enum value expected";
+                case 0:
+                case 1:
+                case 2:
+                    break;
+                }
+            return null;
+        };
+
+        /**
+         * Creates a BusRoleRecord message from a plain object. Also converts values to their respective internal types.
+         * @function fromObject
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {Object.<string,*>} object Plain object
+         * @returns {st3215.BusRoleRecord} BusRoleRecord
+         */
+        BusRoleRecord.fromObject = function fromObject(object, long) {
+            if (object instanceof $root.st3215.BusRoleRecord)
+                return object;
+            if (!$util.isObject(object))
+                throw TypeError(".st3215.BusRoleRecord: object expected");
+            if (long === undefined)
+                long = 0;
+            if (long > $util.recursionLimit)
+                throw Error("maximum nesting depth exceeded");
+            let message = new $root.st3215.BusRoleRecord();
+            if (object.localStampNs != null)
+                if ($util.Long)
+                    message.localStampNs = $util.Long.fromValue(object.localStampNs, true);
+                else if (typeof object.localStampNs === "string")
+                    message.localStampNs = parseInt(object.localStampNs, 10);
+                else if (typeof object.localStampNs === "number")
+                    message.localStampNs = object.localStampNs;
+                else if (typeof object.localStampNs === "object")
+                    message.localStampNs = new $util.LongBits(object.localStampNs.low >>> 0, object.localStampNs.high >>> 0).toNumber(true);
+            if (object.busSerial != null)
+                message.busSerial = String(object.busSerial);
+            switch (object.role) {
+            default:
+                if (typeof object.role === "number") {
+                    message.role = object.role;
+                    break;
+                }
+                break;
+            case "BUS_ROLE_AUTO":
+            case 0:
+                message.role = 0;
+                break;
+            case "BUS_ROLE_LEADER":
+            case 1:
+                message.role = 1;
+                break;
+            case "BUS_ROLE_FOLLOWER":
+            case 2:
+                message.role = 2;
+                break;
+            }
+            return message;
+        };
+
+        /**
+         * Creates a plain object from a BusRoleRecord message. Also converts values to other types if specified.
+         * @function toObject
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {st3215.BusRoleRecord} message BusRoleRecord
+         * @param {$protobuf.IConversionOptions} [options] Conversion options
+         * @returns {Object.<string,*>} Plain object
+         */
+        BusRoleRecord.toObject = function toObject(message, options, q) {
+            if (!options)
+                options = {};
+            if (q === undefined)
+                q = 0;
+            if (q > $util.recursionLimit)
+                throw Error("max depth exceeded");
+            let object = {};
+            if (options.defaults) {
+                if ($util.Long) {
+                    let long = new $util.Long(0, 0, true);
+                    object.localStampNs = options.longs === String ? long.toString() : options.longs === Number ? long.toNumber() : typeof BigInt !== "undefined" && options.longs === BigInt ? long.toBigInt() : long;
+                } else
+                    object.localStampNs = options.longs === String ? "0" : typeof BigInt !== "undefined" && options.longs === BigInt ? BigInt("0") : 0;
+                object.busSerial = "";
+                object.role = options.enums === String ? "BUS_ROLE_AUTO" : 0;
+            }
+            if (message.localStampNs != null && Object.hasOwnProperty.call(message, "localStampNs"))
+                if (typeof BigInt !== "undefined" && options.longs === BigInt)
+                    object.localStampNs = typeof message.localStampNs === "number" ? BigInt(message.localStampNs) : $util.Long.fromBits(message.localStampNs.low >>> 0, message.localStampNs.high >>> 0, true).toBigInt();
+                else if (typeof message.localStampNs === "number")
+                    object.localStampNs = options.longs === String ? String(message.localStampNs) : message.localStampNs;
+                else
+                    object.localStampNs = options.longs === String ? $util.Long.prototype.toString.call(message.localStampNs) : options.longs === Number ? new $util.LongBits(message.localStampNs.low >>> 0, message.localStampNs.high >>> 0).toNumber(true) : message.localStampNs;
+            if (message.busSerial != null && Object.hasOwnProperty.call(message, "busSerial"))
+                object.busSerial = message.busSerial;
+            if (message.role != null && Object.hasOwnProperty.call(message, "role"))
+                object.role = options.enums === String ? $root.st3215.BusRole[message.role] === undefined ? message.role : $root.st3215.BusRole[message.role] : message.role;
+            return object;
+        };
+
+        /**
+         * Converts this BusRoleRecord to JSON.
+         * @function toJSON
+         * @memberof st3215.BusRoleRecord
+         * @instance
+         * @returns {Object.<string,*>} JSON object
+         */
+        BusRoleRecord.prototype.toJSON = function toJSON() {
+            return this.constructor.toObject(this, $protobuf.util.toJSONOptions);
+        };
+
+        /**
+         * Gets the default type url for BusRoleRecord
+         * @function getTypeUrl
+         * @memberof st3215.BusRoleRecord
+         * @static
+         * @param {string} [typeUrlPrefix] your custom typeUrlPrefix(default "type.googleapis.com")
+         * @returns {string} The default type url
+         */
+        BusRoleRecord.getTypeUrl = function getTypeUrl(typeUrlPrefix) {
+            if (typeUrlPrefix === undefined) {
+                typeUrlPrefix = "type.googleapis.com";
+            }
+            return typeUrlPrefix + "/st3215.BusRoleRecord";
+        };
+
+        return BusRoleRecord;
     })();
 
     st3215.ResetCalibrationCommand = (function() {

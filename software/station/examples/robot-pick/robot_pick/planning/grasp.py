@@ -48,8 +48,10 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
     yaw = grasp_yaw(obj.yaw, length, width, ref_yaw)
     across = width if yaw != ref_yaw or length / max(width, 1e-6) >= 1.25 else max(length, width)
     max_open = g["max_open_mm"] / 1000
-    top = obj.top_z
     table = max(obj.table_z, 0.0)
+    # Small, flat or "sunken" objects are gripped, never refused: their top is taken as at least
+    # FLAT_HEIGHT_M above the table, and the jaw tips close at min_tip_z_m (table clearance) anyway.
+    top = max(obj.top_z, table + 0.01)
     depth = min(g["depth_m"], 0.5 * max(top - table, 0.0))
     z_grasp = max(g["min_tip_z_m"], top - depth)
     # Open at least min_open_frac: a too-narrow opening lands the jaw tips on the object and drives it
@@ -58,8 +60,6 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
     ok, reason = True, ""
     if across + 0.004 > max_open:
         ok, reason = False, f"{across * 100:.1f} cm across is wider than the jaws open ({max_open * 100:.0f} cm)"
-    elif top - table < 0.006:
-        ok, reason = False, f"only {(top - table) * 100:.1f} cm tall: nothing to grip"
     z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0))
     return GraspPlan(float(obj.centroid[0]), float(obj.centroid[1]), yaw, z_hover, z_grasp,
                      open_frac, across, ok, reason)

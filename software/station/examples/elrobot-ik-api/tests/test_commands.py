@@ -75,3 +75,23 @@ def test_drive_commands_sequence():
     cmds = drive_commands("B", {2: 1000, 8: 2000}, speed=300, accel=20)
     assert [c.sync_write.address for c in cmds] == [R.ADDR_TORQUE_ENABLE, R.ADDR_GOAL_SPEED, R.ADDR_ACCEL, R.ADDR_GOAL_POSITION]
     assert all([m.motor_id for m in c.sync_write.motors] == [2, 8] for c in cmds)
+
+
+def test_synced_profile_scales_every_motor_to_arrive_with_the_longest():
+    from elrobot_ik.station.commands import move_duration_s, synced_profile
+
+    present = {1: 1000, 2: 2000, 3: 3000, 8: 500}
+    goals = {1: 1800, 2: 1800, 3: 3000, 8: 500}  # 800, 200, 0, 0 steps
+    speeds, accels = synced_profile(present, goals, speed=400, accel=8)
+    assert speeds == {1: 400, 2: 100, 3: 1, 8: 1} and accels == {1: 8, 2: 2, 3: 1, 8: 1}  # never 0: 0 = flat out
+    # same trapezoid shape: motor 2 covers its 200 steps in the time motor 1 covers 800
+    assert move_duration_s(present, {1: 1800}, 400, 8) == pytest.approx(800 / 400 + 400 / 800)
+    assert move_duration_s(present, {2: 1800}, 100, 2) == pytest.approx(200 / 100 + 100 / 200)
+    assert move_duration_s(present, {1: 1100}, 400, 8) == pytest.approx(2 * (100 / 800) ** 0.5)  # short: a triangle
+
+
+def test_drive_commands_take_per_motor_speeds_and_accels():
+    cmds = drive_commands("B", {2: 1000, 8: 2000}, speed={2: 300, 8: 75}, accel={2: 8, 8: 2})
+    speeds = {w.motor_id: int.from_bytes(w.value, "little") for w in cmds[1].sync_write.motors}
+    accels = {w.motor_id: w.value[0] for w in cmds[2].sync_write.motors}
+    assert speeds == {2: 300, 8: 75} and accels == {2: 8, 8: 2}
