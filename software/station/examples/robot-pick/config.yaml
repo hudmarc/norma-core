@@ -124,6 +124,8 @@ grasp:                                # planning/grasp.py: top-down pick
   close_speed_fraction: 0.10          # close slowly: less impact when the jaws meet the object
   known_height_m: {blueberry: 0.011, currant: 0.009}   # minimum top for small fruit (depth under-reads them)
   grip_switch_mm: 25                  # below this jaw gap, close with the fine cap (operator 2026-12-06)
+  grip_min_gap_mm: {default: 0, currant: 8.0, blueberry: 9.5}   # soft small fruit: the jaws stop here even if it
+                                      # gives way (a redcurrant popped as the jaws went on to 4 mm at 6 %)
   grip_fine_load_pct: {default: 6, cup: 15}  # fine cap: 6 % still closes (25 -> 4 mm in 4.8 s); a blueberry was marked at 8 %
   close_frac: 0.08                    # close to here, not 0.0: the jaws touch at ~0.06 (1362 steps); 0.0 stalled the
                                       # servo at its 50 % limit on a miss until its overload protection tripped

@@ -392,8 +392,14 @@ def close_with_force(safe, g: dict, query: str | None) -> dict:
         if not r.get("ok") or r.get("status") == "stalled":  # touched before the switch gap: hold at the approach cap
             print(f"  closed with the grip force capped at {pct:.0f} % (touched above {switch * g['max_open_mm']:.0f} mm): {r.get('status')}")
             return r
-    r = _slow(safe, lambda: safe.gripper(g.get("close_frac", 0.08), max_load_pct=fine), speed)
-    print(f"  closed: {pct:.0f} % down to {switch * g['max_open_mm']:.0f} mm, then {fine:.0f} %: {r.get('status')}")
+    floor_mm = grip_load_pct(g, query, "grip_min_gap_mm", 0.0)  # soft small fruit: never closer than this
+    goal = max(g.get("close_frac", 0.08), floor_mm / g["max_open_mm"])
+    r = _slow(safe, lambda: safe.gripper(goal, max_load_pct=fine), speed)
+    loads = gripper_load({"grasp": g}, 0.3)
+    load = sorted(loads)[len(loads) // 2] / 10 if loads else float("nan")
+    print(f"  closed: {pct:.0f} % down to {switch * g['max_open_mm']:.0f} mm, then {fine:.0f} %"
+          + (f" but no closer than {floor_mm:.1f} mm" if floor_mm else "") + f": {r.get('status')}, "
+          f"jaws {safe.arm.state().gripper * g['max_open_mm']:.1f} mm, load {load:.1f} %")
     return r
 
 
