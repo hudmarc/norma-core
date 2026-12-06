@@ -44,6 +44,7 @@ DEFAULTS = {
     "tab_colour": "green",
     "tab_search_px": 80,          # look for the green tab this far around the tea bag's box (left image, px)
     "tab_min_px": 30,             # fewest green pixels that make a tab
+    "tab_max_box_px": 160,        # no tab or bag box: any box this small that is >= 30 % green is taken for the tab
     "tab_z_m": 0.002,             # the tab lies flat on the table: its centre this high
     "open_mm": 20.0,              # jaws this far apart over the tab (wider if its narrow side needs it)
     "open_margin_mm": 6.0,
@@ -208,6 +209,18 @@ def find_tab(cfg: dict, r: dict, baseline_m: float = 0.0):
     tabs = sorted([d for _, d in dets if _has(text(d), t["tab_words"])], key=lambda d: -d.score)
     bags = sorted([d for _, d in dets if _has(text(d), t["bag_words"]) and not _has(text(d), t["tab_words"])],
                   key=lambda d: -d.score)
+    if not tabs and not bags:  # nms keeps one box per place: the tag may be under another name ('blueberry', 'toy')
+        from robot_pick.perception.detect.colour import colour_mask
+
+        green = colour_mask(r["image"], t["tab_colour"]) > 0
+
+        def frac(d):
+            x0, y0, x1, y1 = (int(v) for v in d.box)
+            patch = green[max(0, y0):y1 + 1, max(0, x0):x1 + 1]
+            return float(patch.mean()) if patch.size else 0.0
+
+        tabs = sorted([d for _, d in dets if max(d.box[2] - d.box[0], d.box[3] - d.box[1]) <= t["tab_max_box_px"]
+                       and frac(d) >= 0.3], key=lambda d: -frac(d))
     mask, how = tab_mask(r["image"], [d.box for d in tabs], [d.box for d in bags], t)
     tab = tab_from_mask(mask, r["K"], r["T_base_cam"], z=t["tab_z_m"], min_px=t["tab_min_px"], source=how)
     bag = None

@@ -94,6 +94,11 @@ def test_tab_found_by_its_green_pixels_near_the_tea_bag():
     r["detections"].append(("L", Box2D("green tab", 0.3, (xs.min(), ys.min(), xs.max(), ys.max())), None))
     tab2, _, how2 = teabag.find_tab(cfg, r)
     assert "tab box" in how2 and np.linalg.norm(tab2.xy - (0.17, -0.03)) < 0.002
+    # the detector named the tag something else ('blueberry') and boxed nothing as the bag: its green box is the tab
+    r3 = {**r, "detections": [("L", Box2D("blueberry", 0.4, (xs.min() - 3, ys.min() - 3, xs.max() + 3, ys.max() + 3)), None),
+                              ("L", Box2D("cup", 0.6, (10, 10, 200, 200)), None)]}
+    tab3, bag3, how3 = teabag.find_tab(cfg, r3)
+    assert tab3 is not None and bag3 is None and np.linalg.norm(tab3.xy - (0.17, -0.03)) < 0.002
     # no green anywhere: no tab
     r2 = {**r, "image": cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR),
           "detections": r["detections"][:1]}
