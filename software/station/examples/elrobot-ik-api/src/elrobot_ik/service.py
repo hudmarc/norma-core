@@ -383,7 +383,11 @@ class ArmService:
             now = self.resolve(arm_id)  # the freshest snapshot, taken after any queued request
             # A failed read is published with empty/short data, which decodes as position 0: holding there would
             # drive the joint toward 0. Hold only motors with a full, error-free snapshot (others are left alone).
-            goals = {m.id: m.steps for m in now.motors if m.id in ELROBOT_MOTOR_IDS and not m.error_detail}
+            # A protection flag (overload, overheat...) comes with a FULL snapshot: its position is valid and the motor
+            # must be held too, or it keeps driving at its old goal and moves when the protection lets go (2026-12-06:
+            # J2 in overload was skipped, kept its 'look' goal and swung up ~69 deg when its protection cap was raised).
+            goals = {m.id: m.steps for m in now.motors if m.id in ELROBOT_MOTOR_IDS
+                     and (not m.error_detail or m.error_detail.startswith("status register"))}
             await self._release_mirroring(bus)
             await self._send([goal_command(bus.serial, goals)])
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
