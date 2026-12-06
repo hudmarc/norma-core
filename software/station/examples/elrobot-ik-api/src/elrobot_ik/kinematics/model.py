@@ -14,7 +14,7 @@ import placo
 
 from elrobot_ik import URDF_PATH
 from elrobot_ik.calibration.mapper import JointLimits
-from elrobot_ik.kinematics.transforms import urdf_to_world
+from elrobot_ik.kinematics.transforms import make_transform, rpy_to_rotation, urdf_to_world
 
 MOTOR_JOINTS = [f"rev_motor_0{i}" for i in range(1, 9)]
 MIMIC_JOINTS = {"rev_motor_08_1": -0.0115, "rev_motor_08_2": 0.0115}
@@ -95,6 +95,45 @@ def urdf_xml(urdf_path: Path, with_frames: bool, mesh_base: str | None = None) -
     return '<?xml version="1.0" ?>\n' + ET.tostring(root, encoding="unicode")
 
 
+def read_stl_vertices(path: Path) -> np.ndarray:
+    """Unique vertices (n, 3) of an STL file, binary or ASCII, in the file's units."""
+    data = Path(path).read_bytes()
+    if len(data) >= 84:
+        n = int(np.frombuffer(data, dtype="<u4", count=1, offset=80)[0])
+        if 84 + 50 * n == len(data):  # binary: header, count, 50-byte triangles
+            tri = np.dtype([("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+            rec = np.frombuffer(data, dtype=tri, count=n, offset=84)
+            return np.unique(rec["v"].reshape(-1, 3).astype(float), axis=0)
+    pts = [line.split()[1:4] for line in data.decode(errors="replace").splitlines() if line.strip().startswith("vertex")]
+    if not pts:
+        raise ValueError(f"{path}: no vertices")
+    return np.unique(np.array(pts, dtype=float), axis=0)
+
+
+def load_collision_vertices(urdf_path: Path) -> dict[str, np.ndarray]:
+    """Collision-mesh vertices of every link that has mesh collision geometry, in the link frame (m).
+
+    The lowest point of a rigid mesh is always one of its vertices, so the minimum world z over them is
+    that link's exact signed height above the table plane."""
+    urdf_path = Path(urdf_path)
+    out: dict[str, list[np.ndarray]] = {}
+    for link in ET.parse(urdf_path).getroot().findall("link"):
+        for col in link.findall("collision"):
+            mesh = col.find("geometry/mesh")
+            if mesh is None:
+                continue
+            fn = mesh.get("filename", "")
+            path = Path(fn) if fn.startswith("/") else urdf_path.parent / fn
+            scale = np.array([float(s) for s in mesh.get("scale", "1 1 1").split()])
+            o = col.find("origin")
+            xyz = [float(v) for v in (o.get("xyz", "0 0 0") if o is not None else "0 0 0").split()]
+            rpy = [float(v) for v in (o.get("rpy", "0 0 0") if o is not None else "0 0 0").split()]
+            T = make_transform(rpy_to_rotation(*rpy), xyz)
+            v = read_stl_vertices(path) * scale
+            out.setdefault(link.get("name"), []).append(v @ T[:3, :3].T + T[:3, 3])
+    return {k: np.vstack(v) for k, v in out.items()}
+
+
 def _quiet_stdout(fn):
     """Run fn with C-level stdout silenced (placo prints collision warnings)."""
     try:
@@ -135,10 +174,17 @@ class ElrobotModel:
         self.joint_limits = [
             JointLimits(name, *map(float, self.robot.get_joint_limits(name))) for name in MOTOR_JOINTS
         ]
+        self._vertices: dict[str, np.ndarray] | None = None
         self.set_angles(HOME_ANGLES)
 
     def close(self) -> None:
         self._tmpdir.cleanup()
+
+    def collision_vertices(self) -> dict[str, np.ndarray]:
+        """Collision-mesh vertices per link in the link frame (m); read from the STL files on first use."""
+        if self._vertices is None:
+            self._vertices = load_collision_vertices(self.urdf_path)
+        return self._vertices
 
     @staticmethod
     def _is_ignored_pair(a: str, b: str) -> bool:
