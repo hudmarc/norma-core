@@ -674,8 +674,8 @@ _ALIASES: dict = {}  # query noun -> other detector labels that may be it, from 
 _IGNORE_NEAR: dict = {}  # config detect.ignore_tall_near_xy_r: the jaws seen from look
 
 
-def _pick(r: dict, query: str | None):
-    """The best located observation for the query (or overall), with its DB id."""
+def _pick(r: dict, query: str | None, all_: bool = False):
+    """The best located observation for the query (or overall), with its DB id. all_: every match."""
     from robot_pick.perception.detect import split_query
 
     ig = _IGNORE_NEAR.get("xyr")
@@ -695,6 +695,8 @@ def _pick(r: dict, query: str | None):
         if not cands and noun:  # the detector's label can be another fruit's (a redcurrant seen as "strawberry")
             alias = _ALIASES.get(noun) or []
             cands = plausible([(i, o) for i, o in r["objects"] if o is not None and any(a in o.label for a in alias)])
+    if all_:
+        return cands
     return max(cands, key=lambda io: io[1].score, default=(None, None))
 
 
@@ -880,8 +882,9 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
         R = min(c.size[0], c.size[1]) / 2
         out.append(("wall", c.centroid[0], c.centroid[1], R - 0.008, R + m, c.top_z + m, "container rim"))
     elif c is not None and not any(o is c for o in PICK_CONTEXT.get("others", [])):
+        mc = cfg.get("into", {}).get("container_margin_m", m)
         out.append(("box", c.centroid[0], c.centroid[1], float(getattr(c, "yaw", 0.0) or 0.0),
-                    c.size[0] / 2 + m, c.size[1] / 2 + m, c.top_z + m, "container"))
+                    c.size[0] / 2 + mc, c.size[1] / 2 + mc, c.top_z + mc, "container"))
     return out
 
 
@@ -982,11 +985,12 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
     from robot_pick.arm.driver import down
 
     prompts = _prompts(cfg, [query])
-    if first is not None:  # already observed (with the container): reuse it
+    if first is not None:  # already observed (with the container, by the swipe, or by the last check): reuse it
         r1 = first
     else:
         r1 = scene.observe(prompts)
-    print_observation(r1)
+    if "footprint" in r1:
+        print_observation(r1)
     oid, o1 = _pick(r1, query)
     if o1 is None and any(n in query.lower() for n in _MAX_SIZE):  # a small fruit: look again from lower down
         from robot_pick.arm.driver import down as _down
@@ -1269,6 +1273,64 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     return {**out, "ok": True, "picked": ok, "closed_mm": mm, "after_lift_mm": mm2, "reason": reason}
 
 
+def _left_out(r: dict, item: str, container) -> list:
+    """The item's sightings that are NOT in the container (still on the table: not done)."""
+    out = []
+    for _, o in _pick(r, item, all_=True):
+        if container is not None:
+            R = max(container.size[0], container.size[1]) / 2 + 0.01
+            if np.linalg.norm(o.centroid[:2] - container.centroid[:2]) < R:
+                continue  # in (or on) the container
+        out.append(o)
+    return out
+
+
+def cmd_task(cfg: dict, args) -> int:
+    """Put every listed object into the container, one after another, in one session (models loaded once).
+    After each pick: look again; any listed object still seen outside the container goes back into the queue
+    (a failed pick, or one knocked out), up to --tries attempts each. That look is also the next pick's first."""
+    import argparse as _ap
+
+    safe = _safe(cfg, args.real)
+    scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
+    _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
+    _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
+    tries = {it: 0 for it in args.items}
+    pending = list(args.items)
+    first, scan = None, args.scan
+    t0 = time.time()
+    try:
+        while pending:
+            item = pending.pop(0)
+            if tries[item] >= args.tries:
+                continue
+            tries[item] += 1
+            print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
+            ns = _ap.Namespace(query=item, into=args.into, scan=scan, real=args.real, rerun=args.rerun,
+                               backend=args.backend, safe=safe, scene=scene, first=first)
+            scan, first = False, None
+            rc = cmd_pick(cfg, ns)
+            if not args.real:
+                continue
+            if not go_view(cfg, safe).get("ok"):
+                print("task stopped: could not get back to the look pose")
+                return 1
+            r = scene.observe(_prompts(cfg, list(args.items) + ([args.into] if args.into else [])))
+            print_observation(r)
+            first = r
+            cont = PICK_CONTEXT.get("container")
+            left = {it: _left_out(r, it, cont) for it in args.items}
+            seen = [f"{it} at ({o.centroid[0] * 100:.0f}, {o.centroid[1] * 100:.0f})" for it, os_ in left.items() for o in os_]
+            print(f"check after {item}: {'done' if not left[item] else 'NOT done'}; still on the table: {', '.join(seen) or 'nothing'}")
+            for it in args.items:  # anything still out goes (back) into the queue, the one just tried first
+                if left[it] and it not in pending and tries[it] < args.tries:
+                    pending.insert(0 if it == item else len(pending), it)
+        print(f"\ntask finished in {time.time() - t0:.0f} s: " + ", ".join(f"{it} {tries[it]} attempt(s)" for it in args.items))
+        return 0
+    finally:
+        scene.close()
+
+
 def cmd_pick(cfg: dict, args) -> int:
     """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
     from robot_pick.planning.grasp import grasp_yaw
@@ -1278,8 +1340,9 @@ def cmd_pick(cfg: dict, args) -> int:
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     if cfg["detect"].get("ignore_tall_near_xy_r"):
         _IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
-    safe = _safe(cfg, args.real)
-    scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
+    safe = getattr(args, "safe", None) or _safe(cfg, args.real)
+    own_scene = getattr(args, "scene", None) is None
+    scene = getattr(args, "scene", None) or Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
         if args.real:
             from robot_pick.app import blend
@@ -1302,11 +1365,13 @@ def cmd_pick(cfg: dict, args) -> int:
                       f"top {o.top_z * 100:4.1f} cm  seen in {len(so.frames)}/{so.in_view} frames")
             if not go_view(cfg, safe).get("ok"):
                 return 1
+            if sw.get("objects"):  # the swipe's map is the first sighting: no second still look (saves ~9 s)
+                args.first = {"objects": [(so.db_id, so.obs) for so in sw["objects"]], "scan": True}
         container = None
         PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None)
         rc = None
         if getattr(args, "into", None):
-            rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
+            rc = getattr(args, "first", None) or scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both
 
             known0 = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
             last_path = ROOT / "data" / f"last_{args.into}.json"
@@ -1372,7 +1437,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 print(f"pick stopped before touching anything: {bad}")
                 return 1
             PICK_CONTEXT["container"] = container
-        fr = find_and_refine(cfg, safe, scene, args.query, real=args.real, first=rc,
+        fr = find_and_refine(cfg, safe, scene, args.query, real=args.real, first=rc or getattr(args, "first", None),
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
             print(f"pick stopped: {fr['reason']}")
@@ -1407,7 +1472,8 @@ def cmd_pick(cfg: dict, args) -> int:
             print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
         return 0 if ok else 1
     finally:
-        scene.close()
+        if own_scene:
+            scene.close()
 
 
 def add_commands(sub) -> None:
@@ -1443,6 +1509,14 @@ def add_commands(sub) -> None:
     pk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     pk.add_argument("--real", action="store_true")
     pk.add_argument("--rerun", action="store_true")
+    tk = sub.add_parser("task", help="put each listed object into a container, check after each pick, retry what is left")
+    tk.add_argument("items", nargs="+", help="e.g. blueberry strawberry 'red currant'")
+    tk.add_argument("--into", default="cup")
+    tk.add_argument("--scan", action="store_true", help="start with the quick swipe over the field")
+    tk.add_argument("--tries", type=int, default=3, help="attempts per object")
+    tk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
+    tk.add_argument("--real", action="store_true")
+    tk.add_argument("--rerun", action="store_true")
     sv = sub.add_parser("serve", help="HTTP API over the robot tools on 127.0.0.1 (GET / for help). Simulated motion unless --real")
     sv.add_argument("--port", type=int, default=8030)
     sv.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
@@ -1471,4 +1545,4 @@ def cmd_agent(cfg: dict, args) -> int:
 
 
 COMMANDS = {"self-mask": cmd_self_mask, "observe": cmd_observe, "objects": cmd_objects, "touch": cmd_touch,
-            "touch-test": cmd_touch_test, "pick": cmd_pick, "serve": cmd_serve, "agent": cmd_agent}
+            "touch-test": cmd_touch_test, "pick": cmd_pick, "task": cmd_task, "serve": cmd_serve, "agent": cmd_agent}

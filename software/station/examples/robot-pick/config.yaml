@@ -109,14 +109,15 @@ into:                                 # pick --into <container>: carry, lower to
   release_above_rim_m: 0.02           # tool tips this far above the rim when opening
   release_open_frac: 0.3              # open only this much more (15 mm): the jaws stay clear of the rim
   held_hang_m: 0.012                  # the held object reaches this far below the jaw tips
-  rim_clear_m: 0.01                   # carried object this far above the rim
+  rim_clear_m: 0.025                   # carried object this far above the rim
   min_opening_m: 0.065                # container opening the open jaws need
   floor_m: 0.005                      # container floor above the table
   release_gap_m: 0.005                # let go this far above the floor: lowered, not dropped
   carry_speed_fraction: 0.3          # carry slowly: a held soft object must not swing
   known_containers: {cup: {height_m: 0.09, diameter_m: 0.08}}   # the paper cup (operator: ~9 cm high)
+  container_margin_m: 0.02            # keep-out around a container's walls and rim (the lower jaw edge pushed the cup)
   allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture
-  drop_sag_m: 0.01
+  drop_sag_m: 0.015
   drop_radius_tol_m: 0.012
   max_tilt_deg: 45
   drop_speed_fraction: 0.3
@@ -138,9 +139,9 @@ grasp:                                # planning/grasp.py: top-down pick
   min_hover_z_m: 0.045                # and never lower than this above the table (a low top estimate must
                                       # not bring the jaws down onto the object before the descent)
   depth_m: 0.015                      # close with the jaw tips this far below the top (at most half its height)
-  min_tip_z_m: 0.015                  # never close with the tips lower than this (2026-12-06: 1.2 -> 1.5 cm: with ~9 mm
+  min_tip_z_m: 0.020                  # never close with the tips lower than this (2026-12-06: 1.2 -> 1.5 cm: with ~9 mm
                                       # sag the real tips touched the table)
-  min_tip_z_by_object: {currant: 0.013, blueberry: 0.013}   # small fruit: a little lower
+  min_tip_z_by_object: {currant: 0.016, blueberry: 0.016}   # small fruit: a little lower (operator: tips still touched at 1.3/1.5)
   final_descent_m: 0.01               # the last cm of the descent: a separate short, slow, straight move
   final_descent_speed_fraction: 0.1
   holding_min_mm: 6                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
