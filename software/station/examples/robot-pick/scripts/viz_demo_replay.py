@@ -1,31 +1,35 @@
-"""Replay a fake `robot-pick task blueberry strawberry "red currant" --into cup` into an .rrd file, through the same
-code the real run uses (viz.init's blueprint, Scene._log_rerun, viz_demo's status / plan / gripper calls), to check
-the Rerun layout offline. No cameras; no motion: the arm twin (if the station API answers GET /urdf) is posed from
-made-up joint angles; nothing is sent to the arm.
+"""Replay a fake `robot-pick task blueberry strawberry "red currant" --into cup --scan` into an .rrd file, through the
+same code the real run uses: viz.init (blueprint), scan.log_rerun (the sweep), Scene._log_rerun (a look),
+scene.check_chain (the twin check, on the offline twin of tests/offline_twin.py: in-process IK, no HTTP) and the
+viz_demo calls of scene.py. No cameras and no motion: nothing is sent to the arm. With the station API up, the arm
+meshes are fetched once (GET /urdf) for the twin; --no-twin skips that.
 
-  OMP_NUM_THREADS=2 python scripts/viz_demo_replay.py /tmp/demo.rrd [--no-twin]
-  rerun /tmp/demo.rrd --port 9877        # (any port but the live viewer's 9876)
+  ROBOT_PICK_VIZ_STRICT=1 OMP_NUM_THREADS=2 python scripts/viz_demo_replay.py /tmp/demo.rrd [--no-twin]
+  <venv>/lib/python3.12/site-packages/rerun_cli/Rerun.app/Contents/MacOS/Rerun /tmp/demo.rrd --port 9877
 """
 from __future__ import annotations
 
 import argparse
 import math
 import sys
+import time
 import types
 from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(HERE), str(HERE / "tests")]
 
 import rerun as rr  # noqa: E402
 
 from robot_pick import load_config  # noqa: E402
+from robot_pick.app import scan as scan_mod  # noqa: E402
 from robot_pick.app import scene as sc  # noqa: E402
 from robot_pick.app import viz, viz_demo  # noqa: E402
 from robot_pick.perception.objects import ObjectObs  # noqa: E402
 
-T = [1_765_000_000.0]  # the fake clock (log_time), s
+T = [time.time() + 2.0]  # the fake clock (log_time), s: starts now, so the static-ish setup logs come first
 
 
 def tick(dt: float = 0.1) -> None:
@@ -33,47 +37,47 @@ def tick(dt: float = 0.1) -> None:
     rr.set_time("log_time", timestamp=T[0])
 
 
-def obj(label, x, y, d, h, colour=None, yaw=0.0, n=800):
-    return ObjectObs(label, 0.7, (0, 0, 1, 1), np.array([x, y, h / 2]), h, (d, d * 0.9, h), yaw, (0, 0, 0), colour, n,
+def obj(label, x, y, d, h, n=800):
+    return ObjectObs(label, 0.7, (0, 0, 1, 1), np.array([x, y, h / 2]), h, (d, d * 0.9, h), 0.0, (0, 0, 0), None, n,
                      cameras="LR")
 
 
 FRUIT = [obj("blueberry", 0.20, 0.06, 0.012, 0.012), obj("strawberry", 0.24, -0.05, 0.03, 0.025),
-         obj("red currant", 0.16, -0.10, 0.010, 0.010)]
+         obj("red currant", 0.17, -0.10, 0.010, 0.010)]
 CUP = obj("cup", 0.12, 0.15, 0.08, 0.09, n=4000)
 
 
-def fake_view(cfg):
-    """A camera above the table looking down, a synthetic left image, its depth, and the detector output."""
+def fake_view(T_bc):
+    """A synthetic left image of the table from T_bc, its depth, and the detector output."""
     import cv2
 
     W, H, f = 640, 400, 420.0
     K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]])
-    T_bc = np.eye(4)
-    T_bc[:3, :3] = np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]])  # looking straight down, image x = -Y, y = -X
-    T_bc[:3, 3] = [0.20, 0.02, 0.30]
     L = np.full((H, W, 3), (70, 95, 120), np.uint8)
-    depth = np.full((H, W), 0.30, np.float32)
-    dets, pairs = [], []
-
-    def px(p):
-        c = np.linalg.inv(T_bc) @ np.r_[p, 1.0]
-        return int(K[0, 0] * c[0] / c[2] + K[0, 2]), int(K[1, 1] * c[1] / c[2] + K[1, 2]), c[2]
-
+    depth = np.full((H, W), float(T_bc[2, 3]), np.float32)
+    dets, pairs, located = [], [], []
     bgr = {"blueberry": (140, 60, 40), "strawberry": (40, 40, 220), "red currant": (80, 30, 200), "cup": (235, 235, 235)}
     for i, o in enumerate(FRUIT + [CUP]):
-        u, v, z = px(o.centroid[:2].tolist() + [o.top_z])
-        r = int(f * o.size[0] / 2 / z)
+        c = np.linalg.inv(T_bc) @ np.r_[o.centroid[:2], o.top_z, 1.0]
+        u, v = int(f * c[0] / c[2] + W / 2), int(f * c[1] / c[2] + H / 2)
+        r = max(3, int(f * o.size[0] / 2 / c[2]))
         cv2.circle(L, (u, v), r, bgr[o.label], -1)
-        cv2.circle(depth, (u, v), r, float(T_bc[2, 3] - o.top_z), -1)
+        cv2.circle(depth, (u, v), r, float(c[2]), -1)
         box = (u - r - 3, v - r - 3, u + r + 3, v + r + 3)
-        o.box = box
         dets.append(("L", types.SimpleNamespace(box=box, phrase=o.label, label=o.label, score=0.62 + 0.05 * i)))
         pairs.append((i + 1, o))
+        located.append(o)
     both = np.hstack([L, L])
     for _, d in dets:
         cv2.rectangle(both, d.box[:2], d.box[2:], (0, 255, 255), 2)
-    return L, depth, K, T_bc, pairs, both, dets
+    return {"L": L, "depth": depth, "K": K, "T_bc": T_bc, "dets": dets, "located": located, "pairs": pairs, "both": both}
+
+
+def cam_pose(x, y, z):
+    Tc = np.eye(4)
+    Tc[:3, :3] = np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]])  # looking straight down
+    Tc[:3, 3] = [x, y, z]
+    return Tc
 
 
 def main() -> int:
@@ -85,20 +89,27 @@ def main() -> int:
     viz.init(cfg["viz"]["rerun_app_id"], spawn=False, save=a.out)  # the real init: blueprint + viz_demo on
     viz.hello()
     tick(0)
-    model = twin = None
+    from offline_twin import LOOK, twin_safe
+
+    sim = twin_safe(cfg)  # the twin check_chain plans in (offline IK)
+    sc._SIM["safe"] = sim
+    tc = sim.tool_clearance
+    sc._SIM["pts"] = {k: V[:: max(1, len(V) // 300)] for k, V in (tc.verts.items() if tc else [])}
+    sc._SIM["cam"] = tc.camera if tc is not None else None
+    arm = twin_safe(cfg)  # "the real arm": an offline twin too; its moves are what the live view draws
+    viz_demo.watch(arm)
+    twin = None
     if not a.no_twin:
         try:
             from robot_pick.kin.urdf_model import RobotModel
 
             base = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1").rsplit("/api/", 1)[0]
-            model = RobotModel.from_api(base)
-            twin = viz.ArmTwin(model, base)
-        except Exception as e:  # station off: no twin
-            print(f"no arm twin ({e}); drawing paths from straight lines")
-    q_look = np.r_[np.radians(cfg["poses"]["look"]["joints_deg"]), 0.0]
+            twin = viz.ArmTwin(RobotModel.from_api(base), base)
+        except Exception as e:  # station off: no meshes
+            print(f"no arm meshes ({e}): the tool point and paths only")
     gap = [40.0]
 
-    def pose(q, g=None):
+    def pose(q, g=None):  # what the live thread does each tick
         if g is not None:
             gap[0] = g
         if twin is not None:
@@ -106,91 +117,91 @@ def main() -> int:
         viz_demo.grip(gap_mm=gap[0])
         rr.log("plots/force/cap_pct", rr.Scalars(viz_demo.S["cap"]))
 
-    def tcp(q):
-        return model.tcp(q)[:3, 3] if model is not None else None
-
-    def move(q0, q1, n=15, g=None):
+    def go(q1, n=15, g=None, label="move"):
+        q0 = np.asarray(arm.arm.q, float).copy()
+        q1 = np.r_[np.asarray(q1, float)[:7], q0[7]]
+        arm.move_to_joints(q1[:7], label=label)  # the offline twin: recorded as a path, drawn by watch()
         for s in np.linspace(0, 1, n):
             tick()
             pose(q0 + s * (q1 - q0), g)
-        return q1
 
-    def q_over(o, z):  # made-up joints that bring the tool roughly above o (FK draws the truth)
-        q = q_look.copy()
-        q[0] = math.atan2(o.centroid[1], o.centroid[0])
-        reach = math.hypot(o.centroid[0], o.centroid[1])
-        q[1] = math.radians(-60 + 160 * (reach - 0.10))
-        q[3] = math.radians(30 + 300 * (0.12 - z))
-        return q
-
-    viz_demo.status(items=["blueberry", "strawberry", "red currant"], into="cup",
-                    mode="REAL arm  -  every move checked in the digital twin first")
+    viz_demo.status(items=["blueberry", "strawberry", "red currant"], into="cup", mode="REAL arm")
     viz_demo.status("scan")
-    q = q_look
-    for k in range(20):
-        tick(0.2)
-        pose(q)
-    L, depth, K, T_bc, pairs, both, dets = fake_view(cfg)
-    sc.Scene._log_rerun(None, L, depth, K, T_bc, pairs, both=both, dets=dets)  # the real observation logger
+    views, samples = [], []
+    for k, yv in enumerate((0.10, 0.02, -0.06)):
+        for _ in range(6):
+            tick(0.25)
+            pose(arm.arm.q)
+        v = fake_view(cam_pose(0.20, yv, 0.28))
+        views.append(v)
+        samples.append(types.SimpleNamespace(tcp=v["T_bc"]))
+    merged = [types.SimpleNamespace(obs=o, db_id=i + 1, frames=[0, 1, 2]) for i, o in enumerate(FRUIT + [CUP])]
+    scan_mod.log_rerun(views, merged, samples)  # the real sweep logger (+ viz_demo.scan_views)
     viz_demo.status("look", result="scan: 4 objects mapped")
-    sc.PICK_CONTEXT.update(others=FRUIT + [CUP], container=CUP, container_src=None)
+    sc.PICK_CONTEXT.update(others=FRUIT + [CUP], container=CUP, container_src=None, tilt=0.0, tilt_dz=0.0)
     viz_demo.cup(CUP)
     rounds = [("blueberry", 1, True), ("strawberry", 1, False), ("red currant", 1, True), ("strawberry", 2, True)]
     for item, att, ok in rounds:
         o = next(x for x in FRUIT if x.label == item)
         tick(0.5)
         viz_demo.status("plan", item=item, attempt=f"{att}/3")
-        sc.Scene._log_rerun(None, L, depth, K, T_bc, pairs, both=both, dets=dets)
-        plan = types.SimpleNamespace(x=o.centroid[0], y=o.centroid[1], yaw=math.radians(20), z_hover=o.top_z + 0.03,
+        if att > 1:  # the retry looks closer first
+            viz_demo.status("look")
+            v = fake_view(cam_pose(float(o.centroid[0]), float(o.centroid[1]), 0.22))
+            sc.Scene._log_rerun(None, v["L"], v["depth"], v["K"], v["T_bc"], v["pairs"], both=v["both"], dets=v["dets"])
+            viz_demo.status("plan")
+        z_t, yaw, bad = sc.choose_approach(cfg, arm, float(o.centroid[0]), float(o.centroid[1]), o.top_z, sc._yaw(cfg), o)
+        yaw = sc._yaw(cfg) if yaw is None else yaw  # check_chain inside it drew the passing pick
+        print(f"{item}: twin check {'passed' if not bad else 'FAILED: ' + bad[:200]}")
+        legs = [p for p in list(sim.paths) if p.get("label") in ("above it", "hover", "grasp", "lift")][-4:]
+        plan = types.SimpleNamespace(x=float(o.centroid[0]), y=float(o.centroid[1]), yaw=yaw, z_hover=o.top_z + 0.03,
                                      z_grasp=max(0.006, o.top_z - 0.006), open_frac=0.8, width_m=o.size[1])
-        qa, qh, qg = q_over(o, 0.075), q_over(o, plan.z_hover), q_over(o, plan.z_grasp)
-        legs = [("above it", q, qa), ("hover", qa, qh), ("grasp", qh, qg), ("lift", qg, qa), ("back to look", qa, q_look)]
-        paths = []
-        for lab, q0, q1 in legs:
-            pts = [tcp(q0 + s * (q1 - q0)) for s in np.linspace(0, 1, 10)] if model is not None else \
-                [[plan.x, plan.y, 0.075], [plan.x, plan.y, plan.z_grasp]]
-            paths.append({"label": lab, "tcp_path_m": [list(map(float, p)) for p in pts]})
-        viz_demo.chain(cfg, types.SimpleNamespace(paths=paths), o, lambda: sc._keepouts(cfg, o, "out"))
         viz_demo.grasp(plan, o)
-        for name, q1, n in (("hover", qa, 20), ("descend", qh, 15), ("last cm", qg, 10)):
+        qs = [np.asarray(p["goal"]["joints_rad"], float) for p in legs] if len(legs) == 4 else []
+        if not qs:
+            print("  (no checked joints: the arm stays)")
+            qs = [np.asarray(arm.arm.q, float)] * 4
+        for name, q1, n in (("hover", qs[0], 20), ("descend", qs[1], 15), ("last cm", qs[2], 10)):
             viz_demo.status(name)
-            q = move(q, q1, n)
+            go(q1, n, label=name)
         viz_demo.status("close")
         viz_demo.grip(cap=8)
         end = (o.size[1] * 1000) if ok else 8.0
         for g in np.linspace(gap[0], 25, 12):
             tick(0.2)
-            pose(q, g)
+            pose(arm.arm.q, g)
         viz_demo.grip(cap=6)
         for g in np.linspace(25, max(end, 8.0), 16):
             tick(0.3)
-            pose(q, g)
+            pose(arm.arm.q, g)
             viz_demo.grip(load=2.0 + (5.5 if ok and g <= end + 1 else 0.0))
         for _ in range(5):
             tick(0.2)
-            pose(q)
+            pose(arm.arm.q)
             viz_demo.grip(load=6.8 if ok else 1.5)
         viz_demo.status("lift")
-        q = move(q, qa, 15)
+        go(qs[3], 15, label="lift")
         if not ok:
-            viz_demo.status(result=f"{item}: closed on nothing (jaws at the 8 mm floor): retry after the check")
-            q = move(q, q_look, 15, g=40.0)
+            viz_demo.status(result=f"{item}: NOT PICKED (closed on nothing)")
+            viz_demo.status("retreat")
+            go(LOOK, 15, g=40.0, label="back to look")
             continue
         viz_demo.status(result=f"{item}: PICKED, jaws {end:.0f} mm apart")
-        q_rise = q_look.copy()
-        q_drop = q_over(CUP, 0.11)
+        q_rise = LOOK.copy()
+        q_drop = LOOK.copy()
+        q_drop[0] = math.atan2(CUP.centroid[1], CUP.centroid[0])
         q_away = q_drop.copy()
         q_away[0] = 0.0
-        if model is not None:
-            viz_demo.release(types.SimpleNamespace(model=model), q, (q_rise, q_drop, q_away), CUP)
+        viz_demo.release(sim, arm.arm.q, (q_rise, q_drop, q_away), CUP)
         for name, q1 in (("up to the look posture", q_rise), ("over the rim", q_drop)):
             viz_demo.status(name)
-            q = move(q, q1, 18)
+            go(q1, 18, label=name)
+        viz_demo.frame(views[0]["L"], views[0]["depth"], views[0]["K"], cam_pose(0.12, 0.15, 0.25))  # the rim check
         viz_demo.status("let go")
-        q = move(q, q, 6, g=min(50, end + 15))
-        viz_demo.status("away", in_cup=item, result=f"put into the cup: released over the rim (fall ~4 cm)")
-        q = move(q, q_away, 15)
-        q = move(q, q_look, 15, g=40.0)
+        go(arm.arm.q, 6, g=min(50, end + 15), label="let go")
+        viz_demo.status("away", in_cup=item, result=f"{item}: released over the rim (fall ~4 cm)")
+        go(q_away, 15, label="away")
+        go(LOOK, 15, g=40.0, label="back to look")
         if item == "red currant":
             viz_demo.status("check", result="check: still on the table: strawberry at (24, -5)")
             viz_demo.status(left=["strawberry"])
