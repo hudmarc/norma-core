@@ -26,7 +26,8 @@ CAM_QUEUE = f"{INSTANCE}/usbvideo/{CAM_ID}"
 # The fake station teleports or freezes the arm (no motion profile), so these settings switch off the
 # monitor's tracking rule only; every other stop rule runs at its defaults. The monitor itself is tested
 # at default settings on the simulated servos (tests/test_executor.py).
-FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05, "track_error_deg": math.inf}
+# settle_min_s (0.35 s in production: a slow start is not a stop) must stay below the short timeout here.
+FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05, "settle_min_s": 0.1, "track_error_deg": math.inf}
 
 
 def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0,

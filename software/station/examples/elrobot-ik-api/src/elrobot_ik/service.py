@@ -5,7 +5,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -32,8 +32,11 @@ from elrobot_ik.station.cameras import (
     parse_camera_queues,
 )
 from elrobot_ik.motion_profile import accel_steps_s2, trapezoid_duration
+from elrobot_ik.motion_monitor import parse_samples
 from elrobot_ik.station.client import StationError
+from elrobot_ik.station.proto import mirroring_pb2
 from elrobot_ik.station.commands import (
+    accel_command,
     accels_command,
     drive_commands,
     goal_command,
@@ -54,6 +57,8 @@ ARC_MISMATCH_WARN_DEG = 10.0
 LIMIT_EPS_RAD = 1e-4
 CAMERA_LIST_TTL_S = 3.0
 GRIPPER_MOTOR = 8
+MIRRORING_QUEUE = "inference/mirroring"
+IN_FLIGHT_SPEED_STEPS_S = 50  # present speed at/above this = still moving (the servo reports it in ~50 steps/s units)
 
 
 class ServiceError(Exception):
@@ -125,6 +130,9 @@ class ArmService:
         # The placo model is one mutable object: solves run in a worker thread under this lock
         # (so the event loop keeps serving the station link), and the loop-side fk waits for them.
         self._model_lock = asyncio.Lock()
+        # Motion timing: tests run the executor on a simulated station's virtual clock (tests/sim.py attach()).
+        self._clock: Callable[[], float] = time.monotonic
+        self._sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
     @classmethod
     def build(cls, client, settings: Settings, model: ElrobotModel | None = None) -> ArmService:
@@ -444,7 +452,7 @@ class ArmService:
         beyond the fresh snapshot, which shows all of them on): a blended goal costs no 80 ms wait."""
         if self._superseded(bus.serial, ticket):
             return NOT_EXECUTED
-        t0 = time.monotonic()
+        t0 = self._clock()
         await self._release_mirroring(bus)
         fresh = self.resolve(bus.serial)
         self._require_movable(fresh)
@@ -455,18 +463,18 @@ class ArmService:
         if limp:
             await self._send([goal_command(bus.serial, limp)])
             await self._send([torque_command(bus.serial, list(goals), True), *setup])
-            await asyncio.sleep(0.08)
+            await self._sleep(0.08)
             off = [m.id for m in self.resolve(bus.serial).motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled]
             if off:
                 log.warning("arm %s: torque readback: motors %s read torque OFF after torque-on; no target sent", bus.serial, off)
-                return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+                return MotionResult("stalled", int((self._clock() - t0) * 1000))
         else:
             await self._send(setup)
         goal = goal_command(bus.serial, goals)
         if not wait:
             await self._send([goal])
-            return MotionResult("sent", int((time.monotonic() - t0) * 1000))
-        return await self._arrive(fresh, goals, goal, ticket, t0, max(speeds.values()))
+            return MotionResult("sent", int((self._clock() - t0) * 1000))
+        return await self._arrive(fresh, goals, goal, ticket, t0, max(speeds.values()), max(accels.values()))
 
     # -- motion internals ----------------------------------------------------------
 
@@ -568,18 +576,50 @@ class ArmService:
                 found[kind].extend(p for p in pairs if frozenset(p) not in known and p not in found[kind])
         return found["self"], found["table"]
 
-    async def _release_mirroring(self, bus: BusSnapshot) -> None:
-        """Stop leader->follower mirroring before we drive the bus, but only when mirroring is possible.
+    async def _mirroring_active(self, serial: str) -> bool:
+        """Is a station mirroring running with this bus as its source or one of its targets? From the station's own
+        state (newest `inference/mirroring` entry); no queue/entry means mirroring never ran. An unreadable state
+        refuses the motion (503) rather than guess either way."""
+        read_tail = getattr(self.client, "read_tail", None)
+        if read_tail is None:  # a client without queue access (test doubles) cannot be mirroring-aware
+            return False
+        try:
+            entries = await read_tail(MIRRORING_QUEUE, 1)
+        except StationError as e:
+            if e.code == "not_found":
+                return False
+            raise self._station_error(e) from e
+        if not entries:
+            return False
+        state = mirroring_pb2.RxEnvelope.FromString(entries[-1][1]).state
+        return any(m.source.id.unique_id == serial or any(t.id.unique_id == serial for t in m.targets)
+                   for m in state.mirroring)
 
-        The station's stop-mirror handler frees the bus: it switches torque OFF on EVERY motor of it, from an async
-        task (drivers/motors-mirroring/src/inference/mod.rs, stop()), so that torque-off can land after our own
-        torque-on and goals and leave the arm limp at the start of a move. Measured 2026-12-06 03:43: each motion
-        and HOLD was followed by `sync_write 0x28 = 0` to all 8 motors. Mirroring needs a leader bus as its source,
-        so with a single ST3215 bus on the station there is nothing to stop and the command is not sent.
+    async def _release_mirroring(self, bus: BusSnapshot) -> None:
+        """Stop mirroring for this bus only when it is actually active.
+
+        The station's stop-mirror handler frees the bus: Torque(0) to EVERY motor, from an async task
+        (drivers/motors-mirroring/src/inference/mod.rs, stop()), so that torque-off can land after our own torque-on
+        and goals and leave the arm limp at the start of a move (logged 2026-12-06 03:42: mirroring cmd ->
+        sync_write 0x28=0 to all 8 -> torque-on for the commanded motors only; the gripper stayed limp). When we do
+        have to stop it, we wait until that torque-off has landed before anything energizes the arm again.
         """
-        if len(self.client.buses()) < 2:
+        if not await self._mirroring_active(bus.serial):
             return
         await self._send([mirroring_stop_command(bus.serial)])
+        deadline = self._clock() + self.settings.mirroring_release_s
+        while self._clock() < deadline:
+            await self._sleep(self.settings.poll_s)
+            now = self.resolve(bus.serial)
+            if not any(m.torque_enabled for m in now.motors):
+                return
+        raise ServiceError(503, "mirroring_release", "mirroring stopped, but the station's torque-off did not land within "
+                           f"{self.settings.mirroring_release_s:.1f} s: not energizing (it could still switch our torque off)")
+
+    def _in_flight(self, serial: str, goals: dict[int, int]) -> bool:
+        """Is any of these motors still moving (present speed >= IN_FLIGHT_SPEED_STEPS_S)?"""
+        samples = parse_samples(getattr(self.client, "latest_frame", None), serial) or {}
+        return any(s.valid and abs(s.present_speed) >= IN_FLIGHT_SPEED_STEPS_S for i, s in samples.items() if i in goals)
 
     async def _send(self, commands) -> None:
         try:
@@ -594,7 +634,8 @@ class ArmService:
             return NOT_EXECUTED
         speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
         accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
-        t0 = time.monotonic()
+        accel = max(1, min(accel, self.settings.max_accel))  # power: low accelerations keep the 4 A supply's peak down
+        t0 = self._clock()
         # Release the bus from the station's leader->follower mirroring, or the leader's goals
         # would override ours while we move; then torque, speed and accel in one write.
         await self._release_mirroring(bus)
@@ -615,48 +656,51 @@ class ArmService:
                       for i in goals}
                 ac = {i: ((max(1, int(round(accel * dist[i] / dmax))) if accel > 0 else 0) if i in dist else accel)
                       for i in goals}
+                if self._in_flight(bus.serial, goals):  # a joint still moving under an earlier move's registers must
+                    ac = {i: accel for i in goals}     # keep a full accel, or it cannot stop for the new goal
                 setup = [setup[0], speed_map_command(bus.serial, sp), accel_map_command(bus.serial, ac)]
         if GRIPPER_MOTOR in goals:
             setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], gripper_limit or self.settings.gripper_torque_limit))
         await self._send(setup)
-        await asyncio.sleep(0.08)
+        await self._sleep(0.08)
         off = [m.id for m in self.resolve(bus.serial).motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled]
         if off:
             log.warning("arm %s: torque readback: motors %s read torque OFF after torque-on; no target sent", bus.serial, off)
-            return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+            return MotionResult("stalled", int((self._clock() - t0) * 1000))
 
-        return await self._arrive(bus, goals, goal, ticket, t0, speed)
+        return await self._arrive(bus, goals, goal, ticket, t0, speed, accel)
 
     async def _arrive(self, bus: BusSnapshot, goals: dict[int, int], goal, ticket: int, t0: float,
-                      speed: int) -> MotionResult:
+                      speed: int, accel: int) -> MotionResult:
         """Send `goal` (the goal write for `goals`), then wait for arrival: re-command small residuals
         (load sag) up to max_nudges times at one `speed`, relieve blocked motors."""
         commanded = dict(goals)
         final = bus.steps()
         for attempt in range(self.settings.max_nudges + 1):
-            if attempt > 0 and self.settings.sync_joints:  # nudges: back to one speed (small residuals, no syncing)
-                await self._send([speed_command(bus.serial, list(commanded), speed)])
+            if attempt > 0 and self.settings.sync_joints:  # nudges: back to one speed and accel (small residuals)
+                await self._send([speed_command(bus.serial, list(commanded), speed),
+                                  accel_command(bus.serial, list(commanded), accel)])
             await self._send([goal if attempt == 0 else goal_command(bus.serial, commanded)])
             status, final = await self._wait_settled(bus.serial, goals, final, ticket)
             if status != "settled":
-                return MotionResult(status, int((time.monotonic() - t0) * 1000))
+                return MotionResult(status, int((self._clock() - t0) * 1000))
             residual = {i: goals[i] - final[k] for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in commanded and final[k] >= 0}
             off = {i: step_distance(goals[i], final[ELROBOT_MOTOR_IDS.index(i)]) for i in residual}
             blocked = {i: r for i, r in residual.items() if off[i] > self.settings.arrival_tolerance_steps
                        and (i == GRIPPER_MOTOR or off[i] > self.settings.max_nudge_steps)}
             if blocked:
                 await self._relieve(bus, blocked, final)
-                return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+                return MotionResult("stalled", int((self._clock() - t0) * 1000))
             # P-only servos stop short under load; push each goal by its residual and retry.
             if attempt == self.settings.max_nudges:
                 worst = max(off.values(), default=0)
                 log.info("arm %s: after %d nudges residual steps %s", bus.serial, attempt, {i: residual[i] for i in residual if off[i] > 3})
                 if worst <= self.settings.final_tolerance_steps:  # sag left a small residual: good enough, go on
-                    return MotionResult("reached", int((time.monotonic() - t0) * 1000))
+                    return MotionResult("reached", int((self._clock() - t0) * 1000))
                 break
             commanded = {i: clamp_to_arc(commanded[i] + residual.get(i, 0), bus.motor(i).range_min, bus.motor(i).range_max)
                          for i in commanded}
-        return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+        return MotionResult("stalled", int((self._clock() - t0) * 1000))
 
     async def _relieve(self, bus: BusSnapshot, blocked: dict[int, int], present: list[int]) -> None:
         """Motors that stopped against something: stop pushing. An arm joint's goal becomes where it
@@ -682,7 +726,7 @@ class ArmService:
         so the call returns once the whole arm is still.
         """
         tol = self.settings.arrival_tolerance_steps
-        t0 = time.monotonic()
+        t0 = self._clock()
         deadline = t0 + self.settings.motion_timeout_s
         stable_since = t0
         final = list(last)
@@ -700,14 +744,14 @@ class ArmService:
             # still = within jitter of where the still period began (not of the previous 20 ms sample: a joint
             # creeping < 2 steps per sample toward its goal is still moving; 2026-12-06 J6 was cut 164 steps short)
             if any(step_distance(a, b) > self.settings.settle_jitter_steps for a, b in zip(now_steps, anchor)):
-                stable_since = time.monotonic()
+                stable_since = self._clock()
                 anchor = list(now_steps)
             final = now_steps
             if all(step_distance(final[k], goals[i]) <= tol for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in goals):
                 return "reached", final
-            if (time.monotonic() - stable_since >= self.settings.settle_window_s
-                    and time.monotonic() - t0 >= self.settings.settle_min_s):  # a slow start is not a stop
+            if (self._clock() - stable_since >= self.settings.settle_window_s
+                    and self._clock() - t0 >= self.settings.settle_min_s):  # a slow start is not a stop
                 return "settled", final
-            if time.monotonic() >= deadline:
+            if self._clock() >= deadline:
                 return "timeout", final
-            await asyncio.sleep(0.02)
+            await self._sleep(0.02)

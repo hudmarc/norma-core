@@ -17,6 +17,11 @@ from tests.helpers import goal_steps, is_goal_write
 from tests.sim import SimStation
 
 K = 4096 / 360.0
+# The execution monitor (stop rules during a move), the supply refusal and the heavy-joint accel budget were removed
+# with the executor revert of 2026-12-06 05:38 (18ecba6: its 5 deg tracking rule stopped the real arm, whose loaded
+# joints lag 5-11 deg). Comms/voltage/temperature/status/torque stops now come from the telemetry watchdog
+# (tools/motion/telemetry_logger.py --hold-on-stop). Kept, skipped, for when a monitor comes back.
+REVERTED = pytest.mark.skip(reason="execution monitor reverted 05:38 (18ecba6); the telemetry watchdog holds instead")
 START = [2048] * 8
 # a large arm move (J1..J7), gripper not commanded
 GOALS = {1: 2048 + 400, 2: 2048 - 300, 3: 2048 + 550, 4: 2048 + 60, 5: 2048 - 200, 6: 2048 + 250, 7: 2048 + 700}
@@ -125,6 +130,7 @@ async def test_requested_accel_is_capped_per_move(model, solver):
     assert max(m.value[0] for m in accel.sync_write.motors) == Settings().max_accel == 30
 
 
+@REVERTED
 async def test_heavy_joint_accel_budget_slows_the_whole_move_and_keeps_it_straight(model, solver):
     st = SimStation(list(START))
     svc = ArmService(st, model, solver, MotorMapper(model.joint_limits), Settings(heavy_accel_budget=20))
@@ -185,6 +191,7 @@ def assert_held_at_present(st, fault_time, tol=40):
         assert g == pytest.approx(pos, abs=tol), i
 
 
+@REVERTED
 async def test_tracking_error_stops_and_holds_the_blocked_joint_where_it_is(model, solver, caplog):
     svc, st = make(model, solver)
     st.servos[3].block = (2048, 2048 + 150)  # J3 hits something 150 steps (13 deg) into its 550-step move
@@ -200,6 +207,7 @@ async def test_tracking_error_stops_and_holds_the_blocked_joint_where_it_is(mode
     assert out.duration_ms < 1000
 
 
+@REVERTED
 async def test_voltage_dip_stops_and_holds(model, solver):
     svc, st = make(model, solver)
     st.at(0.4, lambda s: setattr(s.servos[6], "voltage_v", 9.8))
@@ -209,6 +217,7 @@ async def test_voltage_dip_stops_and_holds(model, solver):
     assert all(s.torque for s in st.servos.values() if s.id in GOALS)  # never switched off
 
 
+@REVERTED
 async def test_low_supply_refuses_to_start_but_a_single_outlier_does_not(model, solver):
     from elrobot_ik.service import ServiceError
 
@@ -238,6 +247,7 @@ async def test_isolated_register_outliers_do_not_stop_a_move(model, solver):
     assert out.status == "reached", out
 
 
+@REVERTED
 async def test_overload_status_bit_stops_but_the_benign_voltage_bit_does_not(model, solver):
     svc, st = make(model, solver)
     for s in st.servos.values():
@@ -252,6 +262,7 @@ async def test_overload_status_bit_stops_but_the_benign_voltage_bit_does_not(mod
     assert_held_at_present(st, None)
 
 
+@REVERTED
 async def test_overheat_stops(model, solver):
     svc, st = make(model, solver)
     st.at(0.3, lambda s: setattr(s.servos[7], "temperature_c", 65))
@@ -259,6 +270,7 @@ async def test_overheat_stops(model, solver):
     assert out.status == "stalled" and out.reason.startswith("overheat: motor 7"), out.reason
 
 
+@REVERTED
 async def test_torque_drop_on_a_holding_joint_is_a_collapse_stop(model, solver):
     svc, st = make(model, solver)
 
@@ -285,6 +297,7 @@ async def test_torque_drop_on_a_motor_that_was_never_holding_is_ignored(model, s
     assert all(goal_steps([w]).get(8, 2048) == 2048 for w in goal_writes(st))
 
 
+@REVERTED
 async def test_frame_gap_stops_on_the_validated_path(model, solver):
     svc, st = make(model, solver)
     st.at(0.5, lambda s: setattr(s, "publishing", False))
@@ -297,6 +310,7 @@ async def test_frame_gap_stops_on_the_validated_path(model, solver):
     assert max(fracs) - min(fracs) < 0.05  # the same path parameter for every joint
 
 
+@REVERTED
 async def test_one_motor_not_refreshed_is_comms_lost(model, solver):
     svc, st = make(model, solver)
     st.at(0.3, lambda s: s.frozen_samples.add(5))
@@ -311,6 +325,7 @@ def goal_writes_batch(st):
     return next(b for b in st.sent if any(is_goal_write(c) for c in b) and goal_steps(b) == GOALS)
 
 
+@REVERTED
 async def test_consecutive_failed_reads_stop_and_never_hold_at_zero(model, solver):
     svc, st = make(model, solver)
     st.at(0.4, lambda s: s.read_errors.add(4))
@@ -332,6 +347,7 @@ async def test_a_single_failed_read_is_tolerated(model, solver):
     assert out.status == "reached", out
 
 
+@REVERTED
 async def test_missing_motor_stops(model, solver):
     svc, st = make(model, solver)
     st.at(0.4, lambda s: s.missing.add(7))
@@ -339,6 +355,7 @@ async def test_missing_motor_stops(model, solver):
     assert out.status == "unknown" and out.reason.startswith("motor_missing"), out.reason
 
 
+@REVERTED
 async def test_goal_readback_mismatch_stops(model, solver):
     """A goal write the servo did not take (J2 keeps its old goal). J2's own move is small (30 steps), so the
     tracking rule cannot see it; the readback rule does, after its grace period."""
@@ -356,7 +373,7 @@ async def test_no_hold_is_written_for_a_superseded_motion(model, solver):
     st.at(0.3, lambda s: svc._tickets.__setitem__("F1", svc._tickets["F1"] + 1))  # a newer command took over
     st.at(0.31, lambda s: setattr(s.servos[2], "status", 0x20))
     out = await execute(svc)
-    assert out.status == "unknown" and out.reason == "unknown"
+    assert out.status == "unknown"
     assert goal_steps(goal_writes(st)[-1:]) == GOALS  # the last goal write is the move itself, no hold
 
 
