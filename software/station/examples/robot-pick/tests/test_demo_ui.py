@@ -98,3 +98,12 @@ def test_stop_mid_move_holds_ends_the_run_and_skips_the_tea(setup):
 def test_stop_when_idle_still_holds(setup):
     runner, events, holds, mp = setup
     assert "no command running" in runner.stop() and len(holds) == 1
+
+
+def test_another_real_run_asks_first_and_force_starts(setup):
+    runner, events, holds, mp = setup
+    mp.setattr(demo_ui, "other_robot_pick", lambda: "123 robot-pick task blueberry --real")
+    code, msg = runner.start("berries")
+    assert code == 428 and "123 robot-pick task" in msg and not runner.status()["running"]
+    assert runner.start("berries", force=True)[0] == 200
+    assert _wait(lambda: not runner.status()["running"]) and "finished" in runner.status()["result"]

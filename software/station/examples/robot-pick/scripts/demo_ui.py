@@ -98,15 +98,15 @@ class Runner:
             self._emit(f"[demo-ui] {msg}")
 
     # -- start --------------------------------------------------------------------------------
-    def start(self, demo: str) -> tuple[int, str]:
+    def start(self, demo: str, force: bool = False) -> tuple[int, str]:
         if demo not in DEMOS:
             return 404, f"no demo {demo!r}"
         with self.lock:
             if self.demo is not None:
                 return 409, f"already running: {DEMOS[self.demo][0]}"
-            other = other_robot_pick()
+            other = "" if force else other_robot_pick()
             if other:
-                return 409, f"another robot-pick motion command is running (pid {other}): stop it first"
+                return 428, f"another REAL robot-pick command seems to be running:\n{other}"
             self.demo, self.stop_requested, self.stop_msg = demo, False, ""
             self.lines.clear()
             self.partial, self.answered_upto, self.gos = "", 0, 0
@@ -262,13 +262,15 @@ class Runner:
 
 
 def other_robot_pick() -> str:
-    """pids of robot-pick motion commands started elsewhere (a terminal): two drivers on one arm is worse than none."""
+    """REAL robot-pick motion commands started elsewhere (a terminal), 'pid command' per line: two drivers on one arm
+    is worse than none. A warning only: the page lets the operator start anyway (a shell line that merely mentions
+    such a command matches too)."""
     try:
-        out = subprocess.run(["pgrep", "-f", r"robot-pick (task|teabag|pick|arm-goto|arm-gripper)( |$)"],
-                             capture_output=True, text=True, timeout=3).stdout.split()
+        out = subprocess.run(["pgrep", "-lf", r"robot-pick (task|teabag|pick|arm-goto|arm-gripper) .*--real"],
+                             capture_output=True, text=True, timeout=3).stdout.splitlines()
     except Exception:
         return ""
-    return ",".join(x for x in out if x != str(os.getpid()))
+    return "\n".join(x[:160] for x in out if x.split(" ", 1)[0] != str(os.getpid()))
 
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8><title>robot-pick demo</title>
@@ -298,7 +300,10 @@ const H={'X-Demo-UI':'1'};
 async function run(d){
   const label=document.getElementById('b-'+d).textContent;
   if(!confirm('Start "'+label+'" on the REAL arm?'))return;
-  const r=await fetch('/run/'+d,{method:'POST',headers:H});const j=await r.json();
+  let r=await fetch('/run/'+d,{method:'POST',headers:H});let j=await r.json();
+  if(r.status==428&&confirm(j.message+'\\n\\nStart anyway?')){
+    r=await fetch('/run/'+d+'?force=1',{method:'POST',headers:H});j=await r.json();}
+  else if(r.status==428){poll();return;}
   if(!r.ok)alert(j.message);poll();
 }
 async function stop(){
@@ -357,7 +362,8 @@ def make_handler(runner: Runner, page: bytes, port: int):
             if self.path == "/stop":
                 return self._json(200, {"message": runner.stop()})
             if self.path.startswith("/run/"):
-                code, msg = runner.start(self.path[len("/run/"):])
+                name, _, query = self.path[len("/run/"):].partition("?")
+                code, msg = runner.start(name, force=query == "force=1")
                 return self._json(code, {"message": msg})
             return self._json(404, {"message": "not found"})
 
