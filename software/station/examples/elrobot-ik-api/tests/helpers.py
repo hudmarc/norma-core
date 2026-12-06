@@ -25,11 +25,17 @@ CAM_QUEUE = f"{INSTANCE}/usbvideo/{CAM_ID}"
 FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05}
 
 
-def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0) -> bytes:
-    """Build a 0x47-byte ST3215 register snapshot with the given values."""
+def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0,
+                  goal: int | None = None, speed: int = 0, accel: int = 0, temperature_c: int = 30) -> bytes:
+    """Build a 0x47-byte ST3215 register snapshot with the given values (goal defaults to the position)."""
     buf = bytearray(R.SNAPSHOT_SIZE)
     buf[R.ADDR_PRESENT_POSITION : R.ADDR_PRESENT_POSITION + 2] = (position & 0xFFFF).to_bytes(2, "little")
+    goal = position if goal is None else goal
+    buf[R.ADDR_GOAL_POSITION : R.ADDR_GOAL_POSITION + 2] = (goal & 0xFFFF).to_bytes(2, "little")
+    buf[R.ADDR_GOAL_SPEED : R.ADDR_GOAL_SPEED + 2] = (speed & 0xFFFF).to_bytes(2, "little")
+    buf[R.ADDR_ACCEL] = accel & 0xFF
     buf[R.ADDR_PRESENT_VOLTAGE] = round(voltage_v * 10) & 0xFF
+    buf[R.ADDR_PRESENT_TEMPERATURE] = temperature_c & 0xFF
     buf[R.ADDR_TORQUE_ENABLE] = 1 if torque else 0
     buf[R.ADDR_STATUS] = status & 0xFF
     return bytes(buf)
