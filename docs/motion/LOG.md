@@ -175,3 +175,16 @@ Labels: **offline** = no hardware; **physical** = on the arm.
   board ("cube", 24 x 12 cm, centre (31.0, -8.4)), two spurious "white cup" hits. Grounding DINO 5.7 s per pair.
 - Every object is 41-45 cm from the base: outside the gripper-down reach (r 9-15.5 cm, config touch.reach_r_m),
   the workspace box (x <= 30 cm) and the 40 cm work area. The cup has to be placed within reach.
+
+### 04:52 offline - reach analysis (tools/motion/reach_scan.py, merged IK, calibration of 02:51)
+- Gripper down, tool z 5 cm: r 5.5-22.0 cm. Outer stop: J6 (wrist pitch) needs 97.4 deg, inside SafeArm's 5 deg
+  margin below the URDF upper limit 101.1; at 23.0 cm J6 100.3 and the wrist links (Joint_05/Joint_06) collide.
+  Inner stop: workspace box x >= 5 cm.
+- Same at z 8 cm (view/travel height): r 8.0-17.0 cm, J6 margin at both ends: the origin of config
+  touch.reach_r_m 9-15.5 cm (whole lift-over sequence at view height, Marc's 12-05 scan).
+- Tilt outward at z 5 cm: 15 deg r 6.0-28.0 (J6 margin; 29 cm geometric limit); 30 deg r 8.5-30.0 (workspace box;
+  without it 33.0, geometric); 45 deg r 10.0-30.0 (box; without it 37.5, geometric). Inner stops at 15-45 deg:
+  gripper base vs shoulder bracket (Joint_02_1) self-collision.
+- Calibrated arc vs URDF span (deg): J1 173.8/177.7, J2 186.5/184.7, J3 198.6/201.8, J4 199.5/200.9, J5 335.0/336.4,
+  J6 177.7/180.0, J7 335.4/340.1, gripper 137.5/126.2. The mapper stretches each arc onto [lower, upper], so the
+  URDF ends ARE the calibrated stops (no travel cut off); the differences are scale errors (J2 1.0 %, gripper 8.2 %).
