@@ -350,7 +350,7 @@ def lift(cfg: dict, safe, yaw: float | None = None) -> dict:
     from robot_pick.arm.driver import down
 
     T = safe.arm.state().tcp
-    return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
+    return safe.move_to(_pose(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
 
 
 def gripper_load(cfg: dict, window: float = 0.2) -> list[int]:
@@ -416,6 +416,9 @@ def close_with_force(safe, g: dict, query: str | None, width_m: float | None = N
     floor_mm = grip_load_pct(g, query, "grip_min_gap_mm", 0.0)  # soft small fruit: never closer than this
     goal = max(g.get("close_frac", 0.08), floor_mm / g["max_open_mm"])
     r = _slow(safe, lambda: safe.gripper(goal, max_load_pct=fine), speed)
+    # reaching the floor gap (not stopped by contact first) = nothing between the jaws (2026-12-06: the jaws dragged
+    # over the table, reached the 8 mm floor empty and read 8 mm as "holding")
+    PICK_CONTEXT["closed_on_floor"] = bool(floor_mm) and r.get("status") == "reached"
     loads = gripper_load({"grasp": g}, 0.3)
     load = sorted(loads)[len(loads) // 2] / 10 if loads else float("nan")
     print(f"  closed: {pct:.0f} % down to {switch * g['max_open_mm']:.0f} mm, then {fine:.0f} %"
@@ -830,6 +833,30 @@ def _nearest(r: dict, query: str | None, xy: np.ndarray, radius: float):
 
 # -- whole-chain check before anything moves (operator 2026-12-06: "the motion planner needs to become much better")
 
+def _pose(x: float, y: float, z: float, yaw: float):
+    """The pick's tool pose: gripper-down (robot_pick.arm.driver.down), or, for this pick's PICK_CONTEXT["tilt"]
+    (deg), the approach axis leaned outward (away from the base) by that much: the arm reaches further than
+    straight down allows (operator 2026-12-06: "it just won't be a vertical pick up")."""
+    from robot_pick.arm.driver import down
+
+    T = down(x, y, z, yaw)
+    t = math.radians(PICK_CONTEXT.get("tilt", 0.0) or 0.0)
+    if not t:
+        return T
+    r = np.array([x, y, 0.0])
+    r = r / (np.linalg.norm(r) or 1.0)
+    k = np.cross([0.0, 0.0, 1.0], r)  # horizontal, across the radial direction
+    for sgn in (1.0, -1.0):
+        a = sgn * t
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        R = np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K
+        T2 = T.copy()
+        T2[:3, :3] = R @ T[:3, :3]
+        if float(T2[:3, 1] @ r) > 0:  # the approach (tool +y) leans outward
+            return T2
+    return T
+
+
 _SIM: dict = {}
 PICK_CONTEXT: dict = {"others": [], "container": None}  # set by cmd_pick: the scene's other objects, the container
 
@@ -930,22 +957,23 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
     g, into = cfg["grasp"], cfg.get("into", {})
     sim = _sim(cfg)
     sim.arm.q = np.asarray(safe.arm.state().q, float).copy()
-    z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0))
-    z_grasp = max(g["min_tip_z_m"], top - g["depth_m"])
-    moves = [("above it", down(x, y, max(z_travel, top + 0.03), yaw), "out"),
-             ("hover", down(x, y, z_hover, yaw), "out"),
-             ("grasp", down(x, y, z_grasp, yaw), "out"),
-             ("lift", down(x, y, z_travel, yaw), "out")]
+    dz = PICK_CONTEXT.get("tilt_dz", 0.0) or 0.0
+    z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0)) + dz
+    z_grasp = max(g["min_tip_z_m"], top - g["depth_m"]) + dz
+    moves = [("above it", _pose(x, y, max(z_travel, top + 0.03), yaw), "out"),
+             ("hover", _pose(x, y, z_hover, yaw), "out"),
+             ("grasp", _pose(x, y, z_grasp, yaw), "out"),
+             ("lift", _pose(x, y, z_travel, yaw), "out")]
     c = PICK_CONTEXT.get("container")
     if c is not None and into.get("allow_tall_drop") and _too_tall(cfg, c):
         c = None  # released over the rim by release_over_rim, which checks its own moves before it runs
     if c is not None:
         zc = into.get("max_tool_z_m", 0.075)
         zr = max(g["min_tip_z_m"], z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
-        moves += [("up to carry height", down(x, y, zc, yaw), "out"),
-                  ("over the container", down(c.centroid[0], c.centroid[1], zc, yaw), "out"),
-                  ("lower it in", down(c.centroid[0], c.centroid[1], zr, yaw), "inside"),
-                  ("up", down(c.centroid[0], c.centroid[1], zc, yaw), "inside")]
+        moves += [("up to carry height", _pose(x, y, zc, yaw), "out"),
+                  ("over the container", _pose(c.centroid[0], c.centroid[1], zc, yaw), "out"),
+                  ("lower it in", _pose(c.centroid[0], c.centroid[1], zr, yaw), "inside"),
+                  ("up", _pose(c.centroid[0], c.centroid[1], zc, yaw), "inside")]
     for label, T, phase in moves:
         q0 = sim.arm.q.copy()
         with contextlib.redirect_stdout(io.StringIO()):
@@ -968,6 +996,7 @@ def choose_approach(cfg: dict, safe, x: float, y: float, top: float, yaw: float,
     """Search travel height and jaw turn (yaw / yaw + 180 deg: the jaws are symmetric) for a pick that passes
     check_chain end to end. Returns (z_travel, yaw, '') or (None, None, the problems)."""
     tried = []
+    PICK_CONTEXT["tilt"], PICK_CONTEXT["tilt_dz"] = 0.0, 0.0  # gripper-down first
     base = [yaw]
     if target is not None:  # round (or tiny) objects can be gripped either way: the jaws may turn 90 deg
         a_, b_ = sorted(target.size[:2])
@@ -987,7 +1016,43 @@ def choose_approach(cfg: dict, safe, x: float, y: float, top: float, yaw: float,
             if not bad:
                 return z_t, yw, ""
             tried.append(f"travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg: {bad}")
+    for tilt in cfg.get("plan", {}).get("tilts_deg", [15, 25, 35]):  # out of gripper-down reach: lean outward
+        PICK_CONTEXT["tilt"] = float(tilt)
+        for yw in yaws:
+            dz = _tilt_dz(cfg, safe, x, y, max(cfg["grasp"]["min_tip_z_m"], top - cfg["grasp"]["depth_m"]), yw)
+            if dz is None:
+                tried.append(f"tilt {tilt} deg, jaws {math.degrees(yw):.0f} deg: unreachable")
+                continue
+            PICK_CONTEXT["tilt_dz"] = dz
+            for z_t in cfg.get("plan", {}).get("travel_heights_m", [0.075, 0.065, 0.055]):
+                bad = check_chain(cfg, safe, x, y, top, yw, z_t, target)
+                if not bad:
+                    print(f"  plan: no gripper-down pick reaches it: tilted {tilt:.0f} deg outward, grasp raised "
+                          f"{dz * 1000:.0f} mm so the lowest jaw point stays {cfg.get('plan', {}).get('tilt_jaw_floor_m', 0.015) * 100:.1f} cm up")
+                    return z_t, yw, ""
+                tried.append(f"tilt {tilt} deg, travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg: {bad}")
+    PICK_CONTEXT["tilt"], PICK_CONTEXT["tilt_dz"] = 0.0, 0.0
     return None, None, " | ".join(tried)
+
+
+def _tilt_dz(cfg: dict, safe, x: float, y: float, z_grasp: float, yaw: float):
+    """How much higher a tilted grasp must be so the lowest point of either jaw (meshes, in the twin) stays
+    plan.tilt_jaw_floor_m above the table. None if the tilted grasp pose is unreachable."""
+    import contextlib
+    import io
+
+    sim = _sim(cfg)
+    sim.arm.q = np.asarray(safe.arm.state().q, float).copy()
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = sim.move_to(_pose(x, y, z_grasp, yaw), label="tilted grasp")
+    if not r.get("ok") and "outside" not in str(r.get("problems", "")):
+        return None
+    tc = sim.tool_clearance
+    if tc is None:
+        return 0.0
+    h = tc.heights(np.asarray(sim.arm.q, float))
+    low = min((v for k, v in h.items() if "Jaw" in k), default=z_grasp)
+    return max(0.0, cfg.get("plan", {}).get("tilt_jaw_floor_m", 0.015) - low)
 
 
 def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool, first=None) -> dict:
@@ -1047,7 +1112,7 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     from robot_pick.app import blend
 
     m = blend.run(cfg, safe, "above it", [  # config motion.blend: one motion (incl. a wrist pre-turn), no settle
-        lambda a: a.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
+        lambda a: a.move_to(_pose(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
                             label="above it" + (", jaws opening on the way" if grip else ", to look again"))])
     if not m.get("ok"):
         return {"ok": False, "first": o1, "reason": f"could not move above it: {m.get('status')}"}
@@ -1221,6 +1286,12 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             plan = dataclasses.replace(plan, yaw=yw)
             out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
             print(f"  plan: jaws turned {math.degrees(yw):.0f} deg: that one passes")
+    if PICK_CONTEXT.get("tilt_dz"):  # a tilted grasp: raised so the lowest jaw point stays off the table
+        import dataclasses as _dc
+
+        plan = _dc.replace(plan, z_grasp=plan.z_grasp + PICK_CONTEXT["tilt_dz"], z_hover=plan.z_hover + PICK_CONTEXT["tilt_dz"])
+        out["plan"] = plan
+        print(f"  tilted {PICK_CONTEXT['tilt']:.0f} deg: close at {plan.z_grasp * 100:.1f} cm, hover {plan.z_hover * 100:.1f} cm")
     need_open = safe.arm.state().gripper < plan.open_frac - 0.03  # open at travel height, well above the fruit
     from robot_pick.app import blend
 
@@ -1229,7 +1300,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     if turn and blend.enabled(cfg):
         need_open = False
     if turn and not blend.enabled(cfg):
-        r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw),
+        r = safe.move_to(_pose(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw),
                          gripper=plan.open_frac if need_open else None, label="turn the jaws (and open them)")
         if not r.get("ok"):
             return {**out, "stopped_at": "turn the jaws", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
@@ -1240,19 +1311,19 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             return {**out, "stopped_at": "open", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     last = cfg["grasp"].get("final_descent_m", 0.01)  # the last cm: a short, slow, straight move (jaws vertical)
     steps = [
-        ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"))),
-        ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
+        ("hover", lambda: _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"))),
+        ("descend", lambda: _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
                                                              label=f"down to {last * 100:.0f} cm above grasp height"))),
     ] if not blend.enabled(cfg) else [  # blended (config motion.blend): (turn the jaws ->) hover -> 1 cm above, one motion
         ("hover", lambda: blend.run(cfg, safe, "hover, down to 1 cm above", (
-            [lambda a: a.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), gripper=open_on_turn,
+            [lambda a: a.move_to(_pose(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), gripper=open_on_turn,
                                  label="turn the jaws (and open them)")] if turn else []) + [
-            (lambda a: a.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"), _SPEEDS["descent"]),
-            (lambda a: a.move_to(down(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
+            (lambda a: a.move_to(_pose(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"), _SPEEDS["descent"]),
+            (lambda a: a.move_to(_pose(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
                                  label=f"down to {last * 100:.0f} cm above grasp height"), _SPEEDS["descent"])])),
     ]
     steps += [
-        ("last cm", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="the last cm, slowly"),
+        ("last cm", lambda: _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_grasp, plan.yaw), label="the last cm, slowly"),
                                   cfg["grasp"].get("final_descent_speed_fraction", 0.1))),
         ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
     ]
@@ -1265,8 +1336,10 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.0 if blend.enabled(cfg) else 0.15)  # the gripper call returned once the jaws stood still
     held, mm = holding(safe.arm.state().gripper, g)
+    if PICK_CONTEXT.pop("closed_on_floor", False):
+        held = False  # the jaws reached their floor gap without touching anything
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
-    blend.run(cfg, safe, "lift", [lambda a: a.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")])
+    blend.run(cfg, safe, "lift", [lambda a: a.move_to(_pose(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")])
     time.sleep(0.0 if blend.enabled(cfg) else 0.15)
     still, mm2 = holding(safe.arm.state().gripper, g)
     ok = held and still
@@ -1421,7 +1494,7 @@ def cmd_pick(cfg: dict, args) -> int:
             if sw.get("objects"):  # the swipe's map is the first sighting: no second still look (saves ~9 s)
                 args.first = {"objects": [(so.db_id, so.obs) for so in sw["objects"]], "scan": True}
         container = None
-        PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None)
+        PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None, tilt=0.0, tilt_dz=0.0)
         rc = None
         if getattr(args, "into", None) and getattr(args, "container", None) is not None:  # fixed for the whole task
             container = args.container
@@ -1515,7 +1588,7 @@ def cmd_pick(cfg: dict, args) -> int:
             from robot_pick.arm.driver import down
 
             plan = res["plan"]
-            d = _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
+            d = _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
             o = safe.gripper(1.0) if d.get("ok") else {"ok": False, "status": "not sent"}
             from robot_pick.app import blend
 
