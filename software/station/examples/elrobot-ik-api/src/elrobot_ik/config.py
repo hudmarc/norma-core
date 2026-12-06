@@ -25,7 +25,7 @@ class Settings:
     motion_timeout_s: float = 8.0  # per attempt: give up waiting if the arm is still moving after this
     settle_window_s: float = 0.15  # positions unchanged this long = stopped (2026-12-06: 0.4 -> 0.15, operator: no pauses)
     settle_jitter_steps: int = 2
-    max_nudges: int = 1  # re-command by the residual this many times when servos stop short (2 -> 1: pauses)
+    max_nudges: int = 2  # re-command by the residual this many times when servos stop short
     # Short by more than this = blocked (the jaws on the table, an object in the way), not load sag
     # (measured 25-29 steps): never pushed further, and its goal is pulled back to where it stopped.
     # Pushing a blocked servo on keeps it at full torque until its overload protection cuts the

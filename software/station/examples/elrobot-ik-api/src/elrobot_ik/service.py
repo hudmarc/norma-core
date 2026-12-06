@@ -567,6 +567,7 @@ class ArmService:
         deadline = t0 + self.settings.motion_timeout_s
         stable_since = t0
         final = list(last)
+        anchor = list(last)  # positions when the arm last looked still: slow creeping drifts away from it
         while True:
             if self._superseded(serial, ticket):  # a newer command took over: stop watching, its goals win
                 return "unknown", final
@@ -577,8 +578,11 @@ class ArmService:
             if latest is None:  # the bus dropped off the station (USB unplugged): arrival can no longer be judged
                 return "unknown", final
             now_steps = latest.steps()
-            if any(step_distance(a, b) > self.settings.settle_jitter_steps for a, b in zip(now_steps, final)):
+            # still = within jitter of where the still period began (not of the previous 20 ms sample: a joint
+            # creeping < 2 steps per sample toward its goal is still moving; 2026-12-06 J6 was cut 164 steps short)
+            if any(step_distance(a, b) > self.settings.settle_jitter_steps for a, b in zip(now_steps, anchor)):
                 stable_since = time.monotonic()
+                anchor = list(now_steps)
             final = now_steps
             if all(step_distance(final[k], goals[i]) <= tol for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in goals):
                 return "reached", final
