@@ -24,6 +24,7 @@ import numpy as np
 from robot_pick import ROOT
 from robot_pick.app import viz_demo as vd  # Rerun demo panel/plots: every call is a no-op without --rerun
 from robot_pick.app import emotes  # the second arm's nod/shake/celebrate (config emotes.enabled; never raises)
+from robot_pick.app import voice  # spoken status (config voice:): every call queues a phrase, never blocks or raises
 
 LIVE_PORT = 8073
 TOUCH_CSV = ROOT / "data" / "touch_test.csv"
@@ -704,12 +705,14 @@ def find_container(cfg: dict, safe, container):
     cands = candidates(obs["objects"])
     if not cands:
         print(f"  the {name} is not in view: a quick scan to find it")
+        voice.event("container_lost", container=name)
         from robot_pick.app.scan import scan_field
 
         sw = scan_field(cfg, safe, scene, _prompts(cfg, [name]))
         cands = candidates([(so.db_id, so.obs) for so in sw.get("objects", [])])
         if not cands:
             print(f"  scan: no {name} found")
+            voice.event("container_not_found", container=name)
             return None
     best = min(cands, key=lambda o: np.linalg.norm(o.centroid[:2] - container.centroid[:2]))
     new = _known_container(cfg, best, name)
@@ -719,6 +722,7 @@ def find_container(cfg: dict, safe, container):
         return container
     print(f"  the {name} moved {moved * 100:.1f} cm, to ({new.centroid[0] * 100:.1f}, {new.centroid[1] * 100:.1f}) cm: "
           "releasing over its new position")
+    voice.event("container_moved", container=name, cm=moved * 100)
     PICK_CONTEXT["container"] = new
     import json as _json
     from robot_pick import ROOT
@@ -794,6 +798,7 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
         fall = z - into.get("drop_sag_m", 0.01) - into.get("held_hang_m", 0.012) - into.get("floor_m", 0.005)
         print(f"  release over the rim: tips {z * 100:.1f} cm (model), {tilt:.0f} deg tilt; rim {container.top_z * 100:.1f} cm; "
               f"the object falls ~{fall * 100:.0f} cm inside (the lowest this arm can release over this rim)")
+        voice.event("dropping", container=PICK_CONTEXT.get("into_name"))
         sp = into.get("drop_speed_fraction", 0.15)
         from robot_pick.app import blend
 
@@ -902,6 +907,7 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     ]
     print(f"  place: carry at {z_carry * 100:.1f} cm over a {container.top_z * 100:.1f} cm rim, release with the tips at "
           f"{z_release * 100:.1f} cm (as low as at the pick + floor + gap)")
+    voice.event("placing", container=PICK_CONTEXT.get("into_name"))
     for name, step in steps:
         vd.status(name)
         r = step()
@@ -1634,6 +1640,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         r = step()
         if not r.get("ok"):
             print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
+            voice.event("stopped", item=query, reason=f"{r.get('status')} {r.get('problems', '')}")
             vd.status(result=f"{query}: stopped at '{name}': {r.get('status')}")
             if name in ("hover", "descend", "last cm", "close"):
                 lift(cfg, safe, plan.yaw)
@@ -1655,6 +1662,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     still, mm2 = holding(safe.arm.state().gripper, g)
     ok = held and still
     print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
+    voice.event("picked" if ok else "missed", item=query, dropped=held and not still)
     PICK_CSV.parent.mkdir(parents=True, exist_ok=True)
     new_file = not PICK_CSV.exists()
     with open(PICK_CSV, "a", newline="") as f:
@@ -1731,6 +1739,7 @@ def cmd_task(cfg: dict, args) -> int:
         if scan:
             from robot_pick.app.scan import scan_field
 
+            voice.event("scanning")
             sw = scan_field(cfg, safe, scene, prompts)
             objs = [(so.db_id, so.obs) for so in sw.get("objects", [])]
             print(f"scan: {len(objs)} objects mapped")
@@ -1743,6 +1752,7 @@ def cmd_task(cfg: dict, args) -> int:
     from robot_pick.perception.detect import split_query
 
     _TASK_ITEMS[:] = [split_query(it)[1] or it for it in args.items]
+    voice.event("task_start", items=args.items, tries=args.tries)
     try:
         world = look_all(args.scan)
         rounds = 0
@@ -1801,9 +1811,11 @@ def cmd_task(cfg: dict, args) -> int:
         cfg["grasp"]["refine"] = refine0
         print(f"\ntask finished in {time.time() - t0:.0f} s: " + ", ".join(f"{it} {tries[it]} attempt(s)" for it in args.items))
         vd.status("done", result=f"task finished in {time.time() - t0:.0f} s")
+        voice.event("task_done", items=args.items, container=args.into, left=(lambda: [it for it in args.items if _left_out(world, it, PICK_CONTEXT.get("container"))]) if args.real else None)
         return 0
     except RuntimeError as e:
         print(f"task stopped: {e}")
+        voice.event("task_stopped", reason=str(e), container=args.into)
         vd.status(result=f"task stopped: {e}")
         return 1
     finally:
@@ -1843,6 +1855,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if getattr(args, "scan", False) and args.real:  # the quick swipe over the whole field first
             from robot_pick.app.scan import scan_field
 
+            voice.event("scanning")
             sw = scan_field(cfg, safe, scene, _prompts(cfg, [args.query] + ([args.into] if args.into else [])))
             print(f"scan: {len(sw.get('objects', []))} objects from {len(sw.get('frames', []))} frames"
                   + ("" if sw.get("ok") else f" (stopped: {sw.get('problems') or sw.get('status')})"))
@@ -1857,6 +1870,7 @@ def cmd_pick(cfg: dict, args) -> int:
         container = None
         PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None, tilt=0.0, tilt_dz=0.0,
                             scene=scene if args.real else None, into_name=getattr(args, "into", None))
+        voice.event("picking", item=args.query)
         rc = None
         if getattr(args, "into", None) and getattr(args, "container", None) is not None:  # fixed for the whole task
             container = args.container
@@ -1924,10 +1938,12 @@ def cmd_pick(cfg: dict, args) -> int:
                          f"({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm" if fit is not None else ""))
             if container is None:
                 print(f"pick stopped: no {args.into!r} located (see the live view)")
+                voice.event("container_not_found", container=args.into)
                 return 1
             print(f"container #{cid}: {container.describe()}")
             if bad := container_problem(cfg, container):
                 print(f"pick stopped before touching anything: {bad}")
+                voice.event("release_failed", container=args.into, reason=bad)
                 return 1
             PICK_CONTEXT["container"] = container
         vd.cup(PICK_CONTEXT.get("container"), getattr(args, "into", None))
@@ -1937,6 +1953,7 @@ def cmd_pick(cfg: dict, args) -> int:
             print(f"pick stopped: {fr['reason']}")
             if args.real and fr.get("first") is not None:
                 emotes.event(cfg, "cant_reach")
+            voice.event("stopped", item=args.query, reason=fr["reason"], container=getattr(args, "into", None))
             return 1
         res = grasp_and_lift(cfg, safe, fr["close"], fr["yaw"], query=args.query, real=args.real,
                              backend=scene.cfg["detect"]["backend"], shift_m=fr["shift_m"])
@@ -1946,6 +1963,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if ok and args.real and container is not None:
             r = put_into(cfg, safe, res["plan"], container)
             print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
+            voice.event("in_container" if r.get("ok") else "release_failed", container=args.into, reason=f"{r.get('status')} {r.get('problems', '')}")
             vd.status(in_cup=args.query if r.get("ok") else None, result=f"{args.query}: {r.get('status')}")
             if r.get("ok"):
                 emotes.event(cfg, "in_cup")
