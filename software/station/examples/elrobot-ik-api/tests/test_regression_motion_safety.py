@@ -25,7 +25,6 @@ from pathlib import Path
 import numpy as np
 import placo
 import pytest
-
 from elrobot_ik.calibration.mapper import MotorMapper, step_distance
 from elrobot_ik.config import Settings
 from elrobot_ik.kinematics.model import ElrobotModel, _body_link, _quiet_stdout
@@ -34,6 +33,7 @@ from elrobot_ik.service import ArmService, ServiceError
 from elrobot_ik.station import registers as R
 from elrobot_ik.station.arms import parse_frame
 from elrobot_ik.station.proto import st3215_pb2
+
 from tests.helpers import (
     CAL_MAX,
     CAL_MIN,

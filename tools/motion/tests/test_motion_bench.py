@@ -88,7 +88,7 @@ def test_unsynchronized_move_shows_arrival_and_progress_spread(res):
     u = move(res["unsync"], "unsync-1")["smoothness"]
     s = move(res["smooth"], "smooth-1")["smoothness"]
     assert u["arrival_spread_ms"] > 300 > s["arrival_spread_ms"]
-    assert u["progress_spread_max"] > 0.4 > 0.1 > s["progress_spread_max"]
+    assert u["progress_spread_max"] > 0.4 and s["progress_spread_max"] < 0.1
     assert u["path_dev_deg"] > 5.0
     assert u["arrival_first_last"][1] == 1  # J1 has the longest travel: it arrives last
 

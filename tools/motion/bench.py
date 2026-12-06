@@ -32,7 +32,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tlog import (  # noqa: E402
     ADDR_NAMES,
     ARM,
-    STEP_DEG,
     Move,
     Servo,
     Session,

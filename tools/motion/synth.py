@@ -20,7 +20,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tlog import STEPS_PER_REV, StepMapper, arc_length, urdf_limits  # noqa: E402
+from tlog import STEPS_PER_REV, StepMapper, urdf_limits  # noqa: E402
 
 T0 = 1_765_000_000.0  # a fixed epoch: fixtures are byte-identical run to run
 DT = 0.02  # 50 Hz station frames

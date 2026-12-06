@@ -16,7 +16,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from robot_pick import load_config
 from robot_pick.arm.driver import Plan
 from robot_pick.arm.safety import SafeArm
