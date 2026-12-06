@@ -1,0 +1,577 @@
+"""Tea bag into the cup by its green tab (operator 2026-12-06):
+
+  "The robot should pick up using the green tab. Under 2mm jaw width, we can use 70% load. The tea bag should be
+  lifted up, held for 2 seconds in place to reduce swinging, and then put in the cup while the tab is put outside:
+  the tea bag vertical, lowered centred; after a couple of centimetres, before letting the tab go, the jaws move
+  outside the rim."
+
+  robot-pick teabag [--into cup] [--real] [--rerun] [--cup-xy X,Y]
+
+Sequence (every arm move is checked in the twin before anything moves, as joint targets the real arm then runs):
+  1. find   one look: "tea bag" + "green tab"/"green label" (Grounding DINO) and an HSV green mask in/near the
+            bag's box; the tab's pixels go through the rays onto the table plane (the tab is too thin for depth):
+            centre and narrow side in BASE. The cup: known size (into.known_containers.cup), rim-circle centre.
+  2. grip   gripper-down (tilted outward when out of reach), jaws ~20 mm open across the tab's narrow side, the tips
+            down to teabag.tip_z_m (model; the arm sags ~1-1.4 cm, so the real tips are at the tab), close to the
+            closed floor at teabag.grip_load_pct, then AT ONCE the same goal at teabag.hold_load_pct (ST3215
+            overload protection: > ~25 % output for ~2 s limits the servo and sets status 0x20, which the
+            telemetry watchdog turns into a HOLD).
+  3. lift   straight up (upright posture table, same reach and bearing, small steps) until the hanging bag is
+            clear of the rim height, then hold still teabag.hold_s so it stops swinging.
+  4. place  over the cup centre at that height, settle, lower slowly (centred) until the bag's bottom is
+            teabag.into_m inside the rim (the jaws stay above it), swing J1 so the tab is teabag.out_past_rim_m
+            outside the cup wall (the string drapes over the rim), lower a little, open, up, back to look.
+
+Twin checks per move (joint path samples): SafeArm (limits, table, meshes, work area), the arm's meshes vs the cup
+(a cylinder: radius + teabag.cup_margin_m, up to the rim + margin) and the other objects' boxes, and the hanging bag
+(a vertical segment hang_m under the tab, teabag.bag_radius_m thick): while its bottom is below the rim + margin it
+must be inside the cup opening or wholly outside the cup, never across the wall; above the table once lifted.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import math
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+DEFAULTS = {
+    "prompts": ["tea bag", "green tab", "green label"],
+    "bag_words": ["tea bag", "teabag", "bag"],
+    "tab_words": ["tab", "label", "tag"],
+    "tab_colour": "green",
+    "tab_search_px": 80,          # look for the green tab this far around the tea bag's box (left image, px)
+    "tab_min_px": 30,             # fewest green pixels that make a tab
+    "tab_z_m": 0.002,             # the tab lies flat on the table: its centre this high
+    "open_mm": 20.0,              # jaws this far apart over the tab (wider if its narrow side needs it)
+    "open_margin_mm": 6.0,
+    "tip_z_m": 0.016,             # MODEL jaw-tip height when closing on the tab (the arm sags ~1-1.4 cm here: the
+                                  # real tips end ~0-3 mm up; 0.013-0.015 touched the table: tune this first)
+    "hover_z_m": 0.045,
+    "travel_z_m": [0.075, 0.065, 0.055],
+    "tilts_deg": [0, 15, 25, 35],  # gripper-down first, then leaned outward (scene._pose)
+    "close_frac": 0.0,            # close to the closed floor (the jaws meet at ~0.06: the tab stops them earlier)
+    "grip_load_pct": 70,          # operator: under 2 mm jaw width 70 % is allowed
+    "hold_load_pct": 20,          # re-commanded at once: below the ~25 % overload threshold
+    "api_max_load_pct": 50,       # the arm API refuses more (elrobot-ik api/schemas.py GripperRequest: le=50)
+    "holding_min_mm": 1.0,        # gap reading above this after the close = holding (weak: closed-empty reads 3-4.4)
+    "hang_m": 0.07,               # tab to the bag's bottom when hanging (the larger of this and the detection's)
+    "max_hang_m": 0.12,
+    "sag_m": 0.01,                # the real tab hangs this much lower than the model's tool point
+    "lift_clear_m": 0.02,         # the hanging bag this far above the rim while carried
+    "hold_s": 2.0,                # still, once lifted (the swinging dies down)
+    "settle_s": 1.0,              # still, over the cup, before lowering
+    "into_m": 0.02,               # lower until the bag's bottom is this far inside the rim
+    "jaw_rim_clear_m": 0.02,      # the jaw tips never lower than the rim + this while over the cup
+    "out_past_rim_m": 0.015,      # then the tab this far outside the cup wall
+    "lower_outside_m": 0.03,      # and down this much before opening (the tab rests outside)
+    "release_open_frac": 0.4,
+    "bag_radius_m": 0.02,         # the hanging bag, seen from above (a 5 x 6 cm bag hangs ~4 cm wide)
+    "bag_margin_m": 0.003,
+    "cup_margin_m": 0.008,        # the arm's meshes keep out of the cup's cylinder + this
+    "max_tilt_deg": 60,           # jaws over the cup (a hanging bag does not roll off tilted jaws)
+    "step_m": 0.02,               # posture steps of the straight lift / carry / lowering
+    "tol_m": 0.006,               # posture table match: reach and height within this
+    "speed_fraction": 0.15,       # lift and carry (a swinging bag: slow)
+    "lower_speed_fraction": 0.10,
+}
+
+
+def tcfg(cfg: dict) -> dict:
+    return {**DEFAULTS, **(cfg.get("teabag") or {})}
+
+
+@dataclass
+class Tab:
+    xy: np.ndarray            # (2,) BASE, m
+    z: float
+    yaw: float                # long axis about +Z (rad, mod pi)
+    length: float             # m
+    width: float              # m (the narrow side: the jaws close across it)
+    n_px: int = 0
+    source: str = ""
+
+    def describe(self) -> str:
+        return (f"tab at ({self.xy[0] * 100:.1f}, {self.xy[1] * 100:.1f}) cm, {self.length * 100:.1f} x "
+                f"{self.width * 100:.1f} cm, long axis {math.degrees(self.yaw):.0f} deg ({self.n_px} px, {self.source})")
+
+
+@dataclass
+class Cup:
+    centroid: np.ndarray      # (3,)
+    top_z: float
+    radius: float
+    label: str = "cup"
+    size: tuple = ()
+    yaw: float = 0.0
+
+    def __post_init__(self):
+        self.size = (2 * self.radius, 2 * self.radius, self.top_z)
+
+
+@dataclass
+class Step:
+    name: str
+    kind: str                 # move | gripper | grip | pause | release | look
+    qs: list = field(default_factory=list)   # move: joint targets (7,) in order (one blended motion)
+    value: float = 0.0        # gripper: opening; pause: seconds
+    fraction: float | None = None
+
+
+# -- tab localisation -----------------------------------------------------------------------------------------------
+
+def _rays_to_plane(u, v, K, T_bc, z: float, cam: str = "L", baseline_m: float = 0.0):
+    """Pixels (u, v) of the rectified left (or right) image -> points on the plane z (BASE), (N, 3); rows that do
+    not meet it in front of the camera are NaN."""
+    R = T_bc[:3, :3]
+    o = T_bc[:3, 3] + (R @ np.array([baseline_m, 0.0, 0.0]) if cam == "R" else 0.0)
+    pix = np.vstack([np.asarray(u, float), np.asarray(v, float), np.ones(len(u))])
+    rays = R @ (np.linalg.inv(K) @ pix)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (z - o[2]) / rays[2]
+    P = (o[:, None] + t * rays).T
+    P[~(t > 0)] = np.nan
+    return P
+
+
+def tab_from_mask(mask: np.ndarray, K: np.ndarray, T_bc: np.ndarray, *, z: float = 0.002, cam: str = "L",
+                  baseline_m: float = 0.0, min_px: int = 30, source: str = "mask") -> Tab | None:
+    """The tab from its pixel mask: every pixel through its ray onto the table plane at z (the tab is flat and too
+    thin for the depth map), then the footprint's centre and principal axes in metres (2-98 % extents)."""
+    v, u = np.nonzero(mask)
+    if len(u) < min_px:
+        return None
+    P = _rays_to_plane(u, v, K, T_bc, z, cam, baseline_m)  # OpenCV: pixel (u, v)'s centre is at (u, v)
+    xy = P[np.isfinite(P[:, 0]), :2]
+    if len(xy) < min_px:
+        return None
+    c = xy.mean(axis=0)
+    w, V = np.linalg.eigh(np.cov((xy - c).T))
+    major, minor = V[:, 1], V[:, 0]
+    a, b = (xy - c) @ major, (xy - c) @ minor
+    length = float(np.percentile(a, 98) - np.percentile(a, 2))
+    width = float(np.percentile(b, 98) - np.percentile(b, 2))
+    c = c + major * (np.percentile(a, 98) + np.percentile(a, 2)) / 2 + minor * (np.percentile(b, 98) + np.percentile(b, 2)) / 2
+    yaw = math.atan2(major[1], major[0])
+    yaw = (yaw + math.pi / 2) % math.pi - math.pi / 2  # mod pi, in [-90, 90) deg
+    return Tab(np.asarray(c, float), z, yaw, length, width, int(len(xy)), source)
+
+
+def _has(text: str, words) -> bool:
+    t = (text or "").lower()
+    return any(w in t for w in words)
+
+
+def tab_mask(img_bgr: np.ndarray, boxes_tab: list, boxes_bag: list, t: dict) -> tuple[np.ndarray, str]:
+    """Green pixels in the tab detections' boxes (+10 px), else around the tea bag's boxes (+tab_search_px); the
+    largest blob. A tab box without green pixels (another colour, or too dark) is used as the mask itself."""
+    import cv2
+
+    from robot_pick.perception.detect.colour import colour_mask
+
+    H, W = img_bgr.shape[:2]
+    region = np.zeros((H, W), np.uint8)
+
+    def add(boxes, pad):
+        for x0, y0, x1, y1 in boxes:
+            region[max(0, int(y0 - pad)):min(H, int(y1 + pad) + 1), max(0, int(x0 - pad)):min(W, int(x1 + pad) + 1)] = 1
+
+    add(boxes_tab, 10)
+    src = "tab box"
+    if not region.any():
+        add(boxes_bag, t["tab_search_px"])
+        src = "around the bag"
+    if not region.any():
+        return region, "nothing to search"
+    m = colour_mask(img_bgr, t["tab_colour"]) & (region * 255)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8))
+    if n > 1:
+        k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        if stats[k, cv2.CC_STAT_AREA] >= t["tab_min_px"]:
+            return (lab == k).astype(np.uint8), f"{t['tab_colour']} pixels, {src}"
+    if boxes_tab:  # no colour: the detector's best tab box itself
+        out = np.zeros((H, W), np.uint8)
+        x0, y0, x1, y1 = boxes_tab[0]
+        out[int(y0):int(y1) + 1, int(x0):int(x1) + 1] = 1
+        return out, "tab box (no colour)"
+    return np.zeros((H, W), np.uint8), f"no {t['tab_colour']} pixels {src}"
+
+
+def find_tab(cfg: dict, r: dict, baseline_m: float = 0.0):
+    """(Tab or None, bag footprint corners (4, 2) or None, note) from one observation (Scene.observe's dict)."""
+    t = tcfg(cfg)
+    dets = [(cam, d) for cam, d, _ in r.get("detections", []) if cam == "L"]
+    text = lambda d: f"{d.phrase or ''} {d.label}"  # noqa: E731
+    tabs = sorted([d for _, d in dets if _has(text(d), t["tab_words"])], key=lambda d: -d.score)
+    bags = sorted([d for _, d in dets if _has(text(d), t["bag_words"]) and not _has(text(d), t["tab_words"])],
+                  key=lambda d: -d.score)
+    mask, how = tab_mask(r["image"], [d.box for d in tabs], [d.box for d in bags], t)
+    tab = tab_from_mask(mask, r["K"], r["T_base_cam"], z=t["tab_z_m"], min_px=t["tab_min_px"], source=how)
+    bag = None
+    if bags:
+        x0, y0, x1, y1 = bags[0].box
+        P = _rays_to_plane([x0, x1, x1, x0], [y0, y0, y1, y1], r["K"], r["T_base_cam"], 0.003)
+        bag = P[:, :2] if np.all(np.isfinite(P)) else None
+    return tab, bag, how
+
+
+def hang_from(t: dict, tab: Tab, bag_corners) -> tuple[float, str]:
+    """How far the bag hangs below the tab: the larger of teabag.hang_m and the farthest bag corner from the tab on
+    the table (string + bag, if the string lies stretched), at most teabag.max_hang_m."""
+    h = float(t["hang_m"])
+    if bag_corners is None:
+        return h, f"{h * 100:.1f} cm (config)"
+    far = float(np.max(np.linalg.norm(np.asarray(bag_corners) - tab.xy, axis=1)))
+    if far > t["max_hang_m"]:
+        return float(t["max_hang_m"]), (f"{t['max_hang_m'] * 100:.1f} cm (the bag lies {far * 100:.1f} cm from the tab: "
+                                         "capped; it may still touch the rim)")
+    return max(h, far), f"{max(h, far) * 100:.1f} cm ({'detection' if far > h else 'config'})"
+
+
+# -- the grip -------------------------------------------------------------------------------------------------------
+
+def grip_tab(safe, cfg: dict) -> dict:
+    """Close on the tab to the closed floor at the grip cap, then at once the same goal at the hold cap (no prompt:
+    it only lowers the force), whatever the first close returned. Returns {ok, status, gap_mm, holding, caps}."""
+    t, g = tcfg(cfg), cfg["grasp"]
+    want = float(t["grip_load_pct"])
+    grip = min(want, float(t["api_max_load_pct"]))
+    hold = min(float(t["hold_load_pct"]), grip)
+    if grip < want:
+        print(f"  NOTE: grip cap {want:.0f} % asked, the arm API accepts at most {t['api_max_load_pct']:.0f} %: "
+              f"closing at {grip:.0f} % (raise elrobot-ik GripperRequest.max_load_pct le=50 and restart it for more)")
+    goal = float(t["close_frac"])
+    first: dict = {"ok": False, "status": "not sent"}
+    try:
+        first = safe.gripper(goal, max_load_pct=grip)
+    finally:
+        auto = getattr(safe, "auto", False)
+        safe.auto = True  # the hold re-command must follow at once: no 'go' prompt in between
+        try:
+            second = safe.gripper(goal, max_load_pct=hold)
+        finally:
+            safe.auto = auto
+    gap = safe.arm.state().gripper * g["max_open_mm"]
+    holding = gap >= t["holding_min_mm"]
+    print(f"  tab grip: closed at {grip:.0f} % ({first.get('status')}), holding at {hold:.0f} % ({second.get('status')}); "
+          f"jaws read {gap:.1f} mm -> {'holding (gap check only: closed-empty reads 3-4.4 mm)' if holding else 'EMPTY'}")
+    ok = bool(first.get("ok") and second.get("ok"))
+    return {"ok": ok, "status": second.get("status") if first.get("ok") else first.get("status"), "gap_mm": gap,
+            "holding": holding, "caps": (grip, hold), "first": first, "second": second}
+
+
+# -- planning in the twin -------------------------------------------------------------------------------------------
+
+def cup_keepout(cup, margin: float) -> tuple:
+    """The cup as a solid cylinder for scene._hits (kind 'wall' with r_in = 0)."""
+    return ("wall", float(cup.centroid[0]), float(cup.centroid[1]), 0.0, cup.radius + margin, cup.top_z + margin, "cup")
+
+
+def _boxes(cfg: dict, others) -> list:
+    m = cfg.get("into", {}).get("keepout_margin_m", 0.008)
+    out = []
+    for o in others or []:
+        out.append(("box", float(o.centroid[0]), float(o.centroid[1]), float(getattr(o, "yaw", 0.0) or 0.0),
+                    o.size[0] / 2 + m, o.size[1] / 2 + m, o.top_z + m, o.label))
+    return out
+
+
+def bag_problem(p_tab: np.ndarray, hang: float, cup, others_boxes: list, t: dict, *, table: bool = True) -> str:
+    """The hanging bag (a vertical segment hang under the tab, bag_radius thick) at one tool point: '' if clear."""
+    zb = float(p_tab[2]) - hang - t["sag_m"]
+    br, m = t["bag_radius_m"], t["bag_margin_m"]
+    if table and zb < 0.0:
+        return f"the bag would drag on the table (bottom {zb * 100:.1f} cm)"
+    if cup is not None and zb < cup.top_z + m:
+        d = math.hypot(p_tab[0] - cup.centroid[0], p_tab[1] - cup.centroid[1])
+        if cup.radius - br - m < d < cup.radius + br + m:
+            return f"the bag would hit the cup rim (bottom {zb * 100:.1f} cm, {d * 100:.1f} cm from its centre)"
+    for k in others_boxes:
+        _, cx, cy, yaw, hl, hw, top, name = k
+        dx, dy = p_tab[0] - cx, p_tab[1] - cy
+        a, b = math.cos(yaw) * dx + math.sin(yaw) * dy, -math.sin(yaw) * dx + math.cos(yaw) * dy
+        if abs(a) < hl + br and abs(b) < hw + br and zb < top:
+            return f"the bag would hit the {name}"
+    return ""
+
+
+class Planner:
+    """Moves checked one after another in the twin (sim = a SafeArm over SimArm or the offline twin)."""
+
+    def __init__(self, cfg: dict, sim, cup, others=(), hang: float | None = None):
+        from robot_pick.app import scene
+
+        self.cfg, self.t, self.sim, self.cup = cfg, tcfg(cfg), sim, cup
+        self.hang = float(self.t["hang_m"] if hang is None else hang)
+        self.boxes = _boxes(cfg, others)
+        self.keep = self.boxes + ([cup_keepout(cup, self.t["cup_margin_m"])] if cup is not None else [])
+        self.table = scene._posture_table(sim)
+        self.scene = scene
+
+    # one checked move
+    def check_move(self, q7, label: str, *, bag: str = "off") -> str:
+        """Move the twin to q7; '' if SafeArm passes it and no path sample hits a keep-out (bag: 'off' = not
+        hanging yet / anymore, 'hang' = hanging under the tab, 'hang_low' = hanging, may be below the table check)."""
+        sc = self.scene
+        q0 = self.sim.arm.q.copy()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = self.sim.move_to_joints(np.asarray(q7, float)[:7], label=label)
+        if not r.get("ok"):
+            return f"{label}: {'; '.join(r.get('problems', [])) or r.get('status')}"
+        qs = sc._path(q0, self.sim.arm.q.copy())
+        if hit := sc._hits(self.sim, qs, self.keep):
+            return f"{label}: {hit}"
+        if bag != "off":
+            for q in qs:
+                p = self.sim.model.tcp(q)[:3, 3]
+                if why := bag_problem(p, self.hang, self.cup, self.boxes, self.t, table=bag == "hang"):
+                    return f"{label}: {why}"
+        return ""
+
+    def check_pose(self, T, label: str) -> tuple:
+        """IK move to a tool pose in the twin: (q7 reached, '') or (None, problem)."""
+        sc = self.scene
+        q0 = self.sim.arm.q.copy()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = self.sim.move_to(T, label=label)
+        if not r.get("ok"):
+            return None, f"{label}: {'; '.join(r.get('problems', [])) or r.get('status')}"
+        if hit := sc._hits(self.sim, sc._path(q0, self.sim.arm.q.copy()), self.keep):
+            return None, f"{label}: {hit}"
+        return self.sim.arm.q[:7].copy(), ""
+
+    # posture table
+    def postures(self, x: float, y: float, z: float, q_prev, *, max_tilt: float | None = None, below: bool = False) -> list:
+        """Upright postures with the tool point at (x, y, z) within tol_m (below: z - tol_m .. z), J7 kept, nearest to
+        q_prev first."""
+        tb, tol = self.table, self.t["tol_m"]
+        mt = self.t["max_tilt_deg"] if max_tilt is None else max_tilt
+        rr, b = math.hypot(x, y), math.atan2(y, x)
+        dz = tb["z"] - z
+        sel = (np.abs(tb["r"] - rr) <= tol) & (dz >= -tol) & (dz <= (0.0 if below else tol)) & (tb["tilt"] <= mt)
+        if not sel.any():
+            return []
+        Q = np.array(tb["q"][sel], float)
+        Q[:, 0] = b - tb["off"][sel]
+        Q[:, 6] = q_prev[6]
+        lim = self.sim.model.limits()[:7]
+        mrg = math.radians(5)
+        ok = np.all((Q >= lim[:, 0] + mrg) & (Q <= lim[:, 1] - mrg), axis=1)
+        Q = Q[ok]
+        d = np.abs(Q[:, :6] - np.asarray(q_prev)[:6]).max(axis=1)  # the biggest joint change
+        return [Q[i] for i in np.argsort(d)]
+
+    def line(self, pts: list, label: str, *, bag: str, tries: int = 6, last_below: bool = False) -> tuple:
+        """Through tool points in posture-table steps, each the nearest posture that passes. (qs, '')/(None, why)."""
+        qs = []
+        for k, (x, y, z) in enumerate(pts):
+            q_prev = self.sim.arm.q.copy()
+            why = f"{label} {k + 1}/{len(pts)}: no upright posture reaches ({x * 100:.1f}, {y * 100:.1f}, {z * 100:.1f}) cm"
+            for q in self.postures(x, y, z, q_prev, below=last_below and k == len(pts) - 1)[:tries]:
+                self.sim.arm.q = q_prev.copy()
+                bad = self.check_move(q, f"{label} {k + 1}/{len(pts)}", bag=bag)
+                if not bad:
+                    qs.append(self.sim.arm.q[:7].copy())
+                    why = ""
+                    break
+                why = bad
+            if why:
+                self.sim.arm.q = q_prev
+                return None, why
+        return qs, ""
+
+    def max_height_over(self, x: float, y: float) -> float:
+        tb, tol = self.table, self.t["tol_m"]
+        sel = (np.abs(tb["r"] - math.hypot(x, y)) <= tol) & (tb["tilt"] <= self.t["max_tilt_deg"])
+        return float(tb["z"][sel].max()) if sel.any() else 0.0
+
+
+def _steps_between(p0, p1, step: float) -> list:
+    n = max(1, int(math.ceil(np.linalg.norm(np.asarray(p1) - np.asarray(p0)) / step)))
+    return [tuple(np.asarray(p0) + (np.asarray(p1) - np.asarray(p0)) * k / n) for k in range(1, n + 1)]
+
+
+def plan_grasp_tab(pl: Planner, tab: Tab) -> dict:
+    """Above -> hover -> tips at tip_z, jaws across the narrow side; gripper-down first, then tilted outward (the
+    tilt's lowest jaw point kept at tip_z: a flat tab needs the tips at the table)."""
+    from robot_pick.app import scene
+    from robot_pick.planning.grasp import nearest_equivalent
+
+    t, cfg = pl.t, pl.cfg
+    x, y = float(tab.xy[0]), float(tab.xy[1])
+    mid = scene._yaw(cfg)
+    yaw0 = nearest_equivalent(tab.yaw + math.pi / 2, mid)  # the jaws close across the narrow side
+    yaws = [yaw0, yaw0 + math.pi, yaw0 - math.pi]
+    q_start = pl.sim.arm.q.copy()
+    tried = []
+    saved = (scene.PICK_CONTEXT.get("tilt", 0.0), scene.PICK_CONTEXT.get("tilt_dz", 0.0))
+    try:
+        for tilt in t["tilts_deg"]:
+            scene.PICK_CONTEXT["tilt"] = float(tilt)
+            for yw in yaws:
+                dz = 0.0
+                if tilt:
+                    pl.sim.arm.q = q_start.copy()
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        r = pl.sim.move_to(scene._pose(x, y, t["tip_z_m"], yw), label="tilted grasp")
+                    if not r.get("ok") and "outside" not in str(r.get("problems", "")):
+                        tried.append(f"tilt {tilt}, jaws {math.degrees(yw):.0f}: unreachable")
+                        continue
+                    tc = pl.sim.tool_clearance
+                    if tc is not None:
+                        h = tc.heights(np.asarray(pl.sim.arm.q, float))
+                        low = min((v for k, v in h.items() if "Jaw" in k), default=t["tip_z_m"])
+                        dz = max(0.0, t["tip_z_m"] - low)
+                for z_t in t["travel_z_m"]:
+                    pl.sim.arm.q = q_start.copy()
+                    out, bad = [], ""
+                    for label, z in (("above the tab", z_t + dz), ("hover", t["hover_z_m"] + dz), ("down to the tab", t["tip_z_m"] + dz)):
+                        q, bad = pl.check_pose(scene._pose(x, y, z, yw), label)
+                        if q is None:
+                            break
+                        out.append((label, q))
+                    if not bad:
+                        return {"ok": True, "moves": out, "tilt": float(tilt), "dz": dz, "yaw": yw, "travel": z_t}
+                    tried.append(f"tilt {tilt}, jaws {math.degrees(yw):.0f}, travel {z_t * 100:.1f}: {bad}")
+    finally:
+        scene.PICK_CONTEXT["tilt"], scene.PICK_CONTEXT["tilt_dz"] = saved
+    pl.sim.arm.q = q_start
+    return {"ok": False, "problem": "no checked way down to the tab: " + " | ".join(tried[-6:])}
+
+
+def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
+    """From the grip (twin at the grasp joints): straight up, carry over the cup, lower centred, swing out past the
+    rim, lower, (open), up, look. Returns {ok, steps: [(name, kind, qs)], info} or {ok: False, problem}."""
+    from robot_pick.app import scene
+
+    t, cup, hang = pl.t, pl.cup, pl.hang
+    x, y = float(tab_xy[0]), float(tab_xy[1])
+    cx, cy = float(cup.centroid[0]), float(cup.centroid[1])
+    z_carry = cup.top_z + t["lift_clear_m"] + hang + t["sag_m"]
+    z_in = max(cup.top_z - t["into_m"] + hang, cup.top_z + t["jaw_rim_clear_m"] + t["sag_m"])
+    top_cup = pl.max_height_over(cx, cy)
+    info = {"z_carry": z_carry, "z_in": z_in, "hang": hang,
+            "max_hang": top_cup - cup.top_z - t["lift_clear_m"] - t["sag_m"]}
+    if top_cup < z_carry:
+        return {"ok": False, "info": info, "problem": (
+            f"the tab must be {z_carry * 100:.1f} cm up to carry a bag hanging {hang * 100:.1f} cm over the "
+            f"{cup.top_z * 100:.1f} cm rim; over the cup the arm reaches {top_cup * 100:.1f} cm (tilt <= "
+            f"{t['max_tilt_deg']:.0f} deg): at most {info['max_hang'] * 100:.1f} cm of hang")}
+    steps = []
+    # 1. straight up at the tab (the bag leaves the table on the way: no bag check until it hangs free)
+    z_free = hang + t["sag_m"] + 0.005
+    ups = [(x, y, z) for z in np.arange(z_grip + t["step_m"], z_carry, t["step_m"])] + [(x, y, z_carry)]
+    k = next((i for i, p in enumerate(ups) if p[2] >= z_free), len(ups) - 1)
+    lo, hi = ups[:k + 1], ups[k + 1:]  # the bag is checked from the first waypoint where it hangs free
+    qs, why = pl.line(lo, "straight up", bag="off")
+    if qs is None:
+        return {"ok": False, "info": info, "problem": why}
+    qs2, why = pl.line(hi, "straight up", bag="hang")
+    if qs2 is None:
+        return {"ok": False, "info": info, "problem": why}
+    steps.append(("straight up", "move", qs + qs2, t["speed_fraction"]))
+    steps.append((f"hold {t['hold_s']:.0f} s (the bag stops swinging)", "pause", t["hold_s"], None))
+    # 2. carry over the cup centre at the carry height
+    qs, why = pl.line(_steps_between((x, y, z_carry), (cx, cy, z_carry), 2 * t["step_m"]), "over the cup", bag="hang")
+    if qs is None:
+        return {"ok": False, "info": info, "problem": why}
+    steps.append(("over the cup", "move", qs, t["speed_fraction"]))
+    steps.append((f"settle {t['settle_s']:.1f} s", "pause", t["settle_s"], None))
+    # 3. lower centred: the bag goes in, the jaws stay above the rim
+    qs, why = pl.line(_steps_between((cx, cy, z_carry), (cx, cy, z_in), t["step_m"]), "lower it in", bag="hang_low",
+                     last_below=True)  # at least into_m in
+    if qs is None:
+        return {"ok": False, "info": info, "problem": why}
+    steps.append(("lower the bag in", "move", qs, t["lower_speed_fraction"]))
+    q_in = pl.sim.arm.q.copy()
+    # 4. J1 swing: the tab out past the rim (the string drapes over it); then down a little, open, up, look
+    rr = math.hypot(*(pl.sim.model.tcp(q_in)[:2, 3]))
+    d = cup.radius + t["out_past_rim_m"]
+    delta = 2 * math.asin(min(1.0, d / (2 * max(rr, 1e-6))))
+    tried = []
+    for sgn in (1.0, -1.0):
+        pl.sim.arm.q = q_in.copy()
+        q_out = q_in[:7].copy()
+        q_out[0] += sgn * delta
+        bad = pl.check_move(q_out, "tab out past the rim")
+        if bad:
+            tried.append(bad)
+            continue
+        p = pl.sim.model.tcp(pl.sim.arm.q)[:3, 3]
+        down_pts = _steps_between(p, (p[0], p[1], p[2] - t["lower_outside_m"]), t["step_m"])
+        q_mid = pl.sim.arm.q.copy()
+        qs_dn, bad = pl.line(down_pts, "down outside", bag="off")  # the bag is in the cup, the string over the rim
+        if qs_dn is None:
+            tried.append(bad)
+            pl.sim.arm.q = q_mid
+            continue
+        q_low = pl.sim.arm.q.copy()
+        bad = pl.check_move(q_in[:7], "up, away from the tab")
+        if bad:
+            tried.append(bad)
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = scene.go_view(pl.cfg, pl.sim)
+        if not r.get("ok"):
+            tried.append(f"back to look: {'; '.join(r.get('problems', [])) or r.get('status')}")
+            continue
+        steps += [("tab out past the rim", "move", [q_out], t["lower_speed_fraction"]),
+                  ("down outside", "move", qs_dn, t["lower_speed_fraction"]),
+                  ("let go of the tab", "release", t["release_open_frac"], None),
+                  ("up, away", "move", [q_in[:7].copy()], t["speed_fraction"]),
+                  ("back to look", "look", None, None)]
+        tip = pl.sim.model.tcp(q_low)[:3, 3]
+        info.update(out_side="+" if sgn > 0 else "-", swing_deg=math.degrees(sgn * delta),
+                    release_at=tuple(float(v) for v in tip),
+                    release_from_centre=float(math.hypot(tip[0] - cx, tip[1] - cy)))
+        return {"ok": True, "steps": steps, "info": info}
+    return {"ok": False, "info": info, "problem": " | ".join(tried)}
+
+
+def plan_teabag(cfg: dict, sim, q_start, tab: Tab, cup, hang: float, others=()) -> dict:
+    """The whole run in the twin from q_start (8 joints): open, above, hover, down to the tab, grip, straight up,
+    hold, over the cup, lower, out past the rim, down, open, up, look. {ok, steps, info} or {ok: False, problem}."""
+    t = tcfg(cfg)
+    pl = Planner(cfg, sim, cup, others, hang)
+    sim.arm.q = np.asarray(q_start, float).copy()
+    g = cfg["grasp"]
+    open_frac = min(1.0, max(t["open_mm"], tab.width * 1000 + t["open_margin_mm"]) / g["max_open_mm"])
+    sim.gripper(open_frac)
+    gr = plan_grasp_tab(pl, tab)
+    if not gr["ok"]:
+        return {"ok": False, "problem": gr["problem"], "info": {}}
+    steps = [(gr["moves"][0][0], "move", [gr["moves"][0][1]], None),
+             (f"open the jaws to {open_frac * g['max_open_mm']:.0f} mm", "gripper", open_frac, None),
+             ("hover, down to the tab", "move", [q for _, q in gr["moves"][1:]], t["lower_speed_fraction"]),
+             ("grip the tab", "grip", None, None)]
+    sim.gripper(t["close_frac"])
+    z_grip = float(sim.model.tcp(sim.arm.q)[2, 3])
+    pp = plan_place(pl, tab.xy, z_grip)
+    info = {**pp.get("info", {}), "tilt": gr["tilt"], "dz": gr["dz"], "yaw": gr["yaw"], "open_frac": open_frac}
+    if not pp["ok"]:
+        return {"ok": False, "problem": pp["problem"], "info": info}
+    return {"ok": True, "steps": steps + pp["steps"], "info": info}
+
+
+def describe_plan(p: dict) -> str:
+    i = p.get("info", {})
+    lines = []
+    if "z_carry" in i:
+        lines.append(f"  bag hangs {i['hang'] * 100:.1f} cm; carried with the tab at {i['z_carry'] * 100:.1f} cm (model), "
+                     f"lowered to {i['z_in'] * 100:.1f} cm; this cup position allows up to {i['max_hang'] * 100:.1f} cm of hang")
+    if "tilt" in i:
+        how = "gripper-down" if not i["tilt"] else f"tilted {i['tilt']:.0f} deg outward (raised {i['dz'] * 1000:.0f} mm)"
+        lines.append(f"  grasp: {how}, jaws {math.degrees(i['yaw']):.0f} deg, open {i['open_frac'] * 50:.0f} mm")
+    if "release_at" in i:
+        x, y, z = i["release_at"]
+        lines.append(f"  release: J1 swing {i['swing_deg']:+.0f} deg, tab let go at ({x * 100:.1f}, {y * 100:.1f}, "
+                     f"{z * 100:.1f}) cm, {i['release_from_centre'] * 100:.1f} cm from the cup centre")
+    for s in p.get("steps", []):
+        name, kind = s[0], s[1]
+        lines.append(f"    - {name}" + (f" ({len(s[2])} waypoints)" if kind == "move" else ""))
+    if not p.get("ok"):
+        lines.append(f"  NOT POSSIBLE: {p.get('problem')}")
+    return "\n".join(lines)
