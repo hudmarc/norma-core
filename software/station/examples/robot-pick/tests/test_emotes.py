@@ -155,7 +155,7 @@ def test_event_starts_one_detached_runner_and_drops_while_busy(monkeypatch, tmp_
     assert emotes.event(cfg, "missed") is False  # one at a time
     assert len(started) == 1
     cmd, kw = started[0]
-    assert cmd[:3] == [str(py), "-I", str(emotes.RUNNER)] and "--dry-run" not in cmd
+    assert cmd[:4] == [str(py), "-I", "-u", str(emotes.RUNNER)] and "--dry-run" not in cmd
     assert kw["start_new_session"] is True and kw["env"]["OMP_NUM_THREADS"] == "2"
     assert '"name": "nod+celebrate"' in cmd[cmd.index("--spec") + 1]
 

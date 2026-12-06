@@ -142,7 +142,7 @@ def command(cfg: dict, spec: dict, dry_run: bool = False) -> list[str]:
     py = _path(str(settings(cfg)["python"]))
     if not py.exists():
         raise FileNotFoundError(f"emotes.python {py} not found (the elrobot-ik API's venv: uv sync there)")
-    return [str(py), "-I", str(RUNNER), "--spec", json.dumps(spec)] + (["--dry-run"] if dry_run else [])
+    return [str(py), "-I", "-u", str(RUNNER), "--spec", json.dumps(spec)] + (["--dry-run"] if dry_run else [])
 
 
 def _env() -> dict:
