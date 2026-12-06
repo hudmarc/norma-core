@@ -182,3 +182,10 @@ Run the executor against it with `telemetry_logger.py --out <file>`. Then assert
 - Leader-to-follower mirroring writes goals outside the station command queue, so expect `readback` hits while
   mirroring is on.
 - The wrist camera and its cable are not in the URDF, so no clearance check covers them.
+- Frame rate. The lead's 60 s limp baseline (`logs/motion/20261206-030531.jsonl`) averages ~114 Hz, delivered in
+  bursts: median host gap 4.7 ms, p99 18 ms. The frame-count persistence rules (voltage 2 frames, failed reads 2
+  frames) therefore cover only ~10-20 ms instead of the 40 ms intended at 50 Hz.
+- Read glitches. The same log has isolated readings on m6-m8: m8 at 10.4 V for 3 consecutive frames, and 37-46 °C
+  spikes that last 1-3 frames on a 31 °C motor. They never hit two motors at once and never coincide with a
+  position change, which fits per-register read glitches (a hypothesis). Consider time-based persistence (ms) for
+  the voltage rule.
