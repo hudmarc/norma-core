@@ -173,6 +173,7 @@ grasp:                                # planning/grasp.py: top-down pick
   hold_squeeze_frac: 0.01             # then hold 0.5 mm inside the touch point. 2026-12-06: one close to 0.0 at the
                                       # 50 % torque limit crushed the strawberry (contact ~18 mm, squeezed to 3 mm)
   refine_skip: {min_score: 0.7, min_points: 2000, min_size_m: 0.03}   # big, confidently seen objects: skip the close look (~9 s)
+  refine_first_attempt: [strawberry]   # close look even on a first task attempt (unless the sighting is solid)
   refine: true                        # look again from straight above before descending
   max_refine_shift_m: 0.04            # a re-observation further than this from the first is another object
 

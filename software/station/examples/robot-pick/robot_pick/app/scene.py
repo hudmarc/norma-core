@@ -1465,7 +1465,10 @@ def cmd_task(cfg: dict, args) -> int:
             for item in todo:
                 tries[item] += 1
                 print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
-                cfg["grasp"]["refine"] = refine0 and tries[item] > 1  # first attempt: straight from the map
+                # first attempt straight from the map for small round fruit; objects whose centre and orientation matter
+                # (the strawberry: grabbed by its tip from a one-camera map estimate) always get the close look
+                must_look = any(n in item.lower() for n in (cfg["grasp"].get("refine_first_attempt") or []))
+                cfg["grasp"]["refine"] = refine0 and (tries[item] > 1 or must_look)
                 ns = _ap.Namespace(query=item, into=args.into, scan=False, real=args.real, rerun=args.rerun,
                                    backend=args.backend, safe=safe, scene=scene, first=world, no_view=True,
                                    container=container, container_src=container_src)
