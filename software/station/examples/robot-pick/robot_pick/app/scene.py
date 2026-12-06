@@ -837,9 +837,10 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
         tip = _SIM["safe"].model.tcp(np.r_[np.radians(look["joints_deg"]), 0.5])[:2, 3]
     c = PICK_CONTEXT.get("container")
     out = []
+    src = PICK_CONTEXT.get("container_src")
     for o in PICK_CONTEXT.get("others", []):
-        if o is target or (o is c and phase == "inside"):
-            continue
+        if o is target or o is src or (o is c and phase == "inside"):
+            continue  # (the container's raw measurement is replaced by `c`: known size, fitted centre)
         if tip is not None and o.top_z > 0.04 and np.linalg.norm(o.centroid[:2] - tip) < 0.045:
             continue  # the gripper's own jaws, seen from the look pose (they hang into the view)
         if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
@@ -850,7 +851,7 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
     if c is not None and phase == "inside":
         R = min(c.size[0], c.size[1]) / 2
         out.append(("wall", c.centroid[0], c.centroid[1], R - 0.008, R + m, c.top_z + m, "container rim"))
-    elif c is not None and c not in PICK_CONTEXT.get("others", []):
+    elif c is not None and not any(o is c for o in PICK_CONTEXT.get("others", [])):
         out.append(("box", c.centroid[0], c.centroid[1], float(getattr(c, "yaw", 0.0) or 0.0),
                     c.size[0] / 2 + m, c.size[1] / 2 + m, c.top_z + m, "container"))
     return out
@@ -1213,7 +1214,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
         container = None
-        PICK_CONTEXT.update(others=[], container=None)
+        PICK_CONTEXT.update(others=[], container=None, container_src=None)
         rc = None
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
@@ -1222,6 +1223,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 container = _container_from_2d(cfg, rc, args.into)
                 cid = "2d"
             known = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
+            PICK_CONTEXT["container_src"] = container
             if container is not None and known:  # its size is known: the cameras only say where it is
                 import copy
 
