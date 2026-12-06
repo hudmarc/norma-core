@@ -308,15 +308,14 @@ def frame(L, depth, K, T_bc, dets=None) -> None:
     d = np.where(np.isfinite(depth) & (depth > 0) & (depth < 0.6), depth, 0).astype(np.float32)
     rr.log("world/camera/image/depth", rr.DepthImage(d, meter=1.0))
     rr.log("views/depth", rr.Image(cv2.cvtColor(depth_colour(depth), cv2.COLOR_BGR2RGB)))
-    if dets is not None:
-        left = [d_ for c, d_ in dets if c == "L"]
-        if left:
-            lab = [d_.phrase or d_.label for d_ in left]
-            rr.log("world/camera/image/detections", rr.Boxes2D(
-                array=[list(d_.box) for d_ in left], array_format=rr.Box2DFormat.XYXY,
-                colors=[colour_of(x) for x in lab], labels=[f"{x} {d_.score:.2f}" for x, d_ in zip(lab, left)]))
-        else:
-            rr.log("world/camera/image/detections", rr.Clear(recursive=False))
+    left = [d_ for c, d_ in (dets or []) if c == "L"]
+    if left:
+        lab = [d_.phrase or d_.label for d_ in left]
+        rr.log("world/camera/image/detections", rr.Boxes2D(
+            array=[list(d_.box) for d_ in left], array_format=rr.Box2DFormat.XYXY,
+            colors=[colour_of(x) for x in lab], labels=[f"{x} {d_.score:.2f}" for x, d_ in zip(lab, left)]))
+    else:  # no detections for this frame (the rim look): no stale boxes over it
+        rr.log("world/camera/image/detections", rr.Clear(recursive=False))
 
 
 @_guard
@@ -394,14 +393,20 @@ def grasp(plan, o=None, max_open_mm: float | None = None) -> None:
 
     m = (max_open_mm or S["max_open_mm"]) / 1000
     half = max(plan.open_frac * m, plan.width_m) / 2
-    d = np.array([math.cos(plan.yaw), math.sin(plan.yaw), 0.0])
     p = np.array([plan.x, plan.y, plan.z_grasp])
-    up = np.array([0.0, 0.0, 0.035])
+    try:  # the pick's own tool pose (tilted outward when out of gripper-down reach): x = closing, +y = approach
+        from robot_pick.app.scene import _pose
+
+        T = _pose(plan.x, plan.y, plan.z_grasp, plan.yaw)
+        d, u = T[:3, 0], -T[:3, 1]
+    except Exception:
+        d, u = np.array([math.cos(plan.yaw), math.sin(plan.yaw), 0.0]), np.array([0.0, 0.0, 1.0])
+    up = u * 0.035
     a, b = p + d * half, p - d * half
     rr.log("world/plan/grasp", rr.LineStrips3D([[a + up, a], [b + up, b], [a + up, b + up]],
                                                colors=[[255, 230, 40]] * 3, radii=0.0022))
-    rr.log("world/plan/grasp/approach", rr.Arrows3D(origins=[[plan.x, plan.y, plan.z_hover + 0.03]],
-                                                    vectors=[[0, 0, plan.z_grasp - plan.z_hover - 0.03]],
+    reach = plan.z_hover - plan.z_grasp + 0.03
+    rr.log("world/plan/grasp/approach", rr.Arrows3D(origins=[p + u * reach], vectors=[-u * reach],
                                                     colors=[[255, 230, 40, 160]], radii=0.0012,
                                                     labels=[f"grasp: {plan.width_m * 100:.1f} cm across"]))
     if o is not None:
@@ -526,7 +531,7 @@ def start_live(arm, cfg: dict, hz: float | None = None) -> None:
     """One daemon thread (per process) that follows the arm at <= 10 Hz: the twin meshes, the jaw gap, the force
     cap line and (every 5th tick, if the telemetry log is there) the servo load. Read-only: GET /arms."""
     global _live
-    if not _on:
+    if not _on or os.environ.get("ROBOT_PICK_RERUN_LIVE", "1") == "0":  # =0: no live thread (run `arm-twin` instead)
         return
     try:
         with _lock:
