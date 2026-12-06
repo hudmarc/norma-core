@@ -665,9 +665,15 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
     jaws are inside it). The target itself is never a keep-out; the other objects are, with a margin."""
     m = cfg.get("into", {}).get("keepout_margin_m", 0.008)
     out = []
+    look = cfg["poses"].get("look")
+    tip = None
+    if isinstance(look, dict) and "safe" in _SIM:
+        tip = _SIM["safe"].model.tcp(np.r_[np.radians(look["joints_deg"]), 0.5])[:2, 3]
     for o in PICK_CONTEXT.get("others", []):
         if o is target or o is PICK_CONTEXT.get("container"):
             continue
+        if tip is not None and o.top_z > 0.04 and np.linalg.norm(o.centroid[:2] - tip) < 0.045:
+            continue  # the gripper's own jaws, seen from the look pose (they hang into the view)
         if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
                 cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.01):
             continue  # the target itself, seen again (the close look can move its estimate by up to 4 cm)
@@ -772,6 +778,15 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
     r1 = scene.observe(prompts)
     print_observation(r1)
     oid, o1 = _pick(r1, query)
+    if o1 is None and any(n in query.lower() for n in _MAX_SIZE):  # a small fruit: look again from lower down
+        from robot_pick.arm.driver import down as _down
+
+        vx, vy, vz, vyaw = cfg["poses"]["view"]
+        m = safe.move_to(_down(vx, vy, vz, vyaw), label="closer look for a small object")
+        if m.get("ok"):
+            r1 = scene.observe(prompts)
+            print_observation(r1)
+            oid, o1 = _pick(r1, query)
     if o1 is None:
         return {"ok": False, "reason": f"no {query!r} located (see the live view)"}
     print(f"first sighting #{oid}: {o1.describe()}")
