@@ -19,7 +19,12 @@ What is checked (`path_clearance`), at every sample of a path densified to <= 1 
     full margin. The segment is verified, not trusted: tool axis within `axis_tol_rad` of straight
     down, tool point within `vertical_tol_m` of the low end in xy, z monotone.
   - self-collision with model.collisions() pairs (contact), excluding pairs already touching at the
-    first sample (as service._check_path does).
+    first sample (as service._check_path does). That makes a path and its reverse differ: a descent
+    from a pose with the wrist at its contact angle (Joint_05/06 from q6 = 99.7 deg) passes, the lift
+    back up to it does not. Validate the lift-out (low_ok_until) BEFORE starting a descent.
+  - a body that starts below its required clearance is NOT exempted (unlike SafeArm's "already low,
+    not getting lower"): a sideways move at grasp height would pass that rule. Leave a low pose by the
+    verified vertical lift (low_ok_until); anything else is refused and needs an operator.
 
 Inter-sample error: at <= 1 deg steps the lowest point between two samples is at most ~r*dq^2/8 below
 the lower sample (second order, < 0.1 mm for this 0.5 m arm); tests compare against 0.25 deg sampling.

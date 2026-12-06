@@ -150,3 +150,20 @@ def test_jaw_01_below_the_table_is_reported(model):
         if found:
             break
     assert found is not None, "no pose with only jaw 01 under the table was reported"
+
+
+@pytest.mark.parametrize("pair, joint, onset_deg", [
+    (("Joint_05_v1_1", "Joint_06_v1_1"), 5, 99.72),  # limit 101.08
+    (("Joint_01_1", "base_link"), 0, 88.66),  # limit 88.86
+    (("Joint_02_1", "Joint_03_v1_1"), 2, 98.84),  # limit 100.90
+])
+def test_restored_single_joint_contacts_only_start_near_the_joint_limit(model, pair, joint, onset_deg):
+    """Three of the restored pairs touch when one joint nears its limit; beyond robot-pick's 5 deg margin."""
+    def touching(a):
+        q = [0.0] * 8
+        q[joint] = math.radians(a)
+        return any(frozenset(p) == frozenset(pair) for p in model.collisions(q).self_pairs)
+
+    assert touching(onset_deg + 0.05)
+    assert not touching(onset_deg - 0.05)
+    assert math.degrees(model.joint_limits[joint].upper) - onset_deg < 5.0

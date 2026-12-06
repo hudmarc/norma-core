@@ -27,9 +27,23 @@ def down(x, y, z, yaw=-1.47):
 
 @pytest.fixture(scope="module")
 def q_view(model, solver):
-    r = solver.solve_pose(down(0.12, 0.0, 0.08), READY, accept=lambda q: not model.collisions(q).any, nearest=True)
+    """robot-pick's view pose, solved for joint-limit margin (the nearest one from READY has joint 6 at
+    98 deg, which SafeArm refuses: within 5 deg of its 101 deg limit)."""
+    r = solver.solve_pose(down(0.12, 0.0, 0.08), READY, accept=lambda q: not model.collisions(q).any)
     assert r.accepted
+    assert model.joint_limits[5].upper - r.angles[5] >= math.radians(5)
     return np.array(r.angles)
+
+
+def test_self_check_is_relative_to_the_start_so_validate_the_lift_before_the_descent(model, q_view):
+    """Joint_05/06 touch from q6 = 99.7 deg. Leaving that contact passes; entering it does not."""
+    touching = q_view.copy()
+    touching[5] = math.radians(100.5)
+    assert any(frozenset(p) == {"Joint_05_v1_1", "Joint_06_v1_1"} for p in model.collisions(list(touching)).self_pairs)
+    leave = swept.path_clearance(model, [touching, q_view])
+    enter = swept.path_clearance(model, [q_view, touching])
+    assert not leave.self_pairs
+    assert enter.self_pairs == [("Joint_05_v1_1", "Joint_06_v1_1")] or enter.self_pairs == [("Joint_06_v1_1", "Joint_05_v1_1")]
 
 
 # -- an oracle that does not use swept.py: its own STL reading, finer sampling, an unpruned placo model --
@@ -251,7 +265,11 @@ def test_standard_pick_flow_is_accepted(model, solver, q_view):
     """ready -> view -> above the object -> vertical descent -> lift -> home, as the executor would check it."""
     ok = lambda q: not model.collisions(q).any
     up = model.joint_limits[7].upper
-    assert swept.move_clearance(model, READY, q_view).ok
+    # ready -> view streamed as dense waypoints passes; sent as ONE goal, the equal-speed servos take
+    # another path and the open jaws pass 1.2 cm over the table.
+    assert swept.path_clearance(model, swept.densify(READY, q_view)).ok
+    single = swept.move_clearance(model, READY, q_view)
+    assert not single.ok and single.min_clearance_m < 0.02 and single.worst_link.startswith("Gripper_Jaw")
     q_above = solver.solve_pose(down(0.17, -0.04, 0.07), q_view, accept=ok, nearest=True).angles
     assert swept.move_clearance(model, q_view, q_above).ok
     descent = swept.straight_line(solver, down(0.17, -0.04, 0.07), down(0.17, -0.04, 0.012), q_above)
@@ -317,7 +335,7 @@ def _plan_and_verify(model, solver, q_view, oracle, targets, self_checks=3):
 def test_randomized_workspace_box_targets_every_accepted_plan_is_collision_free(model, solver, q_view, oracle):
     """200 targets in robot-pick's workspace box (x 0.05-0.30, y +-0.22, z 0.01-0.30), any jaw turn.
     Most of the box is out of reach with the gripper vertical (it reaches z <= ~0.10): 2026-12-06,
-    20 accepted, 174 unreachable, 6 refused (5 collide at the target, 1 self-contact on the descent)."""
+    20 accepted, 179 unreachable or colliding at the target, 1 refused by the swept check."""
     rng = np.random.default_rng(2026)
     targets = [(rng.uniform(0.05, 0.30), rng.uniform(-0.22, 0.22), rng.uniform(0.01, 0.30), rng.uniform(-math.pi, math.pi))
                for _ in range(200)]
