@@ -997,11 +997,18 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     """Move straight above the estimate o1 (view height, jaws at yaw) and observe again from there: closer,
     and in nearly the pose the grasp starts from. Returns {ok, first, close, shift_m, yaw, reason}."""
     from robot_pick.arm.driver import down
-    from robot_pick.planning.grasp import combine_looks
+    from robot_pick.planning.grasp import combine_looks, plan_grasp
 
     prompts = _prompts(cfg, [query])
     z_view = cfg["poses"]["view"][2]
-    m = safe.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), label="above it, to look again")
+    sk = cfg["grasp"].get("refine_skip") or {}
+    skip = bool(real and sk and o1.score >= sk.get("min_score", 1.1) and o1.n_points >= sk.get("min_points", 10**9)
+                and o1.cameras == "LR" and max(o1.size[0], o1.size[1]) >= sk.get("min_size_m", 1.0))
+    grip = None
+    if skip:  # no close look: open the jaws on the way (the self mask only matters for a look)
+        grip = plan_grasp(o1, yaw, cfg["grasp"]).open_frac
+    m = safe.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
+                     label="above it" + (", jaws opening on the way" if grip else ", to look again"))
     if not m.get("ok"):
         return {"ok": False, "first": o1, "reason": f"could not move above it: {m.get('status')}"}
     if not (real and cfg["grasp"].get("refine", True)):
@@ -1145,6 +1152,9 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             o = copy.copy(o)
             o.top_z = float(h)
             print(f"  {name}: depth read the top low; using the known height {h * 100:.1f} cm")
+    for name, z in (g.get("min_tip_z_by_object") or {}).items():  # small fruit: tips a little lower
+        if name in (query or "").lower():
+            g = {**g, "min_tip_z_m": float(z)}
     plan = plan_grasp(o, look_yaw, g)
     print(plan.describe())
     out = {"ok": False, "picked": False, "plan": plan, "closed_mm": None, "after_lift_mm": None,
@@ -1171,22 +1181,31 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             plan = dataclasses.replace(plan, yaw=yw)
             out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
             print(f"  plan: jaws turned {math.degrees(yw):.0f} deg: that one passes")
+    need_open = safe.arm.state().gripper < plan.open_frac - 0.03  # open at travel height, well above the fruit
     if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
-        r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
+        r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw),
+                         gripper=plan.open_frac if need_open else None, label="turn the jaws (and open them)")
         if not r.get("ok"):
             return {**out, "stopped_at": "turn the jaws", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
+        need_open = False
+    if need_open:
+        r = safe.gripper(plan.open_frac)
+        if not r.get("ok"):
+            return {**out, "stopped_at": "open", "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
+    last = cfg["grasp"].get("final_descent_m", 0.01)  # the last cm: a short, slow, straight move (jaws vertical)
     steps = [
-        ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), gripper=plan.open_frac,
-                                                          label="pre-grasp, above it, jaws opening on the way"))),
-        ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
-                                                             label="down to grasp height"))),
+        ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"))),
+        ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
+                                                             label=f"down to {last * 100:.0f} cm above grasp height"))),
+        ("last cm", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="the last cm, slowly"),
+                                  cfg["grasp"].get("final_descent_speed_fraction", 0.1))),
         ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
     ]
     for name, step in steps:
         r = step()
         if not r.get("ok"):
             print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
-            if name in ("hover", "descend", "close"):
+            if name in ("hover", "descend", "last cm", "close"):
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.15)

@@ -129,7 +129,11 @@ grasp:                                # planning/grasp.py: top-down pick
   min_hover_z_m: 0.045                # and never lower than this above the table (a low top estimate must
                                       # not bring the jaws down onto the object before the descent)
   depth_m: 0.015                      # close with the jaw tips this far below the top (at most half its height)
-  min_tip_z_m: 0.012                  # never close with the tips lower than this (table clearance is 1 cm)
+  min_tip_z_m: 0.015                  # never close with the tips lower than this (2026-12-06: 1.2 -> 1.5 cm: with ~9 mm
+                                      # sag the real tips touched the table)
+  min_tip_z_by_object: {currant: 0.013, blueberry: 0.013}   # small fruit: a little lower
+  final_descent_m: 0.01               # the last cm of the descent: a separate short, slow, straight move
+  final_descent_speed_fraction: 0.1
   holding_min_mm: 6                   # jaws stopped at least this far apart = holding something (2026-12-06: fully
                                       # closed jaws read 3 mm, so 3 called a miss PICKED)
   telemetry_jsonl: ../../../../logs/motion/20261206-train.jsonl   # gripper load for close_gently
