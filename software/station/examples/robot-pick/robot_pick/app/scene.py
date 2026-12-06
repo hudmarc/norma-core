@@ -554,6 +554,40 @@ def _posture_table(sim) -> dict:
     return d
 
 
+def rim_present(cfg: dict, scene, container) -> tuple:
+    """Is the container's rim where we think it is? Depth only (~0.8 s, no detector): project points of the rim
+    circle (known diameter, at rim height) into the left camera and compare the measured depth there with the
+    expected one. Done from right over the container, just before letting go (operator 2026-12-06: go to the
+    remembered spot; only if the cup is not there, scan for it)."""
+    time.sleep(0.15)
+    for _ in range(2):  # frames buffered while moving
+        scene.cam.read()
+    _, T_bc = scene.camera_pose()
+    a, b, _ = scene.cam.read()
+    L, depth, K = scene.depth.compute(a, b)
+    H, W = depth.shape
+    T_cb = np.linalg.inv(T_bc)
+    R = 0.95 * max(container.size[0], container.size[1]) / 2
+    in_view = match = 0
+    for th in np.linspace(0, 2 * np.pi, 24, endpoint=False):
+        p = np.array([container.centroid[0] + R * np.cos(th), container.centroid[1] + R * np.sin(th), container.top_z - 0.004])
+        pc = T_cb[:3, :3] @ p + T_cb[:3, 3]
+        if pc[2] <= 0.03:
+            continue
+        u, v = (K @ pc)[:2] / pc[2]
+        if not (5 <= u < W - 5 and 5 <= v < H - 5):
+            continue
+        patch = depth[int(v) - 2:int(v) + 3, int(u) - 2:int(u) + 3]
+        patch = patch[np.isfinite(patch) & (patch > 0)]
+        if not patch.size:
+            continue
+        in_view += 1
+        if abs(float(np.median(patch)) - pc[2]) < cfg.get("into", {}).get("rim_depth_tol_m", 0.015):
+            match += 1
+    ok = in_view >= 6 and match >= max(4, 0.35 * in_view)
+    return ok, f"{match}/{in_view} rim points at the expected depth"
+
+
 def _known_container(cfg: dict, obs, name: str):
     """A container sighting with its known size (config into.known_containers) and a rim-circle-fitted centre."""
     import copy
@@ -569,7 +603,7 @@ def _known_container(cfg: dict, obs, name: str):
     return c
 
 
-def verify_container(cfg: dict, safe, container):
+def find_container(cfg: dict, safe, container):
     """Before letting go over a container: look at the table from the folded look posture (the wrist as it is, the
     object still held) and check the container is still where the release was planned. Moved -> its new position
     (and remembered for the rest of the task); not seen -> a quick swipe to find it; still not found -> None.
@@ -578,12 +612,9 @@ def verify_container(cfg: dict, safe, container):
     if scene is None:
         return container
     known = (cfg.get("into", {}).get("known_containers") or {}).get(name)
-    q = np.radians(cfg["poses"]["look"]["joints_deg"])
-    q[6] = float(safe.arm.state().q[6])  # keep the wrist turn (no big wrist move with the object held)
-    r = _slow(safe, lambda: safe.move_to_joints(q, label="look at the container before letting go"),
-              cfg.get("into", {}).get("drop_speed_fraction", 0.3))
+    r = _slow(safe, lambda: go_view(cfg, safe), cfg.get("into", {}).get("drop_speed_fraction", 0.3))
     if not r.get("ok"):
-        return container
+        return None
 
     def candidates(objs):
         out = []
@@ -611,7 +642,7 @@ def verify_container(cfg: dict, safe, container):
     new = _known_container(cfg, best, name)
     moved = float(np.linalg.norm(new.centroid[:2] - container.centroid[:2]))
     if moved < cfg.get("into", {}).get("container_moved_m", 0.02):
-        print(f"  the {name} is where it was ({moved * 100:.1f} cm): releasing as planned")
+        print(f"  the {name} is where it was ({moved * 100:.1f} cm)")
         return container
     print(f"  the {name} moved {moved * 100:.1f} cm, to ({new.centroid[0] * 100:.1f}, {new.centroid[1] * 100:.1f}) cm: "
           "releasing over its new position")
@@ -624,7 +655,7 @@ def verify_container(cfg: dict, safe, container):
     return new
 
 
-def release_over_rim(cfg: dict, safe, container) -> dict:
+def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
     """A container too tall to lower into (operator 2026-12-06, the 9 cm paper cup): release with the held object
     just above the rim, from the LOWEST upright posture whose jaw tips clear it (tilted <= into.max_tilt_deg),
     so the drop is as short as the arm allows. Rise at the object's own bearing, swing only J1 over the
@@ -688,6 +719,16 @@ def release_over_rim(cfg: dict, safe, container) -> dict:
                  ("away", lambda: blend.run(cfg, safe, "away from it", [
                      lambda a: a.move_to_joints(q_away, label="away from it")], fraction=sp))]
         for name, step in steps:
+            if name == "let go" and PICK_CONTEXT.get("scene") is not None:  # is the cup really under us?
+                ok, why = rim_present(cfg, PICK_CONTEXT["scene"], container)
+                print(f"  rim check over the remembered {PICK_CONTEXT.get('into_name') or 'container'}: {why}")
+                if not ok:
+                    if not _search:
+                        return {"ok": False, "status": "blocked", "problems": ["no rim where the container was found"]}
+                    found = find_container(cfg, safe, container)
+                    if found is None:
+                        return {"ok": False, "status": "blocked", "problems": ["the container is not where it was and a scan did not find it"]}
+                    return release_over_rim(cfg, safe, found, _search=False)
             res = step()
             if not res.get("ok"):
                 return {**res, "ok": False, "status": f"stopped at '{name}': {res.get('status')}"}
@@ -724,9 +765,6 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
     z_carry = into.get("max_tool_z_m", 0.075)
     if into.get("allow_tall_drop") and _too_tall(cfg, container):
-        container = verify_container(cfg, safe, container)
-        if container is None:
-            return {"ok": False, "status": "blocked", "problems": ["the container is not where it was and a scan did not find it"]}
         return release_over_rim(cfg, safe, container)
     if bad := container_problem(cfg, container):
         return {"ok": False, "status": "blocked", "problems": [bad]}
