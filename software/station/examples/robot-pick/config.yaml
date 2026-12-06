@@ -22,7 +22,8 @@ arm:
 safety:                               # enforced by arm/safety.py (SafeArm): every motion goes through it
   joint_margin_deg: 5                 # stay this far inside each URDF joint limit
   speed_fraction: 0.3                 # of the API's max servo speed 1500 -> 450 steps/s (operator 2026-12-06; descent 10 %)
-  workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.01, 0.30]}   # tool point, BASE frame, m
+  workspace_box: {x: [-0.52, 0.52], y: [-0.52, 0.52], z: [0.01, 0.55]}   # tool point, BASE frame, m: the work-area
+                                      # sphere's bounds (operator 2026-12-06: the volume is what the arm can reach)
   # plus the work-area sphere from the Station's station.yaml (work-area.radius-m), target and path
   min_clearance_m: 0.01               # tool and every link origin above the table along the path
   max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
@@ -96,11 +97,12 @@ into:                                 # pick --into <container>: carry, lower to
   max_tool_z_m: 0.075                 # gripper-down tool height ceiling here (J6 margin above ~8 cm)
   release_above_rim_m: 0.02           # tool tips this far above the rim when opening
   release_open_frac: 0.3              # open only this much more (15 mm): the jaws stay clear of the rim
-  drop_postures_deg: [[-55, 20, 90], [-45, 10, 95], [-50, 15, 90], [-45, 5, 95], [-40, 5, 95], [-45, 10, 90]]
-                                      # tall containers: upright [J2, J4, J6], tips 13.5-15.7 cm up, 11-12.9 cm out
-  drop_radius_tol_m: 0.015            # container centre within this of a posture's tip distance
-  drop_clear_m: 0.015                 # rim this far under the held object (after sag and hang)
-  drop_speed_fraction: 0.15
+  held_hang_m: 0.012                  # the held object reaches this far below the jaw tips
+  rim_clear_m: 0.01                   # carried object this far above the rim
+  min_opening_m: 0.065                # container opening the open jaws need
+  floor_m: 0.005                      # container floor above the table
+  release_gap_m: 0.005                # let go this far above the floor: lowered, not dropped
+  carry_speed_fraction: 0.15          # carry slowly: a held soft object must not swing
 
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)

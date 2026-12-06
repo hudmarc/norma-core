@@ -387,78 +387,48 @@ def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
     return r
 
 
+def container_problem(cfg: dict, container) -> str:
+    """Why a held object cannot be placed gently into this container ('' when it can)."""
+    into = cfg.get("into", {})
+    z_carry, hang, clear = into.get("max_tool_z_m", 0.075), into.get("held_hang_m", 0.012), into.get("rim_clear_m", 0.01)
+    if container.top_z + hang + clear > z_carry:
+        return (f"rim {container.top_z * 100:.1f} cm high: a held object cannot be carried over it and lowered in gently "
+                f"(gripper-down tips reach {z_carry * 100:.1f} cm, so the rim must be <= {(z_carry - hang - clear) * 100:.1f} cm)")
+    opening = max(container.size[0], container.size[1])
+    if opening < into.get("min_opening_m", 0.065):
+        return f"opening ~{opening * 100:.1f} cm: too narrow for the jaws (needs {into.get('min_opening_m', 0.065) * 100:.1f} cm)"
+    return ""
+
+
 def put_into(cfg: dict, safe, plan, container) -> dict:
-    """Holding the object at the view height after a pick: carry it straight above the container at the highest
-    gripper-down height, lower slowly to just above the rim, open a little (the jaws must not hit the rim),
-    then straight up. The pick's other objects are low (fruit): the carry height clears them."""
+    """Place the held object gently into a container (operator 2026-12-06: delicate objects are lowered, never
+    dropped): carry it at the top of the gripper-down reach (slowly), over the container's centre, lower slowly
+    until it is just above the container floor (the jaws as low as when it was picked, + floor + gap), open only
+    enough to let go, straight up. Refused when the rim is too high to carry the object over it, or the opening
+    is too narrow for the jaws."""
     from robot_pick.arm.driver import down
 
-    into = cfg.get("into", {})
-    if container.top_z + into.get("release_above_rim_m", 0.02) > into.get("max_tool_z_m", 0.075):
-        return drop_from_above(cfg, safe, container)
+    into, g = cfg.get("into", {}), cfg["grasp"]
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
     z_carry = into.get("max_tool_z_m", 0.075)
-    z_release = max(container.top_z + into.get("release_above_rim_m", 0.02), cfg["grasp"]["min_tip_z_m"])
+    if bad := container_problem(cfg, container):
+        return {"ok": False, "status": "blocked", "problems": [bad]}
+    z_release = max(g["min_tip_z_m"], plan.z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
+    carry = into.get("carry_speed_fraction", 0.15)
     steps = [
-        ("up to carry height", lambda: safe.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height")),
-        ("over the container", lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container")),
-        ("lower to the rim", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower to the rim"))),
-        ("release", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
-        ("up", lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="up")),
+        ("up to carry height", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height"), carry)),
+        ("over the container", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container"), carry)),
+        ("lower it in", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower it in"))),
+        ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+        ("up", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="up"))),
     ]
+    print(f"  place: carry at {z_carry * 100:.1f} cm over a {container.top_z * 100:.1f} cm rim, release with the tips at "
+          f"{z_release * 100:.1f} cm (as low as at the pick + floor + gap)")
     for name, step in steps:
         r = step()
         if not r.get("ok"):
             return {**r, "ok": False, "status": f"stopped at '{name}': {r.get('status')}"}
-    return {"ok": True, "status": "released over the container"}
-
-
-def drop_from_above(cfg: dict, safe, container) -> dict:
-    """For a container too tall for a gripper-down release (a 9 cm cup): an upright posture (config
-    into.drop_postures_deg, [J2, J4, J6] with J1 = J3 = J5 = 0) puts the jaw tips 13.5-15.7 cm up, tilted ~30 deg.
-    Rise into it at the object's own bearing, swing only J1 over the container (the height stays constant over
-    the rim), open a little, swing back to J1 0. The posture whose tip distance best matches the container's is
-    used; refused when none is within into.drop_radius_tol_m or the rim is too close under the held object."""
-    into = cfg.get("into", {})
-    q_now = np.asarray(safe.arm.state().q[:7], float)
-    cx, cy = float(container.centroid[0]), float(container.centroid[1])
-    rc, bearing = math.hypot(cx, cy), math.atan2(cy, cx)
-    best = None
-    for j2, j4, j6 in into.get("drop_postures_deg", []):
-        q = np.radians([0.0, j2, 0.0, j4, 0.0, j6, 0.0])
-        q[6] = q_now[6]
-        T = safe.model.tcp(np.r_[q, 0.5])
-        r, off = math.hypot(T[0, 3], T[1, 3]), math.atan2(T[1, 3], T[0, 3])
-        if best is None or abs(r - rc) < abs(best[1] - rc):
-            best = (q, r, float(T[2, 3]), off)
-    if best is None:
-        return {"ok": False, "status": "blocked", "problems": ["no into.drop_postures_deg in config"]}
-    q, r, z, off = best
-    if abs(r - rc) > into.get("drop_radius_tol_m", 0.015):
-        return {"ok": False, "status": "blocked", "problems": [
-            f"the container is {rc * 100:.1f} cm from the base; the drop postures reach "
-            f"{min(r, rc) * 100:.0f}-{max(r, rc) * 100:.0f}... put its centre 11-13 cm from the base"]}
-    clear = z - into.get("drop_sag_m", 0.01) - into.get("held_hang_m", 0.012) - container.top_z
-    if clear < into.get("drop_clear_m", 0.015):
-        return {"ok": False, "status": "blocked", "problems": [
-            f"the rim ({container.top_z * 100:.1f} cm) would be only {clear * 100:.1f} cm under the held object"]}
-    print(f"  drop: tips {z * 100:.1f} cm up (model), {r * 100:.1f} cm out; container {rc * 100:.1f} cm out at "
-          f"{math.degrees(bearing):.0f} deg, rim {container.top_z * 100:.1f} cm -> {clear * 100:.1f} cm clear")
-    speed = into.get("drop_speed_fraction", 0.15)
-    q_rise = q.copy(); q_rise[0] = q_now[0]
-    q_drop = q.copy(); q_drop[0] = bearing - off
-    q_away = q.copy(); q_away[0] = 0.0
-    steps = [
-        ("up to drop height", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up to drop height"), speed)),
-        ("over the container", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the container"), speed)),
-        ("release", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
-        ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from the container"), speed)),
-    ]
-    for name, step in steps:
-        res = step()
-        if not res.get("ok"):
-            return {**res, "ok": False, "status": f"stopped at '{name}': {res.get('status')}"}
-    return {"ok": True, "status": "dropped into the container"}
+    return {"ok": True, "status": "placed in the container"}
 
 
 def _slow(safe, fn, fraction: float = 0.10):
@@ -831,6 +801,9 @@ def cmd_pick(cfg: dict, args) -> int:
                 print(f"pick stopped: no {args.into!r} located (see the live view)")
                 return 1
             print(f"container #{cid}: {container.describe()}")
+            if bad := container_problem(cfg, container):
+                print(f"pick stopped before touching anything: {bad}")
+                return 1
         fr = find_and_refine(cfg, safe, scene, args.query, real=args.real,
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:

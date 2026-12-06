@@ -30,5 +30,5 @@ inference:
   st3215-bus: auto
   update-interval: 100ms
 work-area:              # sphere the arm's tool point must stay inside (robot-pick enforces it and draws it in Rerun)
-  radius-m: 0.40        # metres; the tool reaches ~0.52 m at most, the 'ready' transit pose is 0.35 m out
+  radius-m: 0.52        # metres: the arm's physical reach (operator 2026-12-06: work volume = what the arm can reach)
   center-m: [0.0, 0.0, 0.0]   # base frame: on the base yaw axis at table level, X forward, Y left, Z up
