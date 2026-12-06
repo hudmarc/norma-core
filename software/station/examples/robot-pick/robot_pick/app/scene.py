@@ -1452,7 +1452,9 @@ def cmd_task(cfg: dict, args) -> int:
         container = container_src = None
         while True:
             rounds += 1
-            todo = [it for it in args.items if _left_out(world, it, PICK_CONTEXT.get("container")) and tries[it] < args.tries]
+            todo = [it for it in args.items if tries[it] < args.tries and
+                    (_left_out(world, it, PICK_CONTEXT.get("container")) or tries[it] == 0)]  # unseen: one try anyway
+                                                                                              # (small fruit: closer look)
             if not todo:
                 break
             print(f"\n--- round {rounds}: {', '.join(todo)} ---")
