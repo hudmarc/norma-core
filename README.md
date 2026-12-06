@@ -1,4 +1,6 @@
-# NormaCore
+# Delicate Manipulator, built with NormaCore
+
+Demo here: https://www.youtube.com/watch?v=yURNzZzX52E
 
 ### The Unified Toolkit for Physical System Development & Operations
 
