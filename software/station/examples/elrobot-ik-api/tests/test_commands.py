@@ -3,7 +3,10 @@ import pytest
 from elrobot_ik.station import registers as R
 from elrobot_ik.station.commands import (
     accel_command,
+    accels_command,
     drive_commands,
+    speeds_command,
+    synced_drive_commands,
     goal_command,
     mirroring_stop_command,
     pack_commands,
@@ -75,3 +78,29 @@ def test_drive_commands_sequence():
     cmds = drive_commands("B", {2: 1000, 8: 2000}, speed=300, accel=20)
     assert [c.sync_write.address for c in cmds] == [R.ADDR_TORQUE_ENABLE, R.ADDR_GOAL_SPEED, R.ADDR_ACCEL, R.ADDR_GOAL_POSITION]
     assert all([m.motor_id for m in c.sync_write.motors] == [2, 8] for c in cmds)
+
+
+def test_synced_drive_commands_hold_limp_motors_in_place_first():
+    """BUG 3: torque-off motors get goal := present BEFORE anything that energizes them; then torque,
+    per-motor speed and accel; the new goals last."""
+    hold, setup, goal = synced_drive_commands("B", {2: 1000, 3: 1500}, {2: 300, 3: 45}, {2: 10, 3: 2}, hold_at={3: 2400})
+    assert [c.sync_write.address for c in hold] == [R.ADDR_GOAL_POSITION]
+    assert [(m.motor_id, int.from_bytes(m.value, "little")) for m in hold[0].sync_write.motors] == [(3, 2400)]
+    assert [c.sync_write.address for c in setup] == [R.ADDR_TORQUE_ENABLE, R.ADDR_GOAL_SPEED, R.ADDR_ACCEL]
+    assert [(m.motor_id, int.from_bytes(m.value, "little")) for m in setup[1].sync_write.motors] == [(2, 300), (3, 45)]
+    assert [(m.motor_id, m.value[0]) for m in setup[2].sync_write.motors] == [(2, 10), (3, 2)]
+    assert [c.sync_write.address for c in goal] == [R.ADDR_GOAL_POSITION]
+    no_limp = synced_drive_commands("B", {2: 1000}, {2: 300}, {2: 10}, hold_at={})
+    assert no_limp[0] == []
+
+
+def test_per_motor_speed_and_accel_refuse_zero():
+    """0 = unlimited speed / no ramp on the servo: never a computed value."""
+    with pytest.raises(ValueError):
+        speeds_command("B", {1: 0})
+    with pytest.raises(ValueError):
+        accels_command("B", {1: 0})
+    with pytest.raises(ValueError):
+        accels_command("B", {1: 255})
+    with pytest.raises(ValueError):
+        synced_drive_commands("B", {1: 100}, {}, {}, hold_at={})

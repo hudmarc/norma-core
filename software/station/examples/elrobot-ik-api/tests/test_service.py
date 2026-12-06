@@ -71,6 +71,9 @@ def test_settings_from_env_defaults_and_overrides():
     assert s2.station_url == "ws://pi:8889/api"
     assert s2.motion_speed == 9999  # clamped where used, not here
     assert s2.port == 9000
+    assert (s.comms_timeout_ms, s.track_error_deg, s.min_voltage_v, s.max_accel, s.heavy_accel_budget) == (100.0, 5.0, 10.2, 30, 0)
+    s3 = Settings.from_env({"MOTION_COMMS_TIMEOUT_MS": "250", "MOTION_MAX_ACCEL": "10", "MOTION_HEAVY_ACCEL_BUDGET": "15"})
+    assert (s3.comms_timeout_ms, s3.max_accel, s3.heavy_accel_budget) == (250.0, 10, 15)
 
 
 def test_resolve_errors(model, solver):
@@ -225,14 +228,18 @@ async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model,
     client.arrive_at_goals()
     out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=800, accel=40)
     assert out.executed and out.motion.status == "reached"
-    # One bus on the station: no leader can be mirroring, so no stop-mirror (the station's stop handler would
-    # switch torque off on every motor of the bus, asynchronously, possibly after our torque-on).
+    # No mirroring active on the station: no stop-mirror (its handler switches every motor's torque off).
     assert 1 not in client.driver_types
-    assert addresses(client) == DRIVE_ADDRESSES
+    assert addresses(client) == DRIVE_ADDRESSES  # every motor already holds: no goal := present first
     torque, speed, accel, goal = client.st3215_commands
     assert all(m.value == b"\x01" for m in torque.sync_write.motors)
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 800
-    assert accel.sync_write.motors[0].value == bytes([40])
+    speeds = {m.motor_id: int.from_bytes(m.value, "little") for m in speed.sync_write.motors}
+    accels = {m.motor_id: m.value[0] for m in accel.sync_write.motors}
+    # per-motor values: the motor with the largest move gets the request's speed/accel, the others less
+    lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
+    cap = Settings().max_accel  # power: requests above the cap (30) are lowered to it
+    assert (speeds[lead], accels[lead]) == (800, min(40, cap))
+    assert all(1 <= v <= 800 for v in speeds.values()) and all(1 <= a <= cap for a in accels.values())
     assert list(goal_steps([goal]).values()) == out.motor_steps[:7]  # gripper omitted: motor 8 is not written
 
 
@@ -249,10 +256,11 @@ async def test_execute_reports_stalled_when_arm_does_not_move(model, solver):
 
 async def test_speed_and_accel_are_clamped(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
-    await point(svc, 0.21, 0.05, 0.05, execute=True, speed=5, accel=999)
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=5, accel=999)
     _, speed, accel, *_ = client.st3215_commands
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 100
-    assert accel.sync_write.motors[0].value == bytes([100])
+    lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
+    assert {m.motor_id: int.from_bytes(m.value, "little") for m in speed.sync_write.motors}[lead] == 100
+    assert {m.motor_id: m.value[0] for m in accel.sync_write.motors}[lead] == min(100, Settings().max_accel)
 
 
 async def test_move_to_full_pose(model, solver):
@@ -270,7 +278,7 @@ async def test_set_torque(model, solver):
     assert client.driver_types == [0]  # releasing does not touch mirroring
     client.sent.clear()
     await svc.set_torque("F1", True)
-    assert client.driver_types == [0]  # one bus: no mirroring to release, so no stop-mirror (it frees the bus)
+    assert client.driver_types == [0]  # no active mirroring: nothing to release (a stop would free the bus)
 
 
 async def test_hold_writes_present_positions_as_goals(model, solver):
@@ -282,20 +290,7 @@ async def test_hold_writes_present_positions_as_goals(model, solver):
     written = {m.motor_id: int.from_bytes(m.value, "little") for m in client.st3215_commands[0].sync_write.motors}
     assert sorted(written) == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [written[i] for i in range(1, 9)] == res["goal_steps"] == present
-    assert client.driver_types == [0]  # one bus: no stop-mirror, which would switch the held arm's torque off
-
-
-async def test_mirroring_is_released_only_when_a_second_bus_could_lead(model, solver):
-    frame = make_frame(make_elrobot_bus("F1"), make_elrobot_bus("L1", voltage_v=7.0))
-    svc, client = make_service(model, solver, frame)
-    client.arrive_at_goals()
-    out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=800, accel=40)
-    assert out.executed and client.driver_types[0] == 1  # STC_MOTOR_MIRRORING_COMMAND first
-    stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
-    assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
-    svc2, client2 = make_service(model, solver, frame)  # fresh fake: the first one now reports one bus at the goals
-    await svc2.hold("F1")
-    assert client2.driver_types[0] == 1
+    assert 1 not in client.driver_types  # no active mirroring: the HOLD writes goals only
 
 
 async def test_hold_stops_the_running_motion(model, solver):
@@ -339,7 +334,8 @@ async def test_station_error_becomes_503(model, solver):
     assert e.value.status == 503 and e.value.code == "station_disconnected"
 
 
-SLOW = {"motion_timeout_s": 5.0, "settle_window_s": 2.0}  # a motion that stays "in flight" for the whole test
+# a motion that stays "in flight" for the whole test (frozen fake arm: tracking rule off, see helpers.FAST)
+SLOW = {"motion_timeout_s": 5.0, "settle_window_s": 2.0, "track_error_deg": math.inf}
 
 
 async def until(cond, timeout_s: float = 5.0) -> None:
@@ -663,3 +659,32 @@ async def test_camera_calls_need_the_station(model, solver):
     with pytest.raises(ServiceError) as e:
         await svc.list_cameras()
     assert e.value.status == 503
+
+
+def _mirroring_entry(target: str) -> bytes:
+    env = mirroring_pb2.RxEnvelope()
+    m = env.state.mirroring.add()
+    m.source.id.unique_id = "L1"
+    m.targets.add().id.unique_id = target
+    return env.SerializeToString()
+
+
+async def test_active_mirroring_is_stopped_and_torque_off_awaited_before_energizing(model, solver):
+    """The station reports an active mirroring onto F1: the stop is sent, and if the station's torque-off never
+    lands the motion is refused instead of energizing into the race (its torque-off could follow our torque-on)."""
+    svc, client = make_service(model, solver, calibrated_frame(), settings=Settings(mirroring_release_s=0.1),
+                               queues={"inference/mirroring": [_mirroring_entry("F1")]})
+    with pytest.raises(ServiceError) as e:
+        await point(svc, 0.21, 0.05, 0.05, execute=True)
+    assert e.value.code == "mirroring_release"
+    assert client.driver_types[0] == 1
+    stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
+    assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
+    assert not any(is_goal_write(c) for b in client.sent for c in b if hasattr(c, "sync_write"))
+
+
+async def test_mirroring_of_another_bus_is_not_stopped(model, solver):
+    svc, client = make_service(model, solver, calibrated_frame(), queues={"inference/mirroring": [_mirroring_entry("X9")]})
+    client.arrive_at_goals()
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True)
+    assert out.executed and 1 not in client.driver_types

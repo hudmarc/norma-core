@@ -104,7 +104,7 @@ def test_move_to_execute_stops_mirroring_then_drives(model, solver):
     r = c.post(MOVE, json=down(0.21, 0.0, execute=True, speed=300))
     assert r.status_code == 200, r.text
     assert r.json()["executed"] is True and r.json()["motion"]["status"] == "stalled"  # fake arm never moves
-    assert station.driver_types[0] == 1
+    assert 1 not in station.driver_types  # no active mirroring: no stop-mirror
     # setup, the goal, then (blocked: far from its goal) the goal pulled back to where it stopped
     assert [c.sync_write.address for c in station.st3215_commands] == [0x28, 0x2E, 0x29, 0x2A, 0x2A]
 

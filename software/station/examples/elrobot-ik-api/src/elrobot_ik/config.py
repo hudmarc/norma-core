@@ -37,6 +37,33 @@ class Settings:
     gripper_torque_limit: int = 500
     gripper_squeeze_steps: int = 60
 
+    # -- synchronized execution (motion_profile) ---------------------------------------------------------
+    # The lead motor gets the request's speed/accel (clamped to SPEED_RANGE / ACCEL_RANGE); the others get
+    # proportionally less, down to this floor in steps/s (never 0: 0 = unlimited on the servo).
+    min_sync_speed: int = 1
+    poll_s: float = 0.02  # executor poll period; the station samples each servo at 50 Hz
+    # Power: one ~4 A, 12 V adapter feeds all 8 servos; its current limit shows as voltage sag. Low
+    # accelerations keep the peak current down. max_accel caps every move's (lead) Acc register below
+    # ACCEL_RANGE's 100; heavy_accel_budget > 0 additionally lowers a move's acceleration until the Acc
+    # registers of heavy_joints (J2-J4) sum to at most this many LSB (the path stays synchronized).
+    max_accel: int = 30
+    heavy_joints: tuple[int, ...] = (2, 3, 4)
+    heavy_accel_budget: int = 0  # 0 = off; to be set from a current measurement on the arm
+
+    # -- execution monitor (motion_monitor): stop rules while a move runs; a stop holds the arm ------------
+    comms_timeout_ms: float = 100.0  # no new frame / no new sample of a motor for this long (rest: max gap 28 ms)
+    max_failed_reads: int = 3  # consecutive failed reads of one motor (the lead's 3-distinct-sample debounce)
+    debounce_samples: int = 3  # every other rule must hold on this many consecutive distinct samples (60 ms)
+    min_voltage_v: float = 10.2  # any servo below this: stop (and refuse to start)
+    max_temperature_c: int = 60
+    track_error_deg: float = 5.0  # arm joint this far from its synchronized profile ...
+    track_error_s: float = 0.2
+    torque_readback_s: float = 0.08  # after a torque-on: wait for fresh samples (50 Hz/motor) before reading it back
+    mirroring_release_s: float = 1.5  # after a needed stop-mirror: wait this long for the station's torque-off  # ... for longer than this: blocked / collision
+    track_lag_allow_s: float = 0.1  # the profile is compared over [t - this, t]: command and frame latency
+    readback_grace_s: float = 0.3  # goal/speed registers must read back as written this long after the write
+    readback_tolerance_steps: int = 1
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
@@ -47,4 +74,9 @@ class Settings:
             motion_speed=int(env.get("MOTION_SPEED", cls.motion_speed)),  # clamped where used
             motion_accel=int(env.get("MOTION_ACCEL", cls.motion_accel)),
             stale_after_ms=int(env.get("STALE_AFTER_MS", cls.stale_after_ms)),
+            comms_timeout_ms=float(env.get("MOTION_COMMS_TIMEOUT_MS", cls.comms_timeout_ms)),
+            track_error_deg=float(env.get("MOTION_TRACK_ERROR_DEG", cls.track_error_deg)),
+            min_voltage_v=float(env.get("MOTION_MIN_VOLTAGE_V", cls.min_voltage_v)),
+            max_accel=int(env.get("MOTION_MAX_ACCEL", cls.max_accel)),
+            heavy_accel_budget=int(env.get("MOTION_HEAVY_ACCEL_BUDGET", cls.heavy_accel_budget)),
         )

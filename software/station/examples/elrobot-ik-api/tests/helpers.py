@@ -1,5 +1,6 @@
 """Shared test builders: register snapshots, inference frames, camera queues, a fake station client."""
 import functools
+import math
 from collections.abc import Callable
 from fractions import Fraction
 
@@ -22,14 +23,26 @@ CAM_ID = "7bd21f18e39708492c1deee9e2a86aa7"
 CAM_QUEUE = f"{INSTANCE}/usbvideo/{CAM_ID}"
 
 # Settings for tests: short settle window and timeout so "arm never moves" paths finish fast.
-FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05}
+# The fake station teleports or freezes the arm (no motion profile), so these settings switch off the
+# monitor's tracking rule only; every other stop rule runs at its defaults. The monitor itself is tested
+# at default settings on the simulated servos (tests/test_executor.py).
+FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05, "track_error_deg": math.inf}
 
 
-def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0) -> bytes:
-    """Build a 0x47-byte ST3215 register snapshot with the given values."""
+def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0,
+                  goal: int | None = None, speed: int = 0, accel: int = 0, temperature_c: int = 30,
+                  present_speed: int = 0) -> bytes:
+    """Build a 0x47-byte ST3215 register snapshot with the given values (goal defaults to the position)."""
     buf = bytearray(R.SNAPSHOT_SIZE)
+    raw_speed = min(abs(present_speed), 0x7FFF) | (0x8000 if present_speed < 0 else 0)
+    buf[R.ADDR_PRESENT_SPEED : R.ADDR_PRESENT_SPEED + 2] = raw_speed.to_bytes(2, "little")
     buf[R.ADDR_PRESENT_POSITION : R.ADDR_PRESENT_POSITION + 2] = (position & 0xFFFF).to_bytes(2, "little")
+    goal = position if goal is None else goal
+    buf[R.ADDR_GOAL_POSITION : R.ADDR_GOAL_POSITION + 2] = (goal & 0xFFFF).to_bytes(2, "little")
+    buf[R.ADDR_GOAL_SPEED : R.ADDR_GOAL_SPEED + 2] = (speed & 0xFFFF).to_bytes(2, "little")
+    buf[R.ADDR_ACCEL] = accel & 0xFF
     buf[R.ADDR_PRESENT_VOLTAGE] = round(voltage_v * 10) & 0xFF
+    buf[R.ADDR_PRESENT_TEMPERATURE] = temperature_c & 0xFF
     buf[R.ADDR_TORQUE_ENABLE] = 1 if torque else 0
     buf[R.ADDR_STATUS] = status & 0xFF
     return bytes(buf)
@@ -180,6 +193,12 @@ class FakeStationClient:
         self.on_send: Callable[[list], None] | None = None
         self._frame = frame
         self.queues = queues or {}  # queue id -> entries oldest first, for read_tail
+        # Like a live station: every read of `latest_frame` carries a new per-motor sample stamp (the station
+        # samples at 50 Hz), and registers written by sync_writes read back as written. Set `auto_stamp`
+        # False to freeze the samples (a station that stopped reading the bus).
+        self.auto_stamp = True
+        self._stamp_ns = 0
+        self._written: dict[tuple[str, int], dict[int, bytes]] = {}  # (bus, motor) -> address -> value
 
     def set_frame(self, frame: bytes | None) -> None:
         self._frame = frame
@@ -190,8 +209,34 @@ class FakeStationClient:
     def buses(self):
         return [] if self._frame is None else parse_frame(self._frame)
 
+    @property
+    def latest_frame(self) -> bytes | None:
+        if self._frame is None:
+            return None
+        state = st3215_pb2.InferenceState.FromString(self._frame)
+        if self.auto_stamp:
+            self._stamp_ns += 20_000_000
+        for b in state.buses:
+            for m in b.motors:
+                m.monotonic_stamp_ns = self._stamp_ns
+                regs = self._written.get((b.bus.serial_number, m.id))
+                if regs and len(m.state) >= R.SNAPSHOT_SIZE:
+                    buf = bytearray(m.state)
+                    for addr, value in regs.items():
+                        buf[addr : addr + len(value)] = value
+                    m.state = bytes(buf)
+        return state.SerializeToString()
+
     async def send_commands(self, commands):
         self.sent.append(list(commands))
+        for c in commands:
+            if isinstance(c, st3215_pb2.Command) and c.sync_write.address in (
+                    R.ADDR_GOAL_POSITION, R.ADDR_GOAL_SPEED, R.ADDR_ACCEL, R.ADDR_TORQUE_ENABLE):
+                for w in c.sync_write.motors:
+                    regs = self._written.setdefault((c.target_bus_serial, w.motor_id), {})
+                    regs[c.sync_write.address] = bytes(w.value)
+                    if c.sync_write.address == R.ADDR_GOAL_POSITION:
+                        regs[R.ADDR_TORQUE_ENABLE] = b"\x01"  # a goal write switches torque on (measured)
         if self.on_send:
             self.on_send(list(commands))
 

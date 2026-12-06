@@ -70,6 +70,46 @@ def pack_commands(commands: Sequence[st3215_pb2.Command | commands_pb2.DriverCom
     return pack.SerializeToString()
 
 
+def speeds_command(bus_serial: str, speeds: dict[int, int]) -> st3215_pb2.Command:
+    """Per-motor Goal Speed (steps/s). 0 means 'unlimited' on the servo, so it is refused here."""
+    for motor_id, v in speeds.items():
+        if not 1 <= v <= 0x7FFF:
+            raise ValueError(f"speed for motor {motor_id} out of range: {v}")
+    return sync_write(bus_serial, R.ADDR_GOAL_SPEED, [(m, v.to_bytes(2, "little")) for m, v in speeds.items()])
+
+
+def accels_command(bus_serial: str, accels: dict[int, int]) -> st3215_pb2.Command:
+    """Per-motor Acc (R.ACCEL_UNIT_STEPS_S2 per LSB). 0 means 'no ramp' on the servo, so it is refused here."""
+    for motor_id, a in accels.items():
+        if not 1 <= a <= 254:
+            raise ValueError(f"accel for motor {motor_id} out of range: {a}")
+    return sync_write(bus_serial, R.ADDR_ACCEL, [(m, bytes([a])) for m, a in accels.items()])
+
+
+def synced_drive_commands(bus_serial: str, goals: dict[int, int], speeds: dict[int, int], accels: dict[int, int],
+                          hold_at: dict[int, int]) -> list[list[st3215_pb2.Command]]:
+    """The writes that start a synchronized move, as packs to send one after another:
+
+    1. `hold_at` (motor -> its present position) for motors whose torque is off: their goal register may
+       be stale (after a Freeze every goal read 0; once ~1600 steps off on J3), and writing a goal switches
+       torque on (measured 2026-12-06), so the goal := present write itself energizes them in place.
+       Empty when every motor already holds.
+    2. torque on, then each motor's own speed and acceleration (see motion_profile.plan_sync).
+    3. the new goals, which start the move once 1. and 2. are in place.
+
+    No torque-on is ever sent while a goal register may be stale, and a lost 3. leaves the arm holding.
+    """
+    ids = list(goals)
+    missing = [i for i in ids if i not in speeds or i not in accels]
+    if missing:
+        raise ValueError(f"no speed/accel for motors {missing}")
+    hold = [goal_command(bus_serial, hold_at)] if hold_at else []
+    setup = [torque_command(bus_serial, ids, True),
+             speeds_command(bus_serial, {i: speeds[i] for i in ids}),
+             accels_command(bus_serial, {i: accels[i] for i in ids})]
+    return [hold, setup, [goal_command(bus_serial, goals)]]
+
+
 def drive_commands(bus_serial: str, goals: dict[int, int], speed: int, accel: int) -> list[st3215_pb2.Command]:
     """The servo writes that start a move: torque on, speed, acceleration (one pack), then the goals.
 
