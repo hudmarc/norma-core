@@ -1,16 +1,19 @@
-"""Stereo calibration + rectification + depth math on synthetic images with known geometry."""
+"""Stereo calibration (ChArUco) + rectification + depth math on synthetic images with known geometry."""
 import cv2
 import numpy as np
 import pytest
 
 from robot_pick.perception import stereo_calib as sc
 from robot_pick.perception.depth import depth_from_disparity
+from robot_pick.perception.hand_eye import BoardSpec
 
 W, H = 1280, 720
 K = np.array([[900.0, 0, 640], [0, 900.0, 360], [0, 0, 1]])
 BASELINE = 0.06
 TOE_IN_DEG = 4.0
 SQUARE_MM = 25.0
+SPEC = BoardSpec((9, 6), SQUARE_MM, 18.75)
+FULL = 8 * 5  # inner corners of a 9 x 6 board
 
 
 def _right_pose():
@@ -21,9 +24,10 @@ def _right_pose():
 
 
 def _render(board, px, margin, R_cam, T_cam, R_b, t_b, rng):
-    """Image of a textured plane carrying the checkerboard, seen by camera (R_cam, T_cam)."""
+    """Image of a textured plane carrying the board, seen by camera (R_cam, T_cam). Board-frame metres
+    (0, 0) is the board's outer corner, at pixel (margin, margin) of the image (as board_points has it)."""
     s = SQUARE_MM / 1000.0 / px
-    ox = oy = margin + px  # first inner corner, board pixels
+    ox = oy = margin
     S = np.array([[s, 0, -ox * s], [0, s, -oy * s], [0, 0, 1]])
     Rw = R_cam @ R_b
     tw = R_cam @ t_b + T_cam
@@ -37,27 +41,33 @@ def _render(board, px, margin, R_cam, T_cam, R_b, t_b, rng):
 @pytest.fixture(scope="module")
 def synthetic(tmp_path_factory):
     d = tmp_path_factory.mktemp("pairs")
-    board_path = sc.write_board(d / "board.png", SQUARE_MM, dpi=150)
+    board_path = sc.write_board(SPEC, d / "board.png", dpi=150, margin_mm=SQUARE_MM)
     board = cv2.imread(str(board_path), cv2.IMREAD_GRAYSCALE)
     px = int(round(SQUARE_MM / 25.4 * 150))
     rng = np.random.default_rng(1)
     Rr, Tr = _right_pose()
-    n = 0
-    for i in range(40):
-        if n == 14:
+    n, partial = 0, 0
+    for i in range(80):
+        if n == 16:
             break
         R_b = cv2.Rodrigues(rng.uniform(-0.35, 0.35, 3))[0]
-        t_b = np.array([rng.uniform(-0.12, 0.02), rng.uniform(-0.08, 0.0), rng.uniform(0.35, 0.55)])
+        if i % 2:  # whole board in view
+            t_b = np.array([rng.uniform(-0.12, 0.02), rng.uniform(-0.08, 0.0), rng.uniform(0.35, 0.55)])
+        else:  # close up: the board is bigger than what both cameras share, only a patch is seen
+            t_b = np.array([rng.uniform(-0.14, -0.04), rng.uniform(-0.10, -0.03), rng.uniform(0.13, 0.2)])
         L = _render(board, px, px, np.eye(3), np.zeros(3), R_b, t_b, rng)
         Rimg = _render(board, px, px, Rr, Tr, R_b, t_b, rng)
-        if sc.find_corners(L) is None or sc.find_corners(Rimg) is None:
+        pair = sc.detect_pair(L, Rimg, SPEC)
+        if pair is None:
             continue
+        partial += len(pair[2]) < FULL
         cv2.imwrite(str(d / f"{n:02d}_L.png"), L)
         cv2.imwrite(str(d / f"{n:02d}_R.png"), Rimg)
         n += 1
     assert n >= 10, f"only {n} usable synthetic pairs"
+    assert partial >= 3, f"only {partial} pairs with part of the board: the test must cover partial views"
     out = d / "stereo.npz"
-    res = sc.solve(SQUARE_MM, pairs_dir=d, out=out)
+    res = sc.solve(SPEC, pairs_dir=d, out=out)
     return res, out
 
 
@@ -100,7 +110,7 @@ def test_swapped_cameras_detected(synthetic, tmp_path):
     for f in src.glob("*_L.png"):
         shutil.copy(f, tmp_path / f.name.replace("_L", "_R"))
         shutil.copy(str(f).replace("_L.png", "_R.png"), tmp_path / f.name)
-    res = sc.solve(SQUARE_MM, pairs_dir=tmp_path, out=tmp_path / "s.npz")
+    res = sc.solve(SPEC, pairs_dir=tmp_path, out=tmp_path / "s.npz")
     assert res["left_right_swapped"]
     assert abs(res["baseline_mm"] - BASELINE * 1000) < 1.0
 
@@ -126,9 +136,9 @@ def test_end_to_end_depth_on_synthetic_pair(synthetic, dist):
     L, R = rect.rectify(a, b)
     disp = CREStereo("240x320").disparity(L, R)
     depth = depth_from_disparity(disp, rect.K[0, 0], rect.baseline_m)
-    res = board_depth_error(L, depth, rect.K, SQUARE_MM)
+    res = board_depth_error(L, depth, rect.K, SPEC)
     print(dist, res)
-    assert res is not None and res["corners"] > 40
+    assert res is not None and res["corners"] > 30
     assert abs(res["median_err_mm"]) < 15  # plan: < 15 mm after filtering
 
 
@@ -146,3 +156,41 @@ def test_debug_views_depth_colours_and_anaglyph_channels():
     R = np.zeros((10, 10, 3), np.uint8); R[:, 5:] = 255
     a = anaglyph(L, R)
     assert tuple(a[0, 0]) == (255, 0, 0) and tuple(a[0, 9]) == (0, 0, 255)  # left blue, right red
+
+
+def test_partial_views_only_still_calibrate(tmp_path):
+    """Every pair sees only part of the board (both cameras close up): still a good calibration."""
+    board = cv2.imread(str(sc.write_board(SPEC, tmp_path / "board.png", dpi=150, margin_mm=SQUARE_MM)), cv2.IMREAD_GRAYSCALE)
+    px = int(round(SQUARE_MM / 25.4 * 150))
+    rng = np.random.default_rng(3)
+    Rr, Tr = _right_pose()
+    n = 0
+    for _ in range(80):
+        if n == 14:
+            break
+        R_b = cv2.Rodrigues(rng.uniform(-0.3, 0.3, 3))[0]
+        t_b = np.array([rng.uniform(-0.15, -0.03), rng.uniform(-0.11, -0.02), rng.uniform(0.12, 0.18)])
+        L = _render(board, px, px, np.eye(3), np.zeros(3), R_b, t_b, rng)
+        Rimg = _render(board, px, px, Rr, Tr, R_b, t_b, rng)
+        pair = sc.detect_pair(L, Rimg, SPEC)
+        if pair is None or len(pair[2]) == FULL:
+            continue
+        cv2.imwrite(str(tmp_path / f"{n:02d}_L.png"), L)
+        cv2.imwrite(str(tmp_path / f"{n:02d}_R.png"), Rimg)
+        n += 1
+    assert n >= 10, f"only {n} partial pairs"
+    res = sc.solve(SPEC, pairs_dir=tmp_path, out=tmp_path / "s.npz")
+    print(res)
+    assert res["corners_used"] < res["pairs_used"] * FULL
+    assert abs(res["baseline_mm"] - BASELINE * 1000) < 1.5
+    assert abs(res["angle_between_cameras_deg"] - TOE_IN_DEG) < 0.5
+
+
+def test_solve_says_old_checkerboard_pairs_are_not_read(tmp_path):
+    img = np.full((720, 1280, 3), 255, np.uint8)
+    img[200:500:60, :] = 0  # stripes, no markers
+    for i in range(3):
+        cv2.imwrite(str(tmp_path / f"{i:02d}_L.png"), img)
+        cv2.imwrite(str(tmp_path / f"{i:02d}_R.png"), img)
+    with pytest.raises(SystemExit, match="checkerboard"):
+        sc.solve(SPEC, pairs_dir=tmp_path, out=tmp_path / "s.npz")

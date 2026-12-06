@@ -70,8 +70,10 @@ def _depth(cfg: dict, args) -> int:
     from robot_pick.app.web import LatestImageServer
     from robot_pick.perception.camera import StereoCamera
     from robot_pick.perception.cloud import depth_to_points, voxel_downsample
+    from robot_pick.perception.hand_eye import BoardSpec
     from robot_pick.perception.stereo_depth import StereoDepth, board_depth_error
 
+    spec = BoardSpec.from_config(cfg)
     sd = StereoDepth(cfg)
     cam = StereoCamera.from_config(cfg)
     print(f"baseline {sd.rect.baseline_m * 1000:.1f} mm, rectified fx {sd.rect.K[0, 0]:.0f} px, "
@@ -82,9 +84,9 @@ def _depth(cfg: dict, args) -> int:
             while got < args.n:
                 a, b, _ = cam.read()
                 L, depth, K = sd.compute(a, b)
-                r = board_depth_error(L, depth, K, args.square_mm)
+                r = board_depth_error(L, depth, K, spec, args.square_mm)
                 if r is None:
-                    print("board not found in the rectified left view; hold it still in view")
+                    print("too little of the board in the rectified left view; hold it still in view")
                     continue
                 got += 1
                 print(f"board at {r['board_distance_mm']:.0f} mm: median error {r['median_err_mm']:+.1f} mm, "
@@ -274,18 +276,19 @@ def main(argv: list[str] | None = None) -> int:
     g = v.add_mutually_exclusive_group()
     g.add_argument("--save", metavar="FILE.rrd", help="write a recording instead of opening the viewer")
     g.add_argument("--spawn", action="store_true", help="open the Rerun viewer (default)")
-    b = sub.add_parser("calib-board", help="write calib/board.png: a 10x7 checkerboard (9x6 inner corners)")
-    b.add_argument("--square-mm", type=float, default=25.0)
-    c = sub.add_parser("calib-capture", help="live view on :8070; auto-saves still board pairs from both cameras")
+    sub.add_parser("calib-board", help="write calib/charuco_board.png: the ChArUco board of config hand_eye_board, "
+                   "to print (only needed for a new print)")
+    c = sub.add_parser("calib-capture", help="live view on :8070; auto-saves still ChArUco board pairs from both cameras")
     c.add_argument("--target", type=int, default=25, help="pairs to collect")
     c.add_argument("--fresh", action="store_true", help="delete earlier pairs first")
     s = sub.add_parser("calib-solve", help="stereo calibration from the saved pairs -> calib/stereo.npz")
-    s.add_argument("--square-mm", type=float, required=True, help="measured size of one printed square")
+    s.add_argument("--square-mm", type=float, default=None,
+                   help="measured size of one printed square; default config hand_eye_board.square_mm")
     s.add_argument("--rational", action="store_true", help="8-coefficient lens model (very wide lenses)")
     d = sub.add_parser("depth-live", help="rectified left | depth on :8071, point cloud to Rerun, timings")
     d.add_argument("--no-rerun", action="store_true")
     k = sub.add_parser("depth-check", help="hold the board in view: stereo depth vs true board geometry, in mm")
-    k.add_argument("--square-mm", type=float, required=True)
+    k.add_argument("--square-mm", type=float, default=None, help="default config hand_eye_board.square_mm")
     k.add_argument("--n", type=int, default=5, help="measurements")
     for name, hlp in (("arm-status", "print the arm's joints and tool pose (read-only)"),
                       ("arm-twin", "live Rerun twin of the real arm from its joint readback (read-only)")):
@@ -317,11 +320,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd.startswith("hand-eye-"):
         return _hand_eye(cfg, args)
 
+    if args.cmd.startswith("calib-"):
+        from robot_pick.perception.hand_eye import BoardSpec
+
+        spec = BoardSpec.from_config(cfg)
+        print(f"board: ChArUco {spec.squares[0]}x{spec.squares[1]} squares of {spec.square_mm:g} mm, {spec.dictionary} "
+              "(config.yaml hand_eye_board)")
     if args.cmd == "calib-board":
         from robot_pick.perception.stereo_calib import write_board
 
-        p = write_board(square_mm=args.square_mm)
-        print(f"wrote {p}: print at 100 % (no 'fit to page'), glue flat to card, measure one square in mm")
+        p = write_board(spec)
+        print(f"wrote {p}: print at 100 % (no 'fit to page'), glue flat to card, measure one square in mm;\n"
+              f"if it is not {spec.square_mm:g} mm, set config.yaml hand_eye_board.square_mm (and marker_mm)")
         return 0
     if args.cmd == "calib-capture":
         from robot_pick.perception.camera import StereoCamera
@@ -332,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
                 f.unlink()
         cam = StereoCamera.from_config(cfg)
         try:
-            n = capture(cam, target=args.target)
+            n = capture(cam, spec, target=args.target)
         finally:
             cam.close()
         print(f"{n} pairs in {PAIRS_DIR}")
@@ -340,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "calib-solve":
         from robot_pick.perception.stereo_calib import STEREO_FILE, solve
 
-        res = solve(args.square_mm, rational=args.rational)
+        res = solve(spec, args.square_mm, rational=args.rational)
         print(json.dumps(res, indent=2))
         print(f"saved {STEREO_FILE}")
         return 0

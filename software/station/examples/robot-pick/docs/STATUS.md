@@ -271,11 +271,27 @@ model time only (`scripts/compare_depth_models.py`).
 - Synthetic textures are easy, so the real numbers come from `depth-check`.
 
 **Needs the team:**
-1. Print `calib/board.png` at 100 % and glue it flat. Measure one square.
-2. Run `uv run robot-pick calib-capture` and move the board under the gripper cameras until 25 pairs are
-   saved. Vary distance, tilt and position, and include the 5–30 cm range the arm will work at.
-3. Run `calib-solve --square-mm <measured>`.
-4. Run `depth-check --square-mm <measured>`, which is the P2 acceptance number.
+1. Use the team's ChArUco board (the hand-eye one, `config.yaml` → `hand_eye_board`). Check that a
+   square measures 28 mm; if not, set `hand_eye_board.square_mm`. For a new print, `calib-board` writes
+   `calib/charuco_board.png`.
+2. Run `uv run robot-pick calib-capture --fresh` and move the board under the gripper cameras until 25
+   pairs are saved. Vary distance, tilt and position, and include the 5–30 cm range the arm will work at.
+3. Run `calib-solve`.
+4. Run `depth-check`, which is the P2 acceptance number.
+
+**Stereo calibration switched to the ChArUco board (2026-12-06):** before, it used a plain 10 × 7
+checkerboard, which both cameras had to see whole. That was the hard part of capturing pairs close to
+the gripper. It now uses the same ChArUco board as the hand-eye step:
+- Corners are matched between the two views by their marker ids. A pair needs ≥ 12 corners seen by
+  both cameras, not all on one line, so a patch of the board is enough.
+- Both layouts (legacy and new OpenCV) and both board orientations are read, as in hand-eye. The right
+  view is always read the way the left one was.
+- `depth-check` uses the board too: solvePnP on whatever part is visible.
+- The square size defaults to `hand_eye_board.square_mm`; `--square-mm` only overrides it.
+- Synthetic test: 14 pairs that each see only part of the board recover the 60 mm baseline to 0.1 mm
+  and the 4° toe-in to 0.02°.
+- Pairs of the old checkerboard are no longer read (`calib-solve` says so). The existing
+  `calib/stereo.npz` stays valid: the board only matters while calibrating.
 
 ## P3: hand-eye + touch test (in progress)
 
