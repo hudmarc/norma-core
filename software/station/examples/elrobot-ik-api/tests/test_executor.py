@@ -27,9 +27,9 @@ START = [2048] * 8
 GOALS = {1: 2048 + 400, 2: 2048 - 300, 3: 2048 + 550, 4: 2048 + 60, 5: 2048 - 200, 6: 2048 + 250, 7: 2048 + 700}
 
 
-def make(model, solver, **station_kw):
+def make(model, solver, settings: Settings | None = None, **station_kw):
     st = SimStation(list(START), **station_kw)
-    svc = ArmService(st, model, solver, MotorMapper(model.joint_limits), Settings())
+    svc = ArmService(st, model, solver, MotorMapper(model.joint_limits), settings or Settings())
     st.attach(svc)
     return svc, st
 
@@ -53,8 +53,11 @@ def path_deviation_deg(st, goals, start=START):
 
 # -- synchronized execution -------------------------------------------------------------------------------------
 
+SYNC = Settings(sync_joints=True)  # synchronized joints are a setting (off by default since 7e87fc1)
+
+
 async def test_synchronized_move_reaches_on_the_straight_line(model, solver):
-    svc, st = make(model, solver)
+    svc, st = make(model, solver, SYNC)
     out = await execute(svc)
     assert out.status == "reached", out
     assert path_deviation_deg(st, GOALS) < 0.5
@@ -66,7 +69,7 @@ async def test_synchronized_move_reaches_on_the_straight_line(model, solver):
 async def test_synchronized_move_with_sag_and_lag_stays_on_the_line_and_is_not_stopped(model, solver):
     """P-only sag (25-29 steps measured) and tracking lag must not trip the 5 deg tracking rule; the nudges
     then take out the sag."""
-    svc, st = make(model, solver, lag_tau_s=0.03)
+    svc, st = make(model, solver, SYNC, lag_tau_s=0.03)
     st.servos[2].sag, st.servos[3].sag = 29, 25
     out = await execute(svc)
     assert out.status == "reached", out
@@ -86,7 +89,7 @@ async def test_sag_nudge_of_a_slow_follower_is_replanned_not_crawled(model, solv
     """J2 is a tiny follower (20 steps while J7 moves 700: ~17 steps/s, accel 1 LSB). Its 29-step sag nudge
     must not crawl at those registers (and be mistaken for settled half way)."""
     goals = {2: 2048 + 20, 7: 2048 + 700}
-    svc, st = make(model, solver)
+    svc, st = make(model, solver, SYNC)  # the sync_joints registers are what made these fail
     st.servos[2].sag = 29
     out = await execute(svc, goals)
     assert out.status == "reached", out
@@ -99,7 +102,7 @@ async def test_superseding_a_move_in_flight_stops_it_before_new_registers(model,
     B's registers onto a joint still at ~600 steps/s would need ~1800 steps to stop it."""
     import asyncio
 
-    svc, st = make(model, solver)
+    svc, st = make(model, solver, SYNC)  # the sync_joints registers are what made these fail
     a = asyncio.create_task(execute(svc, {1: 2048 + 900, 7: 2048 + 100}))
     while st.now < 0.6:
         await asyncio.sleep(0)
