@@ -169,3 +169,86 @@ def test_stop_holds_the_arm_and_refuses_every_move_until_cleared():
     assert arm.executed == []
     s.stopped = False  # the next operator request
     assert s.move_to(down(0.16, 0, 0.06))["ok"]
+
+
+# -- work-area sphere (station.yaml) and recorded paths ------------------------------------------
+
+from robot_pick.arm.work_area import WorkArea, load_work_area  # noqa: E402
+
+
+def _q(j, deg):
+    q = Q_READY.copy()
+    q[j] = math.radians(deg)
+    return q
+
+
+def test_target_outside_work_area_sphere_is_blocked():
+    arm = FakeArm()
+    r = safe(arm, work_area=WorkArea(0.20, (0.0, 0.0, 0.0), "t")).move_to(down(0.25, 0, 0.06))  # 25.7 cm out
+    assert not r["ok"] and r["status"] == "blocked" and "work-area" in " ".join(r["problems"])
+    assert arm.executed == []
+
+
+def test_path_leaving_the_work_area_is_blocked_but_coming_back_in_is_not():
+    # zero pose: tool 38.9 cm from the base origin; joint 3 at -20 deg swings it out to 43.6 cm
+    out = FakeArm(q_goal=_q(2, -20))
+    r = safe(out, work_area=WorkArea(0.40, (0.0, 0.0, 0.0), "t")).move_to(down(0.16, 0, 0.06))
+    assert not r["ok"] and any("on the way" in p for p in r["problems"])
+    back = FakeArm(q_goal=_q(2, 20))  # 33.2 cm: starts outside a 35 cm sphere, ends inside
+    assert safe(back, work_area=WorkArea(0.35, (0.0, 0.0, 0.0), "t")).move_to(down(0.16, 0, 0.06))["ok"]
+
+
+def test_no_work_area_means_only_the_box():
+    arm = FakeArm(q_goal=_q(2, -20))
+    assert safe(arm, work_area=None).move_to(down(0.16, 0, 0.06))["ok"]
+
+
+def test_every_checked_move_is_recorded_as_a_path_with_its_status():
+    seen = []
+    s = safe(FakeArm(q_goal=_q(0, 10)), work_area=WorkArea(0.45, (0.0, 0.0, 0.0), "t"))
+    s.on_path = lambda p: seen.append(p["status"])
+    assert s.move_to(down(0.16, 0, 0.06), label="hover")["ok"]
+    p = s.current_path()
+    assert seen == ["planned", "moving", "reached"] and p["label"] == "hover" and p["ok"]
+    assert len(p["tcp_path_m"]) == len(p["waypoints"]) == 25 and p["waypoints"][-1]["s"] == 1.0
+    assert np.allclose(p["tcp_path_m"][0], MODEL.tcp(Q_READY)[:3, 3], atol=1e-4)
+    assert np.allclose(p["goal"]["joints_rad"], _q(0, 10), atol=1e-4)
+    assert p["max_work_area_m"] is not None and p["target"]["position_m"] == [0.16, 0.0, 0.06]
+    s.move_to(down(0.5, 0, 0.06), label="too far")
+    assert s.current_path()["status"] == "blocked" and len(s.paths) == 2 and s.paths[0]["id"] == 1
+
+
+def test_stopped_moves_are_not_recorded():
+    s = safe(FakeArm(), work_area=None)
+    s.stopped = True
+    assert s.move_to(down(0.16, 0, 0.06))["status"] == "stopped" and s.current_path() is None
+
+
+def _station_yaml(tmp_path, text):
+    f = tmp_path / "station.yaml"
+    f.write_text("drivers:\n  system-info: true\n" + text)
+    return {"station": {"config": str(f)}}
+
+
+def test_load_work_area_from_station_yaml(tmp_path):
+    wa = load_work_area(_station_yaml(tmp_path, "work-area:\n  radius-m: 0.3\n  center-m: [0.01, 0, 0]\n"))
+    assert wa.radius_m == 0.3 and wa.center_m == (0.01, 0.0, 0.0) and wa.source.endswith("station.yaml")
+    assert wa.contains([0.31, 0, 0]) and not wa.contains([0.32, 0, 0])
+    assert load_work_area(_station_yaml(tmp_path, "work-area:\n  radius-m: 0.3\n")).center_m == (0.0, 0.0, 0.0)
+    assert load_work_area(_station_yaml(tmp_path, "")) is None
+    assert load_work_area({"station": {"config": str(tmp_path / "missing.yaml")}}) is None
+
+
+@pytest.mark.parametrize("text", ["work-area:\n  radius-m: 0\n", "work-area:\n  radius-m: abc\n",
+                                  "work-area:\n  radius: 0.3\n", "work-area:\n  radius-m: 0.3\n  center-m: [0, 0]\n"])
+def test_bad_work_area_raises(tmp_path, text):
+    with pytest.raises(ValueError):
+        load_work_area(_station_yaml(tmp_path, text))
+
+
+def test_the_station_yaml_in_this_repo_sets_a_work_area_the_ready_pose_fits_in():
+    wa = load_work_area(CFG)
+    ready = np.r_[np.radians(CFG["poses"]["ready"]["joints_deg"]), 0.0]
+    assert wa is not None and wa.contains(MODEL.tcp(ready)[:3, 3])
+    for name in ("home", "above_table", "view"):
+        assert wa.contains(CFG["poses"][name][:3]), name

@@ -2,11 +2,16 @@
 
 Checks, before anything moves (all numbers printed by check.describe()):
   - target tool position inside the workspace box (config safety.workspace_box)
+  - target tool position inside the work-area sphere (station.yaml work-area), and the tool never
+    further out along the path than that (or than where it starts, when it starts outside)
   - IK found by the arm API (which also checks self/table collision at the target and on the path)
   - every arm joint inside its URDF limit minus joint_margin_deg
   - lowest point of the tool and of every link along the joint path above the table by
     min_clearance_m (sampled with our own FK; the arm API's check is the second opinion)
   - per-joint change (max), and duration at the capped speed
+Every move that gets as far as a check is recorded as a path (joint waypoints + the tool point's
+polyline, BASE frame): `paths` (the last PATH_HISTORY), `current_path()`, and on_path(path) on each
+status change (the API's GET /motion/path and the Rerun view use them).
 Real motion also needs real=True (the --real flag) AND a typed confirmation, unless auto=True.
 While the real arm moves, SPACE (or Ctrl+C) sends HOLD: every servo's goal := its present position,
 torque stays on (the arm does not drop). 't' then releases torque (the arm WILL fall: support it).
@@ -18,7 +23,9 @@ import select
 import sys
 import termios
 import threading
+import time
 import tty
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,6 +33,9 @@ import numpy as np
 from robot_pick.arm.driver import Plan, health_problems
 from robot_pick.kin.urdf_model import ARM_JOINTS, RobotModel
 
+PATH_HISTORY = 20  # recorded paths kept for GET /motion/path
+PATH_SAMPLES = 25  # waypoints per recorded path (the straight joint path the servos follow, sampled)
+_UNSET = object()
 STEPS_PER_RAD = 4096 / (2 * math.pi)
 SPEED_MAX = 1500  # arm API clamp (steps/s)
 
@@ -41,20 +51,23 @@ class Check:
     min_clearance_m: float
     lowest_link: str
     speed: int
+    max_work_area_m: float = math.nan  # furthest the tool gets from the work-area centre on the path
 
     def describe(self) -> str:
         p = self.plan.target[:3, 3] * 100
         lines = [f"target tool ({p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}) cm   "
                  f"max joint change {self.max_delta_deg:.1f} deg (joint {self.max_delta_joint})   "
                  f"~{self.duration_s:.1f} s at speed {self.speed}   "
-                 f"min clearance {self.min_clearance_m * 100:.1f} cm ({self.lowest_link})"]
+                 f"min clearance {self.min_clearance_m * 100:.1f} cm ({self.lowest_link})"
+                 + (f"   work area: out to {self.max_work_area_m * 100:.1f} cm" if self.max_work_area_m == self.max_work_area_m else "")]
         lines += [f"  BLOCKED: {x}" for x in self.problems]
         return "\n".join(lines)
 
 
 class SafeArm:
     def __init__(self, arm, model: RobotModel, cfg: dict, *, real: bool = False, auto: bool = False,
-                 confirm=input, out=print):
+                 confirm=input, out=print, work_area=_UNSET):
+        """work_area: a WorkArea, None (no sphere), or left out: station.yaml's (arm/work_area.py)."""
         if not arm.simulated and not real:
             raise ValueError("a real arm needs real=True (the --real flag)")
         s = cfg["safety"]
@@ -70,6 +83,14 @@ class SafeArm:
         self.driven = False  # a real move ran this session: from then on every motor must hold torque
         self.moving = False  # a real motion is running (Ctrl+C in `serve` then sends HOLD)
         self.stopped = False  # the operator pressed Stop: every move is refused until a new request clears it
+        if work_area is _UNSET:
+            from robot_pick.arm.work_area import load_work_area
+
+            work_area = load_work_area(cfg)
+        self.work_area = work_area
+        self.paths: deque[dict] = deque(maxlen=PATH_HISTORY)
+        self._path_seq = 0
+        self.on_path = None  # called with the path dict on every status change
 
     def health(self) -> list[str]:
         """Servo problems on the real arm (none for the twin). Checked before and after every real
@@ -102,6 +123,11 @@ class SafeArm:
                     best, name = T[2, 3], link
         return best, name
 
+    def _tcp_path(self, q0: np.ndarray, q1: np.ndarray, n: int = PATH_SAMPLES) -> tuple[np.ndarray, np.ndarray]:
+        """(n, 8) joint waypoints of the straight joint path and the (n, 3) tool points on it."""
+        qs = np.array([q0 + a * (q1 - q0) for a in np.linspace(0, 1, n)])
+        return qs, np.array([self.model.tcp(q)[:3, 3] for q in qs])
+
     def check(self, plan: Plan) -> Check:
         problems = []
         x, y, z = plan.target[:3, 3]
@@ -109,6 +135,10 @@ class SafeArm:
             lo, hi = self.box[k]
             if not lo <= v <= hi:
                 problems.append(f"target {k} = {v * 100:.1f} cm outside the workspace box [{lo * 100:.0f}, {hi * 100:.0f}] cm")
+        wa = self.work_area
+        if wa is not None and not wa.contains(plan.target[:3, 3]):
+            problems.append(f"target {wa.distance(plan.target[:3, 3]) * 100:.1f} cm from the work-area centre, outside "
+                            f"its {wa.radius_m * 100:.0f} cm sphere (station.yaml work-area.radius-m)")
         if not plan.ok:
             problems.append(f"arm API refused: {plan.reason}")
             return Check(plan, False, problems, 0.0, 0, 0.0, math.nan, "", self.speed)
@@ -125,8 +155,17 @@ class SafeArm:
         start_clear, _ = self._path_clearance(plan.q_start, plan.q_start, n=1)
         if clearance < self.min_clearance and not (start_clear < self.min_clearance and clearance >= start_clear - 1e-4):
             problems.append(f"{link} passes {clearance * 100:.1f} cm above the table (min {self.min_clearance * 100:.0f} cm)")
+        far = math.nan
+        if wa is not None:
+            _, pts = self._tcp_path(plan.q_start, plan.q_goal)
+            dist = [wa.distance(p) for p in pts]
+            far = max(dist)
+            # a tool already outside may come back in, but never go further out
+            if far > max(wa.radius_m, dist[0]) + 1e-4:
+                problems.append(f"the tool would pass {far * 100:.1f} cm from the work-area centre on the way, outside "
+                                f"its {wa.radius_m * 100:.0f} cm sphere")
         duration = float(d.max() * STEPS_PER_RAD / self.speed) if self.speed else math.inf
-        return Check(plan, not problems, problems, dmax, j + 1, duration, clearance, link, self.speed)
+        return Check(plan, not problems, problems, dmax, j + 1, duration, clearance, link, self.speed, far)
 
     # -- motion ------------------------------------------------------------------------------
 
@@ -146,23 +185,73 @@ class SafeArm:
     def _stopped(self) -> dict | None:
         return {"ok": False, "status": "stopped", "problems": ["the operator pressed Stop"]} if self.stopped else None
 
+    # -- recorded paths ------------------------------------------------------------------------
+
+    def _record(self, plan: Plan, c: Check, label: str) -> dict:
+        """A new path entry for a checked plan: what GET /motion/path returns and Rerun draws."""
+        self._path_seq += 1
+        qs, pts = self._tcp_path(plan.q_start, plan.q_goal)
+        now = time.time()
+        r = lambda v: [round(float(x), 5) for x in v]  # noqa: E731
+        path = {
+            "id": self._path_seq, "label": label, "status": "planned" if c.ok else "blocked", "ok": c.ok,
+            "real": self.real, "created_at": now, "updated_at": now,
+            "problems": list(c.problems),
+            "target": {"position_m": r(plan.target[:3, 3]), "matrix": [r(row) for row in plan.target]},
+            "gripper": plan.gripper,
+            "start": {"joints_rad": r(plan.q_start), "tcp_m": r(pts[0])},
+            "goal": {"joints_rad": r(plan.q_goal), "tcp_m": r(pts[-1])},
+            "waypoints": [{"s": round(float(a), 4), "joints_rad": r(q), "tcp_m": r(p)}
+                          for a, q, p in zip(np.linspace(0, 1, len(qs)), qs, pts)],
+            "tcp_path_m": [r(p) for p in pts],
+            "duration_s": None if not math.isfinite(c.duration_s) else round(c.duration_s, 2),
+            "max_joint_delta_deg": round(c.max_delta_deg, 1),
+            "min_clearance_m": None if not math.isfinite(c.min_clearance_m) else round(c.min_clearance_m, 4),
+            "max_work_area_m": None if not math.isfinite(c.max_work_area_m) else round(c.max_work_area_m, 4),
+            "motion": None,
+        }
+        self.paths.append(path)
+        self._notify(path)
+        return path
+
+    def _set_status(self, path: dict, status: str, **extra) -> None:
+        path.update(status=status, updated_at=time.time(), **extra)
+        self._notify(path)
+
+    def _notify(self, path: dict) -> None:
+        if self.on_path is not None:
+            try:
+                self.on_path(path)
+            except Exception:  # drawing must never stop a move
+                pass
+
+    def current_path(self) -> dict | None:
+        return self.paths[-1] if self.paths else None
+
     def _run_plan(self, plan: Plan, label: str = "") -> dict:
         if s := self._stopped():
             return s
         c = self.check(plan)
         self.out(("[SIM] " if not self.real else "[REAL] ") + (f"{label}: " if label else "") + c.describe())
+        path = self._record(plan, c, label)
         if not c.ok:
             return {"ok": False, "status": "blocked", "problems": c.problems}
         if bad := self.health():
+            self._set_status(path, "motor_fault", problems=bad)
             return self._fault(bad, "before this move")
         if self.real and not self.auto:
+            self._set_status(path, "waiting_for_go")
             ans = self.confirm("Type 'go' to move the REAL arm (anything else cancels): ").strip().lower()
             if ans != "go":
+                self._set_status(path, "cancelled")
                 return {"ok": False, "status": "cancelled"}
+        self._set_status(path, "moving")
         motion = self._run_with_estop(lambda: self.arm.execute(plan, self.speed))
         st = motion.get("status")
         if bad := self._after_motion(motion):
+            self._set_status(path, "motor_fault", problems=bad, motion=motion)
             return {**self._fault(bad, f"after this move ({st})"), "motion": motion, "check": c}
+        self._set_status(path, str(st), motion=motion)
         return {"ok": st == "reached", "status": st, "motion": motion, "check": c}
 
     def _after_motion(self, motion: dict) -> list[str]:

@@ -35,7 +35,9 @@ def _yaw(cfg: dict) -> float:
 class Scene:
     """Cameras + depth + detector + object DB + the arm's pose: one observation at a time."""
 
-    def __init__(self, cfg: dict, *, backend: str | None = None, live: bool = True, rerun: bool = False):
+    def __init__(self, cfg: dict, *, backend: str | None = None, live: bool = True, rerun: bool = False,
+                 progress=None):
+        """progress(stage, note=None): called as each loading stage starts (app/models.py LoadProgress.stage)."""
         from robot_pick.arm.driver import RealArm
         from robot_pick.memory.db import ObjectDB
         from robot_pick.perception.camera import StereoCamera
@@ -43,19 +45,30 @@ class Scene:
         from robot_pick.perception.hand_eye import load_T_tool_cam
         from robot_pick.perception.stereo_depth import StereoDepth
 
+        step = progress or (lambda name, note=None: None)
         if backend:
             cfg = {**cfg, "detect": {**cfg["detect"], "backend": backend}}
         self.cfg = cfg
+        step("arm")
         api = cfg["arm_api"]["url"].replace("localhost", "127.0.0.1")
         self.arm = RealArm(api, cfg["arm_api"]["arm_id"])  # read-only here: state() for the camera pose
+        step("hand_eye")
         self.T_tool_cam = load_T_tool_cam()
+        step("depth")
         self.depth = StereoDepth(cfg)
         print(f"detector: {cfg['detect']['backend']} (loading...)")
+        from robot_pick.app.models import detector_cached
+
+        cached = detector_cached(cfg, cfg["detect"]["backend"])
+        step("detector", None if cached is not False else "downloading the weights first (first use)")
         self.detector = make_detector(cfg)
+        step("cameras")
         self.cam = StereoCamera.from_config(cfg)
+        step("memory")
         self.db = ObjectDB()
         from robot_pick.perception.objects import load_self_mask
 
+        step("self_mask")
         self.self_mask, self.mask_gripper = load_self_mask()
         if self.self_mask is None:
             print("WARNING: no self mask (calib/self_mask.npz): the jaws may be taken for objects. Run self-mask.")
@@ -670,6 +683,8 @@ def add_commands(sub) -> None:
     sv.add_argument("--port", type=int, default=8030)
     sv.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     sv.add_argument("--real", action="store_true", help="tools move the REAL arm (each move asks for 'go' in this terminal)")
+    sv.add_argument("--no-preload", action="store_true", help="load the cameras and models on the first call, "
+                    "not at startup (GET /model/progress shows the loading)")
     sv.add_argument("--auto", action="store_true", help="with --real: moves run WITHOUT asking for 'go' (chat box: "
                     "a message alone moves the arm; Stop on the page holds it)")
     ag = sub.add_parser("agent", help="talk to Claude, which uses the robot tools. Simulated motion unless --real")

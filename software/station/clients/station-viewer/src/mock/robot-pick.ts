@@ -9,6 +9,10 @@
 // The chat (POST /chat) is answered by a scripted stand-in for Claude, not the model: it understands
 // "pick the red ball", "find/where is ...", "what do you see", "put it down" and "go home", and runs the
 // same tools the real agent would, one step at a time, so the page's live steps and STOP can be tried.
+//
+// GET /model, /model/progress, /motion/path, /work-area answer in the real shapes. The model load is
+// simulated (a few seconds through the real stages, from construction or POST /model/load). The mock has
+// no kinematics: a recorded path is the tool point in a straight line, and its joints_rad are null.
 
 export interface MockResponse {
   status: number;
@@ -54,6 +58,19 @@ const REACH_M: [number, number] = [0.09, 0.155]; // config.yaml touch.reach_r_m
 const MAX_OPEN_M = 0.05; // config.yaml grasp.max_open_mm
 const STATUSES: Status[] = ['present', 'remembered', 'gone'];
 const SCAN_ANGLES_DEG = [-40, -20, 0, 20, 40];
+type Vec3 = [number, number, number];
+const HOME: Vec3 = [0.16, 0.0, 0.06]; // config.yaml poses.home
+const VIEW: Vec3 = [0.12, 0.0, 0.08]; // config.yaml poses.view
+const WORK_AREA = { shape: 'sphere', radius_m: 0.4, center_m: [0, 0, 0], frame: 'BASE', units: 'm',
+  source: 'mock (the real one: software/station/bin/station/station.yaml work-area)' };
+const PATH_HISTORY = 20;
+const PATH_SAMPLES = 25;
+// app/models.py STAGES, with the seconds one real load took (grounding_dino); the mock runs them 3x faster
+const LOAD_STAGES: [string, string, number][] = [
+  ['arm', 'arm API connection (camera pose)', 0.0], ['hand_eye', 'hand-eye calibration', 0.01],
+  ['depth', 'stereo depth model', 1.22], ['detector', 'object detector', 10.17], ['cameras', 'stereo cameras', 5.74],
+  ['memory', 'object memory', 0.0], ['self_mask', 'self mask', 0.01],
+];
 
 // tests/test_tools.py: _obs("ball", 0.12, 0.02), _obs("cube", 0.25, 0.0, colour="blue"),
 // _obs("cup", 0.13, -0.04, colour="green", size=(0.09, 0.09, 0.08)); default size (0.04, 0.035, 0.03).
@@ -147,7 +164,7 @@ export class MockRobotPick {
   private nextObjectId = 1;
   private plans = new Map<string, { objectId: number; label: string }>();
   private nPlans = 0;
-  private held: { label: string; objectId: number } | null = null;
+  private held: { label: string; objectId: number; x: number; y: number; z: number } | null = null;
   private nLooks = 0;
   private running: string | null = null;
   private autolook = {
@@ -165,10 +182,15 @@ export class MockRobotPick {
   private chatCancelled = false;
   private stopped = false;
   private readonly delayScale: number;
+  private loadStartedAt = 0; // ms
+  private tool: Vec3 = [...VIEW];
+  private paths: Json[] = [];
+  private nPaths = 0;
 
   /** delayScale: 0 makes every simulated call instant (tests). */
   constructor({ delayScale = 1 }: { delayScale?: number } = {}) {
     this.delayScale = delayScale;
+    this.loadStartedAt = Date.now();
     this.look(); // the real server shows the last pictures of an earlier run; start with one look
   }
 
@@ -200,9 +222,28 @@ export class MockRobotPick {
             auto: false,
             chat_running: this.chatRunning,
             stopped: this.stopped,
+            models: this.loadProgress().state,
           });
         case '/chat':
           return json(200, { ok: true, running: this.chatRunning, events: [...this.chatEvents] });
+        case '/model/progress':
+          return json(200, { ok: true, ...this.loadProgress() });
+        case '/model': {
+          const p = this.loadProgress();
+          const loaded = p.state === 'ready';
+          return json(200, {
+            ok: true, state: p.state, percent: p.percent,
+            detector: { backend: 'mock', loaded, model: null, device: loaded ? 'cpu' : null, weights_on_disk: null },
+            depth: { model: 'crestereo', size: '240x320', loaded, file: loaded ? 'mock' : null, providers: loaded ? ['CPUExecutionProvider'] : null },
+            agent: { model: 'mock Claude (scripted)', started: this.chatEvents.length > 0,
+              note: "Claude runs on Anthropic's API; it starts with the first chat message" },
+          });
+        }
+        case '/motion/path':
+          return json(200, { ok: true, frame: 'BASE', units: 'm', real: false,
+            current: this.paths.at(-1) ?? null, recent: this.paths.slice(0, -1), work_area: WORK_AREA });
+        case '/work-area':
+          return json(200, { ok: true, work_area: WORK_AREA });
         case '/':
           return { status: 200, contentType: 'text/plain; charset=utf-8', body: 'Mock robot-pick API (npm run mock).\n' };
         case '/tools':
@@ -232,6 +273,7 @@ export class MockRobotPick {
     const a = args as Json;
 
     if (path === '/autolook') return this.setAutolook(a);
+    if (path === '/model/load') return json(200, { ok: true, ...this.loadProgress() }); // loading since start
     if (path === '/stop') {
       this.stopped = true;
       this.chatCancelled = true;
@@ -287,7 +329,9 @@ export class MockRobotPick {
       case 'execute': return this.execute(String(args.plan_id ?? ''));
       case 'put_down': return this.putDown();
       case 'scan_workspace': return this.scanWorkspace();
-      case 'go_home': return { ok: true, simulated: true };
+      case 'go_home':
+        this.moveTool('home', HOME);
+        return { ok: true, simulated: true };
       default: return { ok: false, error: `unknown tool '${name}'` };
     }
   }
@@ -445,7 +489,14 @@ export class MockRobotPick {
     this.plans.delete(planId);
     if (!plan) return { ok: false, error: `no plan '${planId}' (plans are used once): call plan_grasp` };
     if (this.held) return { ok: false, error: `already holding the ${this.held.label}: put_down first` };
-    this.held = { label: plan.label, objectId: plan.objectId };
+    const o = this.objects.find((x) => x.id === plan.objectId);
+    if (o) {
+      this.moveTool('above it, to look again', [o.x, o.y, VIEW[2]]);
+      this.moveTool('pre-grasp, above it', [o.x, o.y, Math.max(o.topZ + 0.02, 0.045)]);
+      this.moveTool('down to grasp height', [o.x, o.y, Math.max(o.topZ - 0.015, 0.012)]);
+      this.moveTool('lift', [o.x, o.y, VIEW[2]]);
+    }
+    this.held = { label: plan.label, objectId: plan.objectId, x: o?.x ?? VIEW[0], y: o?.y ?? VIEW[1], z: o ? Math.max(o.topZ - 0.015, 0.012) : 0.02 };
     return {
       ok: true,
       picked: true,
@@ -460,7 +511,10 @@ export class MockRobotPick {
 
   private putDown(): Json {
     if (!this.held) return { ok: false, error: 'not holding anything I picked' };
-    const label = this.held.label;
+    const { label, x, y, z } = this.held;
+    this.moveTool('above where it was', [x, y, VIEW[2]]);
+    this.moveTool('lower it', [x, y, z + 0.005]);
+    this.moveTool('lift away', [x, y, VIEW[2]]);
     this.held = null;
     return { ok: true, put_down: label };
   }
@@ -471,6 +525,8 @@ export class MockRobotPick {
     let seen: MockObject[] = [];
     for (const deg of SCAN_ANGLES_DEG) {
       const name = `${deg >= 0 ? '+' : ''}${deg} deg`;
+      const a = (deg * Math.PI) / 180;
+      this.moveTool(`scan view ${name}`, [VIEW[0] * Math.cos(a), VIEW[0] * Math.sin(a), VIEW[2]]);
       if (views.length) {
         views.push({ view: name, looked: false, reason: 'simulated move (cameras did not move)' });
         continue;
@@ -478,6 +534,7 @@ export class MockRobotPick {
       seen = this.look();
       views.push({ view: name, looked: true, objects: seen.map((o) => o.id), frame: `mock/observe_${this.nLooks}.jpg` });
     }
+    this.moveTool('view', VIEW);
     return {
       ok: true,
       simulated: true,
@@ -489,6 +546,59 @@ export class MockRobotPick {
   }
 
   // -- simulation ----------------------------------------------------------------------------------
+
+  /** app/models.py LoadProgress.snapshot(), for a load that started at construction. */
+  private loadProgress(): Json {
+    const scale = this.delayScale / 3;
+    const elapsed = (Date.now() - this.loadStartedAt) / 1000;
+    const total = LOAD_STAGES.reduce((t, [, , sec]) => t + sec, 0) * scale;
+    let t0 = 0;
+    let running: Json | null = null;
+    const stages = LOAD_STAGES.map(([name, label, sec]) => {
+      const dur = sec * scale;
+      const start = t0;
+      t0 += dur;
+      const state = elapsed >= start + dur ? 'done' : elapsed >= start ? 'running' : 'pending';
+      const st: Json = { name, label, state, seconds: state === 'done' ? round(dur, 2) : null,
+        expected_s: round(dur, 1), measured: true };
+      if (state === 'running') {
+        st.elapsed_s = round(elapsed - start, 1);
+        running = st;
+      }
+      return st;
+    });
+    const ready = elapsed >= total;
+    const cur = running as Json | null;
+    return {
+      state: ready ? 'ready' : 'loading', progress: ready ? 1 : round(Math.min(elapsed / total, 0.99), 3),
+      percent: ready ? 100 : Math.round(Math.min(elapsed / total, 0.99) * 100), backend: 'mock',
+      stage: cur ? cur.name : null, stage_label: cur ? cur.label : null,
+      elapsed_s: round(Math.min(elapsed, total), 1), remaining_s: ready ? null : round(total - elapsed, 1),
+      estimate_from: 'last load', stages, notes: {}, error: null,
+    };
+  }
+
+  /** A simulated move of the tool point, recorded like SafeArm records a checked path (no joints). */
+  private moveTool(label: string, to: Vec3): void {
+    const from = this.tool;
+    const pts = Array.from({ length: PATH_SAMPLES }, (_, i) => {
+      const s = i / (PATH_SAMPLES - 1);
+      return [0, 1, 2].map((k) => round(from[k] + s * (to[k] - from[k]), 5)) as Vec3;
+    });
+    const now = Date.now() / 1000;
+    this.nPaths += 1;
+    this.paths.push({
+      id: this.nPaths, label, status: 'reached', ok: true, real: false, created_at: now, updated_at: now, problems: [],
+      target: { position_m: to, matrix: null }, gripper: null,
+      start: { joints_rad: null, tcp_m: pts[0] }, goal: { joints_rad: null, tcp_m: pts[PATH_SAMPLES - 1] },
+      waypoints: pts.map((p, i) => ({ s: round(i / (PATH_SAMPLES - 1), 4), joints_rad: null, tcp_m: p })),
+      tcp_path_m: pts, duration_s: 0, max_joint_delta_deg: null, min_clearance_m: null,
+      max_work_area_m: round(Math.max(...pts.map((p) => Math.hypot(...p))), 4),
+      motion: { status: 'reached', duration_ms: 0, simulated: true },
+    });
+    if (this.paths.length > PATH_HISTORY) this.paths.shift();
+    this.tool = [...to];
+  }
 
   /** One observation: every fixture object on the table is seen (re-added after /reset). */
   private look(): MockObject[] {

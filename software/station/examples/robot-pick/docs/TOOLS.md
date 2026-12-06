@@ -44,6 +44,9 @@ t.close()
 
 ## HTTP API
 
+The full reference, with every endpoint's request and answer and how to use them together, is
+[API.md](API.md). In short:
+
 Start the server with `uv run robot-pick serve [--real [--auto]] [--backend yolo_world] [--port 8030]`. It
 listens on 127.0.0.1 only and runs one tool at a time. With `--real`, every real move waits for `go` in
 the terminal; `--real --auto` runs them without asking (use the page's **STOP**).
@@ -61,14 +64,22 @@ the terminal; `--real --auto` runs them without asking (use the page's **STOP**)
 - `POST /reset` forgets every object, observation and open plan, and clears the Rerun view. The arm
   does not move. It is not an agent tool.
 - `POST /rerun` opens the Rerun 3D viewer on the computer running the server, or reuses an open one.
+  It shows the table, the work-area sphere, the last and every later observation (point cloud,
+  objects), each planned arm path as it is planned, and the arm twin following the real arm.
+- `GET /model` says which models are configured and loaded: the detector (backend, weights, device),
+  the stereo depth net, and the Claude model. `GET /model/progress` shows the loading (state, percent,
+  stage, seconds left). `serve` starts loading at startup unless `--no-preload` is given;
+  `POST /model/load` starts it on demand.
+- `GET /motion/path` returns the current planned arm path, with its status, and the recent ones. Each
+  is the tool point's polyline and the joint waypoints, in the BASE frame.
+- `GET /work-area` returns the work-area sphere, which is set in the Station's
+  `bin/station/station.yaml` (`work-area.radius-m`). The safety layer refuses moves that leave it.
 - `POST /chat` with `{"message": "pick the red strawberry"}`: Claude (the agent below) runs the tools
   until it is done and returns `{reply, events}`. `GET /chat` returns the conversation with every tool
   step, while it runs too; `POST /chat/reset` starts a new one. Needs `ANTHROPIC_API_KEY` (or
   `ant auth login`) in the terminal that starts `serve`.
 - `POST /stop` holds the arm where it is (torque stays on), stops the chat after the current step, and
   refuses every move, a failing pick's recovery lift included, until the next chat message or tool call.
-  It shows the table, the last and every later observation (point cloud, objects), and the arm
-  twin following the real arm.
 - `GET /depth.jpg` returns the last depth map in colour (near red, far blue, no depth black).
 - `GET /anaglyph.jpg` returns the last rectified pair overlaid: left in blue, right in red.
 

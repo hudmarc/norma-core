@@ -459,3 +459,164 @@ def test_stop_cancels_the_chat_and_holds_the_arm(tools):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# -- model loading, which model, motion path, work area ------------------------------------------
+
+class SlowScene:
+    """Stands in for app/scene.Scene: goes through the stages, waits for `release`."""
+    release = None
+
+    def __init__(self, cfg, *, backend=None, live=True, progress=None):
+        for name in ("arm", "hand_eye", "depth", "detector"):
+            progress(name)
+        SlowScene.release.wait(5)
+        progress("cameras")
+        self.db = ObjectDB(":memory:")
+        self.detector = NS(device="cpu")
+        self.depth = NS(model=NS(path="models/crestereo/x.onnx", session=NS(get_providers=lambda: ["CPUExecutionProvider"])))
+        self.rerun, self.last_log = False, None
+
+
+class BrokenScene:
+    def __init__(self, cfg, *, backend=None, live=True, progress=None):
+        progress("arm")
+        raise ConnectionError("arm API not running")
+
+
+@pytest.fixture
+def times_file(tmp_path, monkeypatch):
+    import robot_pick.app.models as models
+
+    monkeypatch.setattr(models, "TIMES_FILE", tmp_path / "times.json")
+    return tmp_path / "times.json"
+
+
+def test_load_progress_runs_through_the_stages_and_remembers_their_times(tools, times_file, monkeypatch):
+    import robot_pick.app.scene as scene
+
+    SlowScene.release = threading.Event()
+    monkeypatch.setattr(scene, "Scene", SlowScene)
+    assert tools.loading.snapshot()["state"] == "idle"
+    first = tools.load_models()
+    time.sleep(0.1)
+    p = tools.loading.snapshot()
+    assert first["state"] == "loading" and p["stage"] == "detector" and 0 < p["progress"] < 1
+    assert [s["state"] for s in p["stages"][:4]] == ["done", "done", "done", "running"]
+    assert p["estimate_from"] == "defaults" and p["remaining_s"] > 0
+    assert tools.load_models()["state"] == "loading"  # a second call does not start a second load
+    SlowScene.release.set()
+    assert isinstance(tools.scene, SlowScene)  # waits for the load
+    p = tools.loading.snapshot()
+    assert p["state"] == "ready" and p["percent"] == 100 and all(s["state"] == "done" for s in p["stages"])
+    assert set(json.loads(times_file.read_text())[CFG["detect"]["backend"]]) >= {"detector", "cameras"}
+    other = RobotTools(CFG, db=ObjectDB(":memory:"), live=False)
+    other.loading.start(CFG["detect"]["backend"])
+    assert other.loading.snapshot()["estimate_from"] == "last load"
+
+
+def test_failed_load_reports_the_error_and_the_next_call_retries(tools, times_file, monkeypatch):
+    import robot_pick.app.scene as scene
+
+    monkeypatch.setattr(scene, "Scene", BrokenScene)
+    r = tools.call("refresh_view", {"look_for": []})
+    assert not r["ok"] and "arm API not running" in r["error"]
+    p = tools.loading.snapshot()
+    assert p["state"] == "error" and "arm API not running" in p["error"] and p["stages"][0]["state"] == "failed"
+    SlowScene.release = threading.Event()
+    SlowScene.release.set()
+    monkeypatch.setattr(scene, "Scene", SlowScene)
+    tools.load_models(wait=True)
+    assert tools.loading.snapshot()["state"] == "ready"
+
+
+def _serve_api(tools):
+    from robot_pick.app.api import make_server
+
+    httpd = make_server(tools, 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def _get(base, path):
+    return json.load(urllib.request.urlopen(f"{base}{path}"))
+
+
+def test_model_endpoints(tools, times_file, monkeypatch):
+    import robot_pick.app.scene as scene
+
+    SlowScene.release = threading.Event()
+    monkeypatch.setattr(scene, "Scene", SlowScene)
+    httpd, base = _serve_api(tools)
+    try:
+        m = _get(base, "/model")
+        backend = CFG["detect"]["backend"]
+        assert m["state"] == "idle" and m["detector"]["backend"] == backend and not m["detector"]["loaded"]
+        assert m["depth"]["model"] == CFG["depth"]["model"] and m["agent"]["model"] and not m["agent"]["started"]
+        req = urllib.request.Request(f"{base}/model/load", data=b"", method="POST")
+        assert json.load(urllib.request.urlopen(req))["state"] == "loading"
+        time.sleep(0.1)
+        p = _get(base, "/model/progress")
+        assert p["state"] == "loading" and p["stage"] == "detector" and len(p["stages"]) == 7
+        assert _get(base, "/status")["models"] == "loading"
+        SlowScene.release.set()
+        tools._load_thread.join(5)
+        m = _get(base, "/model")
+        assert m["state"] == "ready" and m["detector"]["loaded"] and m["detector"]["device"] == "cpu"
+        assert m["depth"]["loaded"] and m["depth"]["file"].endswith(".onnx")
+        assert m["depth"]["providers"] == ["CPUExecutionProvider"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_motion_path_and_work_area_endpoints(tools):
+    from pathlib import Path
+
+    from robot_pick.arm.driver import down
+    from robot_pick.arm.safety import SafeArm
+    from robot_pick.arm.work_area import WorkArea
+    from robot_pick.kin.urdf_model import RobotModel
+    from test_safety import FakeArm
+
+    tools.work_area = WorkArea(0.4, (0.0, 0.0, 0.0), "station.yaml")
+    httpd, base = _serve_api(tools)
+    try:
+        r = _get(base, "/motion/path")
+        assert r["current"] is None and r["recent"] == [] and r["frame"] == "BASE"
+        assert r["work_area"]["radius_m"] == 0.4
+        model = RobotModel.from_file(Path(__file__).with_name("elrobot_model.urdf"))
+        tools._safe = SafeArm(FakeArm(), model, CFG, out=lambda *_: None, work_area=tools.work_area)
+        tools._safe.move_to(down(0.16, 0, 0.06), label="first")
+        tools._safe.move_to(down(0.16, 0.02, 0.06), label="second")
+        r = _get(base, "/motion/path")
+        assert r["current"]["label"] == "second" and r["current"]["status"] == "reached"
+        assert [p["label"] for p in r["recent"]] == ["first"] and len(r["current"]["tcp_path_m"]) == 25
+        wa = _get(base, "/work-area")["work_area"]
+        assert wa == {"shape": "sphere", "radius_m": 0.4, "center_m": [0.0, 0.0, 0.0], "frame": "BASE",
+                      "units": "m", "source": "station.yaml"}
+        tools.work_area = None
+        r = _get(base, "/work-area")
+        assert r["work_area"] is None and "workspace box" in r["note"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_rerun_drawing_of_work_area_and_paths():
+    import rerun as rr
+
+    from robot_pick.app import viz
+    from robot_pick.arm.work_area import WorkArea
+
+    rr.init("robot_pick_test")
+    rr.memory_recording()
+    strips = viz.work_area_lines((0.0, 0.0, 0.0), 0.4)
+    pts = np.vstack(strips)
+    assert np.allclose(np.linalg.norm(pts, axis=1), 0.4) and pts[:, 2].min() >= -1e-9  # on the sphere, above the table
+    viz.log_work_area(WorkArea(0.4, (0.0, 0.0, 0.0), "t"))
+    viz.log_work_area(None)
+    path = {"id": 2, "label": "hover", "status": "moving", "tcp_path_m": [[0.1, 0, 0.1], [0.12, 0, 0.08]],
+            "target": {"position_m": [0.12, 0, 0.08]}}
+    viz.log_motion(path, [{**path, "id": 1, "status": "reached"}, path])
+    viz.log_motion(None)

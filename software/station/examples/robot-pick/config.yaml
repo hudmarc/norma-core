@@ -6,6 +6,8 @@ station:
   url: ws://localhost:8889/api        # protobuf over WebSocket (normfs queues)
   ui: http://localhost:8889
   data_dir: ../../bin/station         # holds station.yaml + station_data (the frozen arm calibration)
+                                      # station.yaml's work-area (sphere radius) limits every move
+                                      # (arm/work_area.py); `config:` here would point at another station.yaml
 
 arm_api:                              # elrobot-ik (../elrobot-ik-api): IK, collision check, motion
   url: http://localhost:8020/api/v1
@@ -21,6 +23,7 @@ safety:                               # enforced by arm/safety.py (SafeArm): eve
   joint_margin_deg: 5                 # stay this far inside each URDF joint limit
   speed_fraction: 0.2                 # of the API's max servo speed 1500 -> 300 steps/s (~26 deg/s)
   workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.01, 0.30]}   # tool point, BASE frame, m
+  # plus the work-area sphere from the Station's station.yaml (work-area.radius-m), target and path
   min_clearance_m: 0.01               # tool and every link origin above the table along the path
   max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
 
