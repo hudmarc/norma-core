@@ -163,6 +163,10 @@ def emote(names, cfg: dict | None = None) -> bool:
         if _state["latched"]:
             print(f"  emote skipped: latched off ({_state['latched']})")
             return False
+        latch = _path(str(s["latch"]))
+        if latch.exists():  # an earlier run aborted an emote (any process): the runner would refuse anyway
+            print(f"  emote skipped: latched off after an abort; look at the second arm, then delete {latch}")
+            return False
         with _lock:
             p = _state["proc"]
             if p is not None and p.poll() is None:

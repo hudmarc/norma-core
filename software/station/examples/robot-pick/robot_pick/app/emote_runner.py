@@ -21,7 +21,8 @@ Write order (the operator's rule: target := present before any torque-on; a goal
      mirroring and the frame are checked again before every goal pack.
 The start is each motor's goal register when torque is on (the present position sags under load: returning to it
 would creep the arm down with every emote), the present position when it was off. The last keyframe is the start.
-On a stall (a motor not within stall_tol of its target in time), a fault, mirroring appearing or a lost station mid-
+On a stall (in time, a motor still further from its target than half its own move, at least 2 x tol, at most
+stall_tol), a fault, mirroring appearing or a lost station mid-
 emote: goal := present on the emote motors (hold where they are), exit 3, and a latch file stops later emotes until
 someone has looked at the arm and deleted it. Torque is never switched off (the arm would fall).
 
@@ -197,6 +198,9 @@ async def run(bus, spec: dict, log=print) -> int:
             await bus.send([("speed", {m: speed for m in ids}), ("accel", {m: accel for m in ids})])
             await bus.send([("goal", dict(goals))])
             dist = max(abs(goals[m] - cur[m]) for m in ids)
+            # stalled = further off than half its own move (a 57-step move that did not start at all is a stall,
+            # not sag), at least 2 x tol (a still motor holding under load), at most stall_tol
+            limit = {m: min(stall_tol, max(2 * tol, abs(goals[m] - cur[m]) // 2)) for m in ids}
             t_max = 0.6 + 2.0 * dist / speed + speed / (accel * 100.0)
             t_end = bus.clock() + t_max
             while True:
@@ -211,7 +215,7 @@ async def run(bus, spec: dict, log=print) -> int:
                 if max(err.values()) <= tol:
                     break
                 if bus.clock() > t_end:
-                    far = {m: e for m, e in err.items() if e > stall_tol}
+                    far = {m: e for m, e in err.items() if e > limit[m]}
                     if far:
                         raise Abort(f"stalled at keyframe {k}: motors {far} steps short after {t_max:.1f} s")
                     break  # sag under load, within stall_tol: carry on

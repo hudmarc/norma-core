@@ -252,6 +252,31 @@ def test_stall_holds_where_it_is():
     assert last[0][0] == "goal" and last[0][1] == {m: bus.m[m].pos for m in (4, 6)}
 
 
+def test_a_small_move_that_does_not_start_is_a_stall_not_sag():
+    bus = FakeBus(stall={4: 1000})  # J4's 57-step part of the nod never moves (below stall_tol 60 on its own)
+    rc, lines = run(bus, spec(["nod"]))
+    assert rc == R.ABORTED and "stalled" in " ".join(lines)
+
+
+def test_sag_within_half_the_move_carries_on():
+    bus = FakeBus(stall={6: 40})  # 40 short of a 114-step move: sag on a weak servo
+    assert run(bus, spec(["nod"]))[0] == R.OK
+
+
+def test_a_latch_file_stops_events_before_any_subprocess(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise AssertionError("no subprocess while latched")
+
+    monkeypatch.setattr(emotes.subprocess, "Popen", boom)
+    monkeypatch.setattr(emotes, "_state", {"proc": None, "latched": ""})
+    latch = tmp_path / "latched"
+    latch.write_text("x")
+    py = tmp_path / "python"
+    py.write_text("")
+    cfg = cfg_with(enabled=True, python=str(py), latch=str(latch), log=str(tmp_path / "e.log"))
+    assert emotes.event(cfg, "in_cup") is False
+
+
 def test_mirroring_starting_mid_emote_aborts_and_holds():
     bus = FakeBus(mirroring_after=1)
     rc, _ = run(bus, spec(["shake"]))
