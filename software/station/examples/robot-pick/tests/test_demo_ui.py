@@ -51,6 +51,7 @@ def setup(tmp_path, monkeypatch):
         def log_message(self, *a):
             pass
 
+    monkeypatch.setattr(demo_ui, "other_robot_pick", lambda: "")  # a real run on this machine must not decide the test
     srv = HTTPServer(("127.0.0.1", 0), Hold)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     runner = demo_ui.Runner([sys.executable, str(fake), str(events)], f"http://127.0.0.1:{srv.server_port}/hold", None)
