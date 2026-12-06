@@ -416,3 +416,69 @@ def jsonable(o):
     if isinstance(o, (float, np.floating)):
         return finite(o)
     return o
+
+
+# -- shared detectors (bench.py and stopcheck.py) ------------------------------------------------------------------
+
+def torque_off_commands(s: Session) -> list[tuple[float, set[int] | None]]:
+    """(t, motors) of every command that switches torque off: a 0x28 write of 0 (motors = those written 0), or a
+    station flow that switches torque itself (calibration, reset: motors = None, meaning all)."""
+    out = []
+    for r in s.cmd:
+        if r.get("kind") in TORQUE_SELF_KINDS:
+            out.append((r["t"], None))
+            continue
+        if r.get("address") != ADDR_TORQUE:
+            continue
+        off = {i for i, v in cmd_writes(r).items() if v == 0}
+        if off:
+            out.append((r["t"], off))
+    return out
+
+
+def torque_drops(s: Session, sv: Servo, *, before_s: float = 0.5, after_s: float = 0.25,
+                 sag_window_s: float = 1.0) -> list[dict]:
+    """Every motor whose torque reads 1 then 0 (frames where the motor is missing/truncated are skipped).
+
+    commanded: a torque-off command for that motor was logged within [-before_s, +after_s] of the first torque-off
+    frame. Two-sided because cmd records carry the logger's poll time (up to ~100 ms after the send), so a command
+    can be logged after the frame that already shows its effect. Uncommanded drops are collapse candidates.
+    """
+    offs = torque_off_commands(s)
+    tq = sv.f["torque"]
+    out = []
+    for c in range(8):
+        last, on_since = None, None
+        for k in range(len(sv)):
+            v = tq[k, c]
+            if not np.isfinite(v):
+                continue
+            if v >= 1 and last != 1:
+                on_since = float(sv.t[k])
+            if v == 0 and last == 1:
+                t = float(sv.t[k])
+                cmd_t = next((tc for tc, ms in offs if t - before_s <= tc <= t + after_s and (ms is None or c + 1 in ms)),
+                             None)
+                win = sv.window(t, t + sag_window_s)
+                sag = None
+                if len(win) and np.isfinite(sv.q[k, c]) and np.isfinite(sv.q[win, c]).any():
+                    sag = float(np.degrees(np.nanmax(np.abs(sv.q[win, c] - sv.q[k, c]))))
+                elif len(win) and np.isfinite(sv.f["pos"][k, c]):
+                    sag = float(np.nanmax(step_distance(sv.f["pos"][win, c], sv.f["pos"][k, c])) * STEP_DEG)
+                out.append({"t": t, "motor": c + 1, "commanded": cmd_t is not None, "cmd_t": cmd_t,
+                            "held_s": None if on_since is None else round(t - on_since, 3),
+                            "sag_deg_1s": sag, "cmd_stream": bool(s.cmd)})
+            last = int(v >= 1)
+    out.sort(key=lambda d: d["t"])
+    return out
+
+
+def frame_gaps(sv: Servo) -> np.ndarray:
+    """Host-time gaps (ms) between consecutive servo frames."""
+    return np.diff(sv.t) * 1000.0 if len(sv) > 1 else np.zeros(0)
+
+
+def percentile(x, p: float) -> float | None:
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    return float(np.percentile(x, p)) if len(x) else None
