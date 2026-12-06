@@ -550,8 +550,12 @@ def release_over_rim(cfg: dict, safe, container) -> dict:
     keep = _keepouts(cfg, None, "out")
     for z, tilt, q, off in cands[:40]:
         q[6] = q_now[6]
-        q_rise, q_drop, q_away = q.copy(), q.copy(), q.copy()
-        q_rise[0], q_drop[0], q_away[0] = q_now[0], bearing - off, 0.0
+        q_drop, q_away = q.copy(), q.copy()
+        q_drop[0], q_away[0] = bearing - off, 0.0
+        # rise into the folded, upright look posture first (wrist kept): lifting straight from the low, stretched-out
+        # lift into the drop posture overloaded J2 (20 % output, crawled, declared blocked 481 steps short, 2026-12-06)
+        q_rise = np.radians(cfg["poses"]["look"]["joints_deg"])
+        q_rise[6] = q_now[6]
         sim.arm.q = q_now.copy()
         ok = True
         for qq in (q_rise, q_drop, q_away):
@@ -567,7 +571,7 @@ def release_over_rim(cfg: dict, safe, container) -> dict:
         print(f"  release over the rim: tips {z * 100:.1f} cm (model), {tilt:.0f} deg tilt; rim {container.top_z * 100:.1f} cm; "
               f"the object falls ~{fall * 100:.0f} cm inside (the lowest this arm can release over this rim)")
         sp = into.get("drop_speed_fraction", 0.15)
-        steps = [("up beside it", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up beside it"), sp)),
+        steps = [("up to the look posture", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up to the look posture"), sp)),
                  ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
                  ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
                  ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from it"), sp))]
