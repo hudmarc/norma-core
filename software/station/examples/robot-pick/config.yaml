@@ -27,6 +27,7 @@ safety:                               # enforced by arm/safety.py (SafeArm): eve
   # plus the work-area sphere from the Station's station.yaml (work-area.radius-m), target and path
   min_clearance_m: 0.01               # tool and every link origin above the table along the path
   max_joint_delta_deg: 120            # bigger single moves must go via an intermediate pose
+  max_joint_delta_deg_by_joint: {1: 170, 7: 170}   # base turn (made at the folded look height) and wrist roll
 
 poses:                                # named tool poses, gripper pointing down: [x, y, z, yaw] (m, rad)
   # IK scan (2026-12-05): with the gripper vertical the tool reaches z <= ~0.10 m (x 0.10-0.16), but

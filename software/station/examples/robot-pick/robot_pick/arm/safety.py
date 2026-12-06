@@ -77,6 +77,9 @@ class SafeArm:
         self.min_clearance = s.get("min_clearance_m", 0.01)
         self.speed = int(round(s.get("speed_fraction", 0.2) * SPEED_MAX))
         self.max_delta_deg = s.get("max_joint_delta_deg", 120)
+        self.max_delta_by_joint = np.full(7, float(self.max_delta_deg))  # per joint: base turn and wrist roll may do more
+        for jn, v in (s.get("max_joint_delta_deg_by_joint") or {}).items():
+            self.max_delta_by_joint[int(jn) - 1] = float(v)
         self.confirm, self.out = confirm, out
         lim = model.limits(ARM_JOINTS)
         self.lo, self.hi = lim[:, 0] + self.margin, lim[:, 1] - self.margin
@@ -155,8 +158,11 @@ class SafeArm:
         d = np.abs(plan.q_goal[:7] - plan.q_start[:7])
         j = int(np.argmax(d))
         dmax = math.degrees(d[j])
-        if dmax > self.max_delta_deg:
-            problems.append(f"joint {j + 1} would turn {dmax:.0f} deg (> {self.max_delta_deg} deg): go via an intermediate pose")
+        over = np.degrees(d) - self.max_delta_by_joint
+        if over.max() > 0:
+            jo = int(np.argmax(over))
+            problems.append(f"joint {jo + 1} would turn {math.degrees(d[jo]):.0f} deg (> {self.max_delta_by_joint[jo]:.0f} deg): "
+                            f"go via an intermediate pose")
         clearance, link = self._path_clearance(plan.q_start, plan.q_goal)
         start_clear, _ = self._path_clearance(plan.q_start, plan.q_start, n=1)
         if clearance < self.min_clearance and not (start_clear < self.min_clearance and clearance >= start_clear - 1e-4):

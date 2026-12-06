@@ -778,8 +778,10 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                  ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
                  ("let go", lambda: _let_go(safe, into)),
                  ] if not blend.enabled(cfg) else [  # blended (config motion.blend): up to the look posture -> over the rim in one motion
-                 ("over the rim", lambda: blend.run(cfg, safe, "up to the look posture, over the rim", [
-                     lambda a: a.move_to_joints(q_rise, label="up to the look posture"),
+                 ("over the rim", lambda: blend.run(cfg, safe, "up to the look posture, over the rim", (
+                     [lambda a: a.move_to_joints(q_rise, label="up to the look posture")]
+                     # already there (e.g. after looking for a moved cup): a 1-deg waypoint reads as 'no progress' and HOLDs
+                     if np.degrees(np.abs(q_rise[:7] - np.asarray(safe.arm.state().q[:7], float))).max() > 3.0 else []) + [
                      lambda a: a.move_to_joints(q_drop, label="over the rim")], fraction=sp)),
                  ("let go", lambda: _let_go(safe, into)),
                  ]  # no 'away' swing back to J1 0 after letting go (operator: unnecessary): the next move goes straight on
@@ -1156,7 +1158,7 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
         if o.top_z > 0.04 and min(o.size[0], o.size[1]) < 0.015:
             continue  # tall but under 1.5 cm thick: the gripper's own jaw plates at the edge of the view (9.4 x 0.6 x 8.4 cm)
         if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
-                cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.01):
+                cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.025):
             continue  # the target itself, seen again (the close look can move its estimate by up to 4 cm)
         out.append(("box", o.centroid[0], o.centroid[1], float(getattr(o, "yaw", 0.0) or 0.0),
                     o.size[0] / 2 + m, o.size[1] / 2 + m, o.top_z + m, o.label))
@@ -1895,8 +1897,20 @@ def cmd_pick(cfg: dict, args) -> int:
             vd.status(in_cup=args.query if r.get("ok") else None, result=f"{args.query}: {r.get('status')}")
             if r.get("ok"):
                 return 0
-            if r.get("status") != "blocked":
-                return 1  # stopped mid-way: hold, the operator decides
+            moved_away = False
+            if r.get("status") != "blocked":  # stopped mid-way (a HOLD): never open the jaws up there (2026-12-06: a
+                # currant fell ~13 cm in front of the cup when the next look opened them)
+                if safe.arm.state().gripper >= 0.6:
+                    return 1  # already let go
+                print("  the release stopped mid-way: trying it once more")
+                r = put_into(cfg, safe, res["plan"], PICK_CONTEXT.get("container") or container)
+                print(f"put into the {args.into} (again): {r.get('status')} {r.get('problems', '')}".strip())
+                if r.get("ok"):
+                    vd.status(in_cup=args.query, result=f"{args.query}: {r.get('status')}")
+                    return 0
+                if safe.arm.state().gripper >= 0.6:
+                    return 1
+                moved_away = True  # somewhere over the table: up to the look pose first, then down where it was picked
             if any("no checked posture" in str(p_) for p_ in r.get("problems", [])):
                 PICK_CONTEXT["container_unreachable"] = True  # the task stops: every pick would end the same way
             print("  could not reach the container from here: setting it back down where it was")
@@ -1904,6 +1918,9 @@ def cmd_pick(cfg: dict, args) -> int:
             from robot_pick.arm.driver import down
 
             plan = res["plan"]
+            if container is not None and locals().get("moved_away") and not go_view(cfg, safe).get("ok"):
+                print("holding it, could not get back up to the look pose: arm held, the operator decides")
+                return 1
             d = _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
             o = safe.gripper(1.0) if d.get("ok") else {"ok": False, "status": "not sent"}
             from robot_pick.app import blend
