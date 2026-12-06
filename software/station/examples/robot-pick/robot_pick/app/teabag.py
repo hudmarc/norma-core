@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from robot_pick.app import viz_demo as vd  # Rerun demo panel/plots: every call is a no-op without --rerun
+
 DEFAULTS = {
     "prompts": ["tea bag", "green tab", "green label"],
     "bag_words": ["tea bag", "teabag", "bag"],
@@ -263,11 +265,13 @@ def grip_tab(safe, cfg: dict) -> dict:
     def hold_now() -> dict:
         auto = getattr(safe, "auto", False)
         safe.auto = True  # the hold re-command must follow at once: no 'go' prompt in between
+        vd.grip(cap=hold)
         try:
             return safe.gripper(goal, max_load_pct=hold)
         finally:
             safe.auto = auto
 
+    vd.grip(cap=grip)
     try:
         first = safe.gripper(goal, max_load_pct=grip)
     except BaseException:
@@ -703,6 +707,7 @@ def run_plan(cfg: dict, safe, p: dict) -> int:
 
     for name, kind, payload, frac in p["steps"]:
         print(f"\n--- {name}")
+        vd.status("close" if kind == "grip" else name)
         if kind == "move":
             n = len(payload)
             res = blend.run(cfg, safe, name, [(lambda a, q=q, k=k: a.move_to_joints(q, label=f"{name} {k + 1}/{n}"))
@@ -728,6 +733,7 @@ def run_plan(cfg: dict, safe, p: dict) -> int:
                   + "\n  the arm holds where it is: the operator decides (arm-gripper 1 --real opens the jaws)")
             return 1
     print("\ntea bag: in the cup, tab outside")
+    vd.status("done", in_cup="tea bag", result="tea bag: in the cup, tab outside")
     return 0
 
 
@@ -744,6 +750,8 @@ def cmd_teabag(cfg: dict, args) -> int:
         xy = [float(v) / 100 for v in args.cup_xy.split(",")]
     safe = scene._safe(cfg, args.real)
     sc = scene.Scene(cfg, backend=args.backend, rerun=args.rerun)
+    vd.watch(safe)  # each executed move drawn as it runs
+    vd.status("look", item="tea bag", items=["tea bag"], into=args.into, mode="REAL arm" if args.real else "SIMULATED (twin only)")
     try:
         if args.real:
             if not blend.run(cfg, safe, "look", [lambda a: scene.go_view(cfg, a)]).get("ok"):
@@ -760,6 +768,7 @@ def cmd_teabag(cfg: dict, args) -> int:
             return 1
         print(f"{args.into}: ({cup.centroid[0] * 100:.1f}, {cup.centroid[1] * 100:.1f}) cm, rim {cup.top_z * 100:.1f} cm, "
               f"{2 * cup.radius * 100:.1f} cm across" + (" (--cup-xy)" if xy else ""))
+        vd.cup(cup, args.into)
         tab, bag, how = find_tab(cfg, r)
         if tab is None:
             print(f"tea bag stopped: no tab found ({how}); see the live view")
@@ -771,6 +780,8 @@ def cmd_teabag(cfg: dict, args) -> int:
         q0 = np.asarray(safe.arm.state().q, float)
         p = plan_teabag(cfg, sim, q0, tab, cup, hang, _obstacles(cfg, r, cup, tab, bag))
         print("plan (every move checked in the twin):\n" + describe_plan(p))
+        vd.steps_plan(sim, q0, p.get("steps", []), p["ok"])  # the checked run, drawn
+        vd.status("plan", result="plan: every move passes the twin check" if p["ok"] else f"plan: {p.get('problem')}")
         if not p["ok"]:
             return 1
         if not args.real:

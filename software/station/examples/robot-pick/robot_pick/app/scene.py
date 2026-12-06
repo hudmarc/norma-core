@@ -22,6 +22,7 @@ import time
 import numpy as np
 
 from robot_pick import ROOT
+from robot_pick.app import viz_demo as vd  # Rerun demo panel/plots: every call is a no-op without --rerun
 
 LIVE_PORT = 8073
 TOUCH_CSV = ROOT / "data" / "touch_test.csv"
@@ -136,6 +137,7 @@ class Scene:
 
             viz.init(cfg["viz"]["rerun_app_id"], spawn=True, save=None)
             viz.hello()
+            vd.start_live(self.arm, cfg)  # the arm twin + jaw gap at <= 10 Hz into this recording (GET /arms only)
 
     def close(self) -> None:
         self.cam.close()
@@ -285,6 +287,7 @@ class Scene:
                 half_sizes=[[o.size[0] / 2, o.size[1] / 2, max(o.size[2], 0.002) / 2] for _, o in objs],
                 rotation_axis_angles=[rr.RotationAxisAngle(axis=[0, 0, 1], radians=o.yaw) for _, o in objs],
                 labels=[f"#{i} {o.label}" for i, o in objs]))
+            vd.objects(objs)  # coloured by fruit, the target marked
 
 
 def print_observation(r: dict) -> None:
@@ -424,18 +427,21 @@ def close_with_force(safe, g: dict, query: str | None, width_m: float | None = N
         if safe.arm.state().gripper > pre + 0.02 and pre > switch:
             safe.gripper(min(1.0, pre))
     if safe.arm.state().gripper > switch + 0.01:
+        vd.grip(cap=pct)
         r = _slow(safe, lambda: safe.gripper(switch, max_load_pct=pct), speed)
         if not r.get("ok") or r.get("status") == "stalled":  # touched before the switch gap: hold at the approach cap
             print(f"  closed with the grip force capped at {pct:.0f} % (touched above {switch * g['max_open_mm']:.0f} mm): {r.get('status')}")
             return r
     floor_mm = grip_load_pct(g, query, "grip_min_gap_mm", 0.0)  # soft small fruit: never closer than this
     goal = max(g.get("close_frac", 0.08), floor_mm / g["max_open_mm"])
+    vd.grip(cap=fine)
     r = _slow(safe, lambda: safe.gripper(goal, max_load_pct=fine), speed)
     # reaching the floor gap (not stopped by contact first) = nothing between the jaws (2026-12-06: the jaws dragged
     # over the table, reached the 8 mm floor empty and read 8 mm as "holding")
     PICK_CONTEXT["closed_on_floor"] = bool(floor_mm) and r.get("status") == "reached"
     loads = gripper_load({"grasp": g}, 0.3)
     load = sorted(loads)[len(loads) // 2] / 10 if loads else float("nan")
+    vd.grip(load=load)
     print(f"  closed: {pct:.0f} % down to {switch * g['max_open_mm']:.0f} mm, then {fine:.0f} %"
           + (f" but no closer than {floor_mm:.1f} mm" if floor_mm else "") + f": {r.get('status')}, "
           f"jaws {safe.arm.state().gripper * g['max_open_mm']:.1f} mm, load {load:.1f} %")
@@ -776,7 +782,9 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                      lambda a: a.move_to_joints(q_drop, label="over the rim")], fraction=sp)),
                  ("let go", lambda: _let_go(safe, into)),
                  ]  # no 'away' swing back to J1 0 after letting go (operator: unnecessary): the next move goes straight on
+        vd.release(sim, q_now, (q_rise, q_drop), container)  # the release path and point, drawn
         for name, step in steps:
+            vd.status(name)
             if name == "let go" and PICK_CONTEXT.get("scene") is not None and cfg.get("into", {}).get("rim_check", False):
                 cxy, n = local_cup(cfg, PICK_CONTEXT["scene"], container)
                 nm = PICK_CONTEXT.get("into_name") or "container"
@@ -869,6 +877,7 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     print(f"  place: carry at {z_carry * 100:.1f} cm over a {container.top_z * 100:.1f} cm rim, release with the tips at "
           f"{z_release * 100:.1f} cm (as low as at the pick + floor + gap)")
     for name, step in steps:
+        vd.status(name)
         r = step()
         if not r.get("ok"):
             return {**r, "ok": False, "status": f"stopped at '{name}': {r.get('status')}"}
@@ -1233,6 +1242,7 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
         return f"back to look: {'; '.join(r.get('problems', [])) or r.get('status')}"
     if hit := _hits(sim, _path(q0, sim.arm.q.copy()), _keepouts(cfg, target, "out")):
         return f"back to look: {hit}"
+    vd.chain(cfg, sim, target, lambda: _keepouts(cfg, target, "out"))  # the checked path + keep-outs, drawn
     return ""
 
 
@@ -1556,6 +1566,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         plan = _dc.replace(plan, z_grasp=plan.z_grasp + PICK_CONTEXT["tilt_dz"], z_hover=plan.z_hover + PICK_CONTEXT["tilt_dz"])
         out["plan"] = plan
         print(f"  tilted {PICK_CONTEXT['tilt']:.0f} deg: close at {plan.z_grasp * 100:.1f} cm, hover {plan.z_hover * 100:.1f} cm")
+    vd.grasp(plan, o, g["max_open_mm"])  # the chosen grasp, drawn
     need_open = safe.arm.state().gripper < plan.open_frac - 0.03  # open at travel height, well above the fruit
     from robot_pick.app import blend
 
@@ -1592,9 +1603,11 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
     ]
     for name, step in steps:
+        vd.status(name)
         r = step()
         if not r.get("ok"):
             print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
+            vd.status(result=f"{query}: stopped at '{name}': {r.get('status')}")
             if name in ("hover", "descend", "last cm", "close"):
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
@@ -1604,6 +1617,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         held = True  # carry on and release over the container: if it was empty, the round's check retries the berry
         print("  jaws reached their floor gap: uncertain whether the berry is held; carrying on (the check will tell)")
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
+    vd.status("lift")
     # the first 1.2 cm straight up, slowly, as its own short move (a long equal-speed lift curves sideways at the start and
     # rolled a loosely held strawberry over the table, 2026-12-06), then the rest of the way up
     first = g.get("first_lift_m", 0.012)
@@ -1626,6 +1640,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
                     round(math.degrees(plan.yaw)), round(plan.width_m * 100, 1),
                     round(shift_m * 100, 1), round(mm), round(mm2), ok])
     reason = "" if ok else ("closed on nothing" if not held else "dropped it while lifting")
+    vd.status(result=f"{query}: " + (f"PICKED, jaws {mm2:.0f} mm apart" if ok else f"NOT PICKED ({reason})"))
     return {**out, "ok": True, "picked": ok, "closed_mm": mm, "after_lift_mm": mm2, "reason": reason}
 
 
@@ -1651,6 +1666,8 @@ def cmd_task(cfg: dict, args) -> int:
 
     safe = _safe(cfg, args.real)
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
+    vd.watch(safe)  # each executed move drawn as it runs
+    vd.status(items=list(args.items), into=args.into, mode="REAL arm" if args.real else "SIMULATED (twin only)")
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
     _COLOURS.update(cfg["detect"].get("colour_of", {}) or {})
@@ -1662,6 +1679,7 @@ def cmd_task(cfg: dict, args) -> int:
     t0 = time.time()
 
     def look_all(scan: bool) -> dict:
+        vd.status("scan" if scan else "look")
         if not go_view(cfg, safe).get("ok"):
             raise RuntimeError("could not get to the look pose")
         if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
@@ -1696,6 +1714,7 @@ def cmd_task(cfg: dict, args) -> int:
             for item in todo:
                 tries[item] += 1
                 print(f"\n=== {item} (attempt {tries[item]}/{args.tries}) ===")
+                vd.status("plan", item=item, attempt=f"{tries[item]}/{args.tries}")
                 # first attempt straight from the map for small round fruit; objects whose centre and orientation matter
                 # (the strawberry: grabbed by its tip from a one-camera map estimate) always get the close look
                 must_look = any(n in item.lower() for n in (cfg["grasp"].get("refine_first_attempt") or []))
@@ -1727,11 +1746,14 @@ def cmd_task(cfg: dict, args) -> int:
             left = {it: _left_out(world, it, cont) for it in args.items}
             seen = [f"{it} at ({o.centroid[0] * 100:.0f}, {o.centroid[1] * 100:.0f})" for it, os_ in left.items() for o in os_]
             print(f"check: still on the table: {', '.join(seen) or 'nothing'}")
+            vd.status("check", left=[it for it, os_ in left.items() if os_], result=f"check: still on the table: {', '.join(seen) or 'nothing'}")
         cfg["grasp"]["refine"] = refine0
         print(f"\ntask finished in {time.time() - t0:.0f} s: " + ", ".join(f"{it} {tries[it]} attempt(s)" for it in args.items))
+        vd.status("done", result=f"task finished in {time.time() - t0:.0f} s")
         return 0
     except RuntimeError as e:
         print(f"task stopped: {e}")
+        vd.status(result=f"task stopped: {e}")
         return 1
     finally:
         scene.close()
@@ -1752,6 +1774,8 @@ def cmd_pick(cfg: dict, args) -> int:
     safe = getattr(args, "safe", None) or _safe(cfg, args.real)
     own_scene = getattr(args, "scene", None) is None
     scene = getattr(args, "scene", None) or Scene(cfg, backend=args.backend, rerun=args.rerun)
+    vd.watch(safe)
+    vd.status(item=args.query)
     try:
         if getattr(args, "no_view", False) and getattr(args, "first", None) is not None:
             pass  # in a task: straight from the last release to this object, no look in between
@@ -1855,6 +1879,7 @@ def cmd_pick(cfg: dict, args) -> int:
                 print(f"pick stopped before touching anything: {bad}")
                 return 1
             PICK_CONTEXT["container"] = container
+        vd.cup(PICK_CONTEXT.get("container"), getattr(args, "into", None))
         fr = find_and_refine(cfg, safe, scene, args.query, real=args.real, first=rc or getattr(args, "first", None),
                              yaw_for=lambda o: grasp_yaw(o.yaw, o.size[0], o.size[1], _yaw(cfg)))
         if not fr["ok"]:
@@ -1866,6 +1891,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if ok and args.real and container is not None:
             r = put_into(cfg, safe, res["plan"], container)
             print(f"put into the {args.into}: {r.get('status')} {r.get('problems', '')}".strip())
+            vd.status(in_cup=args.query if r.get("ok") else None, result=f"{args.query}: {r.get('status')}")
             if r.get("ok"):
                 return 0
             if r.get("status") != "blocked":
