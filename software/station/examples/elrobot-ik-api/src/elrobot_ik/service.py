@@ -38,6 +38,9 @@ from elrobot_ik.station.commands import (
     mirroring_stop_command,
     torque_command,
     torque_limit_command,
+    speed_map_command,
+    accel_map_command,
+    speed_command,
 )
 
 log = logging.getLogger(__name__)
@@ -511,6 +514,17 @@ class ArmService:
         if limp:
             await self._send([goal_command(bus.serial, limp)])
         *setup, goal = drive_commands(bus.serial, goals, speed, accel)
+        if self.settings.sync_joints:  # every arm joint gets speed and accel scaled to its distance: they start and
+            # finish together (one straight joint-space motion, not one joint after another); the gripper keeps its own
+            present = {m.id: m.steps for m in fresh.motors}
+            dist = {i: step_distance(g, present[i]) for i, g in goals.items() if i != GRIPPER_MOTOR and present.get(i, -1) >= 0}
+            dmax = max(dist.values(), default=0)
+            if dmax > 0:
+                sp = {i: (max(self.settings.sync_min_speed, int(round(speed * dist[i] / dmax))) if i in dist else speed)
+                      for i in goals}
+                ac = {i: ((max(1, int(round(accel * dist[i] / dmax))) if accel > 0 else 0) if i in dist else accel)
+                      for i in goals}
+                setup = [setup[0], speed_map_command(bus.serial, sp), accel_map_command(bus.serial, ac)]
         if GRIPPER_MOTOR in goals:
             setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], gripper_limit or self.settings.gripper_torque_limit))
         await self._send(setup)
@@ -523,6 +537,8 @@ class ArmService:
         commanded = dict(goals)
         final = bus.steps()
         for attempt in range(self.settings.max_nudges + 1):
+            if attempt > 0 and self.settings.sync_joints:  # nudges: back to one speed (small residuals, no syncing)
+                await self._send([speed_command(bus.serial, list(commanded), speed)])
             await self._send([goal if attempt == 0 else goal_command(bus.serial, commanded)])
             status, final = await self._wait_settled(bus.serial, goals, final, ticket)
             if status != "settled":
@@ -592,7 +608,8 @@ class ArmService:
             final = now_steps
             if all(step_distance(final[k], goals[i]) <= tol for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in goals):
                 return "reached", final
-            if time.monotonic() - stable_since >= self.settings.settle_window_s:
+            if (time.monotonic() - stable_since >= self.settings.settle_window_s
+                    and time.monotonic() - t0 >= self.settings.settle_min_s):  # a slow start is not a stop
                 return "settled", final
             if time.monotonic() >= deadline:
                 return "timeout", final

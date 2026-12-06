@@ -27,6 +27,21 @@ def speed_command(bus_serial: str, motor_ids: Sequence[int], speed: int) -> st32
     return sync_write(bus_serial, R.ADDR_GOAL_SPEED, [(m, speed.to_bytes(2, "little")) for m in motor_ids])
 
 
+def speed_map_command(bus_serial: str, speeds: dict[int, int]) -> st3215_pb2.Command:
+    """A goal speed per motor (one sync write): scaled by each joint's distance, all joints arrive together."""
+    for m, v in speeds.items():
+        if not 0 <= v <= 0xFFFF:
+            raise ValueError(f"speed out of range for motor {m}: {v}")
+    return sync_write(bus_serial, R.ADDR_GOAL_SPEED, [(m, int(v).to_bytes(2, "little")) for m, v in speeds.items()])
+
+
+def accel_map_command(bus_serial: str, accels: dict[int, int]) -> st3215_pb2.Command:
+    for m, v in accels.items():
+        if not 0 <= v <= 0xFF:
+            raise ValueError(f"accel out of range for motor {m}: {v}")
+    return sync_write(bus_serial, R.ADDR_ACCEL, [(m, bytes([int(v)])) for m, v in accels.items()])
+
+
 def accel_command(bus_serial: str, motor_ids: Sequence[int], accel: int) -> st3215_pb2.Command:
     if not 0 <= accel <= 0xFF:
         raise ValueError(f"accel out of range: {accel}")
