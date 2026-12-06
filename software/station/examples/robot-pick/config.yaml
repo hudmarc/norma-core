@@ -66,7 +66,10 @@ depth:                                # pretrained stereo nets (ONNX, CPU); see 
   variant: middlebury_d400            # hitnet only
   size: 240x320                       # model input HxW: 240x320 ~1.5 s on this Mac's CPU, 360x640 ~4 s
 
-detect:                               # zero-shot detection from text: perception/detect/
+detect:
+  max_size_m: {currant: 0.02, blueberry: 0.022}   # largest plausible footprint per object (the detector called a strawberry 'currant')
+  aliases: {currant: [strawberry, berry, cherry, ball], blueberry: [cube, ball, berry, grape]}   # labels small fruit gets
+  small_on_table: {enabled: true, max_box_px: 80, height_m: 0.009, max_depth_disagree_m: 0.03}   # see _small_on_table                               # zero-shot detection from text: perception/detect/
   # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
   backend: grounding_dino

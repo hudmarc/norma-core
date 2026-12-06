@@ -32,6 +32,43 @@ def _yaw(cfg: dict) -> float:
     return float(cfg["poses"]["view"][3])
 
 
+def _small_on_table(cfg: dict, det, img, depth: np.ndarray, K: np.ndarray, T_bc: np.ndarray, cam: str = "L",
+                    baseline_m: float = 0.0):
+    """A detection too small for the depth map (a 1 cm berry from 20 cm up covers a few depth pixels): put it
+    where the ray through its box centre meets the table at a small fruit's half height. Only for small boxes
+    whose measured depth (where there is any) agrees with the table there, so a logo on a cup's side does not
+    become a phantom berry. The pick's close look from above then measures it properly."""
+    from robot_pick.perception.objects import ObjectObs
+
+    sm = cfg["detect"].get("small_on_table", {}) or {}
+    if not sm.get("enabled", True):
+        return None
+    H, W = depth.shape
+    x0, y0, x1, y1 = det.box
+    if max(x1 - x0, y1 - y0) > sm.get("max_box_px", 14):
+        return None
+    h = sm.get("height_m", 0.009)
+    u, v = (x0 + x1) / 2, (y0 + y1) / 2
+    R = T_bc[:3, :3]
+    o = T_bc[:3, 3] + (R @ np.array([baseline_m, 0.0, 0.0]) if cam == "R" else 0.0)  # rectified right = left + baseline
+    ray = R @ np.linalg.inv(K) @ np.array([u, v, 1.0])
+    if ray[2] > -1e-6:
+        return None
+    t = (h / 2 - o[2]) / ray[2]
+    p = o + t * ray
+    pc = R.T @ (p - T_bc[:3, 3])  # the point in the LEFT camera (the depth map is in left pixels)
+    ul, vl = (K @ pc)[:2] / pc[2]
+    ui, vi = int(min(W - 1, max(0, ul))), int(min(H - 1, max(0, vl)))
+    patch = depth[max(0, vi - 4):vi + 5, max(0, ui - 4):ui + 5]
+    patch = patch[np.isfinite(patch) & (patch > 0)]
+    if patch.size and abs(float(np.median(patch)) - pc[2]) > sm.get("max_depth_disagree_m", 0.03):
+        return None  # something there, but not near the table: not a small object lying on it
+    fx = K[0, 0]
+    size = max(x1 - x0, y1 - y0) * t / fx
+    return ObjectObs(det.label, det.score, det.box, np.array([p[0], p[1], h / 2]), h, (size, size, h), 0.0,
+                     (0.0, 0.0, 0.0), None, 0, table_z=0.0, cameras="L")
+
+
 class Scene:
     """Cameras + depth + detector + object DB + the arm's pose: one observation at a time."""
 
@@ -141,6 +178,9 @@ class Scene:
                   "the jaws may be outside the mask")
         located = [localize(d, L, depth, K, T_bc, max_z=max_z, ignore=self.self_mask, camera=cam,
                             baseline_m=self.depth.rect.baseline_m) for cam, d in dets]
+        for i, ((cam, d), o) in enumerate(zip(dets, located)):  # small fruit: too few depth pixels to localize
+            if o is None:
+                located[i] = _small_on_table(self.cfg, d, L, depth, K, T_bc, cam, self.depth.rect.baseline_m)
         idx = [i for i, o in enumerate(located) if o is not None]
         prefer = list(dict.fromkeys(canonical_label(p) for p in prompts))
         merged, where = merge_views([located[i] for i in idx], prefer=prefer)
@@ -442,6 +482,10 @@ def _slow(safe, fn, fraction: float = 0.10):
         safe.speed = old
 
 
+_MAX_SIZE: dict = {}  # object name -> largest plausible footprint (m), from config detect.max_size_m
+_ALIASES: dict = {}  # query noun -> other detector labels that may be it, from config detect.aliases
+
+
 def _pick(r: dict, query: str | None):
     """The best located observation for the query (or overall), with its DB id."""
     from robot_pick.perception.detect import split_query
@@ -451,6 +495,16 @@ def _pick(r: dict, query: str | None):
         colours, noun = split_query(query)
         cands = [(i, o) for i, o in cands
                  if (not noun or noun in o.label) and (not colours or o.colour in colours or colours & set(o.label.split()))]
+        def plausible(cs):  # a 6 cm "currant" is the strawberry: drop implausibly big matches
+            for name, lim in _MAX_SIZE.items():
+                if name in query.lower():
+                    cs = [(i, o) for i, o in cs if max(o.size[0], o.size[1]) <= lim]
+            return cs
+
+        cands = plausible(cands)
+        if not cands and noun:  # the detector's label can be another fruit's (a redcurrant seen as "strawberry")
+            alias = _ALIASES.get(noun) or []
+            cands = plausible([(i, o) for i, o in r["objects"] if o is not None and any(a in o.label for a in alias)])
     return max(cands, key=lambda io: io[1].score, default=(None, None))
 
 
@@ -947,6 +1001,8 @@ def cmd_pick(cfg: dict, args) -> int:
     """Find the object, look again from above, grasp it across its narrow side, lift, check the grip."""
     from robot_pick.planning.grasp import grasp_yaw
 
+    _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
+    _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     safe = _safe(cfg, args.real)
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
