@@ -105,6 +105,7 @@ class Watchdog:
     counts: dict = field(default_factory=dict)   # (rule, motor) -> consecutive bad samples
     last_stamp: dict = field(default_factory=dict)
     torque_held: dict = field(default_factory=dict)
+    drop_at: dict = field(default_factory=dict)  # motor -> time its torque first read off while held
     torque_off_cmd_at: float = -1e9
     active: set = field(default_factory=set)
 
@@ -151,10 +152,16 @@ class Watchdog:
             trip("status", i, m["status"], m["status"] != 0, "status register 0x41")
             if m["torque"] == 1:
                 self.torque_held[i] = True
-            elif t - self.torque_off_cmd_at <= 0.5:
-                self.torque_held[i] = False  # switched off on purpose
-            trip("torque_off", i, 0, bool(self.torque_held.get(i)) and m["torque"] == 0,
-                 "torque switched off without a torque-off command")
+                self.drop_at.pop(i, None)
+            elif self.torque_held.get(i):
+                # The command queue is polled every 100 ms, so the drop can show before its command: judge a drop only
+                # after 1 s, and call it commanded when a torque-off command was seen within 1 s of the drop.
+                t_drop = self.drop_at.setdefault(i, t)
+                if self.torque_off_cmd_at >= t_drop - 1.0:
+                    self.torque_held[i] = False
+                    self.drop_at.pop(i, None)
+            dropped = bool(self.torque_held.get(i)) and m["torque"] == 0 and t - self.drop_at.get(i, t) >= 1.0
+            trip("torque_off", i, 0, dropped, "torque switched off without a torque-off command")
         return out
 
 

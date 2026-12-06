@@ -72,8 +72,16 @@ def test_torque_drop_without_command_is_a_collapse_but_commanded_off_is_not():
     wd = Watchdog()
     wd.feed(frame(), 0.0)
     off = {2: {"torque": 0}}
-    wd.feed(frame(off), 0.02), wd.feed(frame(off), 0.04)
-    assert rules_hit(wd.feed(frame(off), 0.06)) == [("torque_off", 2)]
+    for k in range(1, 50):  # judged only after 1 s (the command may be logged up to ~100 ms after the drop)
+        assert wd.feed(frame(off), 0.02 * k) == []
+    hits = [h for k in range(50, 60) for h in wd.feed(frame(off), 0.02 * k)]
+    assert rules_hit(hits) == [("torque_off", 2)]
+    wd3 = Watchdog()  # the command noted AFTER the drop (the 05:37 race): not a collapse
+    wd3.feed(frame(), 0.0)
+    wd3.feed(frame(off), 0.02)
+    for rec in decode_commands(pack_commands([torque_command("5B8E113005", [2], False)])):
+        wd3.note_command(rec, 0.12)
+    assert all(wd3.feed(frame(off), 0.02 * k) == [] for k in range(2, 120))
     wd2 = Watchdog()
     wd2.feed(frame(), 0.0)
     for rec in decode_commands(pack_commands([torque_command("5B8E113005", [2], False)])):

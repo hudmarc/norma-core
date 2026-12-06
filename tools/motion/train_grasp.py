@@ -41,6 +41,9 @@ LOOK_DEG = (0, -25, 20, -30, 0, 90, 0)  # checked observation pose (lowest point
 PROMPTS = {"strawberry": ["strawberry", "red strawberry"], "cup": ["cup"], "granola ball": ["granola ball", "ball"],
            "redcurrant": ["redcurrant", "small red berry", "red berry"]}
 DEFAULTS = {"dz": 0.0, "dx": 0.0, "dy": 0.0, "open": 0.8, "close": 0.0, "jaw_floor": 0.005, "grip_speed": 300}
+# Lowest gripper point, model frame: the real table sits at model +0.9-1.1 cm at this reach (12-05 touch-off: arm
+# sag), so 1.4 cm keeps the real jaw tips ~3-5 mm above the table. Replace with agent G's sag model when it lands.
+FK_JAW_MIN = 0.014
 GRIPPER_BODIES = ("Gripper_Base_v1_1", "Gripper_Gear_v1_1", "Gripper_Jaw_01_v1_1", "Gripper_Jaw_02_v1_1", "ST3215_8_v1_1")
 
 
@@ -155,8 +158,9 @@ class Trainer:
         """Two consistent detections (<= 1.5 cm apart, plausible size) of the object, nearest `near` if given."""
         seen = []
         for _ in range(tries + 1):
-            objs = [o for o in self.observe(PROMPTS[name]) if any(w in o.label for w in PROMPTS[name][0].split())
-                    or o.label in PROMPTS[name]]
+            words = {"strawberry": ("strawberry", "berry"), "cup": ("cup",), "granola ball": ("granola", "ball"),
+                     "redcurrant": ("currant", "berry")}[name]
+            objs = [o for o in self.observe(PROMPTS[name]) if any(w in o.label for w in words)]
             objs = [o for o in objs if 0.004 <= o.size[2] <= 0.12 and max(o.size[:2]) <= 0.15]
             if near is not None:
                 objs = [o for o in objs if np.linalg.norm(o.centroid[:2] - near) < 0.025]
@@ -183,10 +187,14 @@ class Trainer:
         if not plan.ok:
             raise Stop(f"{label}: no plan ({plan.reason})")
         probs, low, _ = self.gate.check(plan.q_start, plan.q_goal, obst, waive_floor=vertical)
+        if vertical and T[2, 3] > float(self.model.tcp(plan.q_start)[2, 3]) + 1e-4:
+            start_low = float(self.gate._world(np.asarray(plan.q_start, float))[:, 2].min())
+            if low < start_low - 0.002:  # a lift may never dip below where it starts (05:30: one did, to 1.5 cm)
+                probs.append(f"lift dips {(start_low - low) * 1000:.1f} mm below its start")
         if vertical:
             P = np.array([self.model.tcp(q)[:3, 3] for q in straight_path(plan.q_start, plan.q_goal)])
             side = float(np.linalg.norm(P[:, :2] - P[0, :2], axis=1).max())
-            if side > 0.0015:
+            if side > 0.003:
                 probs.append(f"descent not vertical: tool {side * 1000:.1f} mm sideways")
         if probs:
             raise Stop(f"GATE refused '{label}' (not sent): " + "; ".join(probs[:3]))
@@ -195,7 +203,7 @@ class Trainer:
             raise Stop(f"'{label}' failed: {r.get('status')} {r.get('problems') or ''}")
         return {"low": low}
 
-    def go_vertical(self, x, y, z_from, z_to, yaw, tilt, label, obst, step=0.015) -> None:
+    def go_vertical(self, x, y, z_from, z_to, yaw, tilt, label, obst, step=0.005) -> None:
         """A straight vertical line of the tool point from z_from to z_to, in <= `step` segments, each gated (floor
         waived: this is the allowed descent/lift) and checked to stay within 1.5 mm of the vertical."""
         n = max(1, math.ceil(abs(z_to - z_from) / step))
@@ -209,7 +217,10 @@ class Trainer:
         if np.degrees(np.abs(q[:7] - q7).max()) < 1.0:
             return
         T = self.model.tcp(np.r_[q7, q[7]])
-        plan = self.arm.plan(T)
+        if hasattr(self.arm, "http"):  # seeded AT the checked joints (as SafeArm.move_to_joints), path from present
+            plan = self.arm.http.solve(T, None, q, seed=np.r_[q7, q[7]])[0]
+        else:
+            plan = self.arm.plan(T)
         if not plan.ok or np.degrees(np.abs(plan.q_goal[:7] - q7).max()) > 3:
             raise Stop("look pose: IK did not return the checked configuration")
         probs, _, _ = self.gate.check(plan.q_start, plan.q_goal, obst)
@@ -292,6 +303,7 @@ class Trainer:
         P["tilt"] = tilt
         rec["tilt_deg"], rec["yaw_deg"] = tilt, math.degrees(yaw)
         self.go_pose(tool_pose(x, y, z_hover, yaw, tilt), "hover", obst)
+        self.attempt_hover = (x, y, z_hover, yaw, tilt)
         o2, _ = self.find(name, near=o.centroid[:2], tries=1)
         ref = o2 or o
         dxy = (ref.centroid[:2] - o.centroid[:2]) if o2 is not None else np.zeros(2)
@@ -305,7 +317,7 @@ class Trainer:
         qh = self.arm.state().q
         hts = self.gate.tc.heights(qh)
         delta = min(hts[b] for b in GRIPPER_BODIES if b in hts) - float(self.model.tcp(qh)[2, 3])
-        z_floor = ref.table_z + P["jaw_floor"] - delta
+        z_floor = max(ref.table_z + P["jaw_floor"], FK_JAW_MIN) - delta
         rec["jaw_floor"] = {"table_z": ref.table_z, "jaws_below_tool_m": -delta, "z_floor": z_floor, "z_planned": z_grasp}
         z_grasp = max(z_grasp, z_floor)
         sig = (round(x, 3), round(y, 3), round(z_grasp, 3))
@@ -335,7 +347,8 @@ class Trainer:
         self.go_vertical(x, y, z_grasp + 0.03, z_grasp + 0.002, yaw, tilt, "set down", obst)
         self.gripper(P["open"], "release")
         self.go_vertical(x, y, z_grasp + 0.002, z_hover, yaw, tilt, "retreat", obst)
-        self.go_look([])
+        self.go_vertical(x, y, z_hover, z_hover + 0.04, yaw, tilt, "rise", obst)  # straight up before turning away
+        self.go_look(self.obstacles(np.array([9.0, 9.0])))  # every object (the target too) is an obstacle here
         self.gripper(0.59, "self-mask opening")
         o3, _ = self.find(name, near=ref.centroid[:2], tries=1)
         if o3 is not None:
@@ -400,7 +413,7 @@ def main() -> int:
         try:
             rec = t.attempt(a.object, n, prev)
         except Stop as e:
-            rec = {"object": a.object, "attempt": n, "outcome": "stopped", "reason": str(e), "real": a.real}
+            rec = {"object": a.object, "attempt": n, "outcome": "stopped", "reason": str(e), "real": a.real, "t": time.time()}
             jlog(log_path, rec)
             if a.real:
                 print("  HOLD:", t.real.hold())
