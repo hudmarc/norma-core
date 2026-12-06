@@ -317,23 +317,35 @@ def gripper_load(cfg: dict, window: float = 0.2) -> list[int]:
     return out
 
 
-def grip_load_pct(g: dict, query: str | None) -> float:
-    """The grip force cap for this object (config grasp.grip_load_pct: per object name, else `default`)."""
-    table = g.get("grip_load_pct", {}) or {}
+def grip_load_pct(g: dict, query: str | None, key: str = "grip_load_pct", default: float = 8.0) -> float:
+    """A grip force cap for this object from config grasp.<key> (per object name, else `default`)."""
+    table = g.get(key, {}) or {}
+    if not isinstance(table, dict):
+        return float(table)
     q = (query or "").lower()
     for name, pct in table.items():
         if name != "default" and name in q:
             return float(pct)
-    return float(table.get("default", 8))
+    return float(table.get("default", default))
 
 
 def close_with_force(safe, g: dict, query: str | None) -> dict:
-    """Close slowly with the gripper servo's torque capped at the object's grip force: the jaws stop wherever
-    the object pushes back that hard, whatever its size (operator 2026-12-06: force, not distance; a 1 mm
-    stepped close to the first touch still bruised a strawberry slightly)."""
+    """Close slowly with the gripper servo's torque capped: the jaws stop wherever the object pushes back that
+    hard, whatever its size (operator 2026-12-06: force, not distance). Two phases (operator's rule): the
+    approach cap (jaw friction needs ~8 % to move freely) down to `grip_switch_mm` apart, then the lower fine
+    cap for small objects (a blueberry was marked at 8 %). Free air: 40 -> 25 mm at 8 % in 2.4 s, 25 -> 4 mm
+    at 6 % in 4.8 s."""
     pct = grip_load_pct(g, query)
-    r = _slow(safe, lambda: safe.gripper(g.get("close_frac", 0.08), max_load_pct=pct), g.get("close_speed_fraction", 0.10))
-    print(f"  closed with the grip force capped at {pct:.0f} %: {r.get('status')}")
+    fine = grip_load_pct(g, query, "grip_fine_load_pct", 6.0)
+    switch = g.get("grip_switch_mm", 25) / g["max_open_mm"]
+    speed = g.get("close_speed_fraction", 0.10)
+    if safe.arm.state().gripper > switch + 0.01:
+        r = _slow(safe, lambda: safe.gripper(switch, max_load_pct=pct), speed)
+        if not r.get("ok") or r.get("status") == "stalled":  # touched before the switch gap: hold at the approach cap
+            print(f"  closed with the grip force capped at {pct:.0f} % (touched above {switch * g['max_open_mm']:.0f} mm): {r.get('status')}")
+            return r
+    r = _slow(safe, lambda: safe.gripper(g.get("close_frac", 0.08), max_load_pct=fine), speed)
+    print(f"  closed: {pct:.0f} % down to {switch * g['max_open_mm']:.0f} mm, then {fine:.0f} %: {r.get('status')}")
     return r
 
 
