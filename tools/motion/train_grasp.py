@@ -212,10 +212,13 @@ class Trainer:
             self.go_pose(tool_pose(x, y, z, yaw, tilt), f"{label} {k}/{n}", obst, vertical=True)
 
     def go_look(self, obst) -> None:
-        q = self.arm.state().q.copy()
+        st = self.arm.state()
+        q = st.q.copy()
         q7 = np.radians(LOOK_DEG)
         if np.degrees(np.abs(q[:7] - q7).max()) < 1.0:
             return
+        if not obst and float(st.tcp[2, 3]) < 0.12:
+            raise Stop("arm is low and away from the look pose with no obstacle information: not moving (operator decides)")
         T = self.model.tcp(np.r_[q7, q[7]])
         if hasattr(self.arm, "http"):  # seeded AT the checked joints (as SafeArm.move_to_joints), path from present
             plan = self.arm.http.solve(T, None, q, seed=np.r_[q7, q[7]])[0]

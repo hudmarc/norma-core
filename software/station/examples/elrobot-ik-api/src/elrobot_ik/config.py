@@ -30,7 +30,7 @@ class Settings:
     # (measured 25-29 steps): never pushed further, and its goal is pulled back to where it stopped.
     # Pushing a blocked servo on keeps it at full torque until its overload protection cuts the
     # output, and the joint (or the whole arm, if the supply sags) goes limp.
-    max_nudge_steps: int = 60
+    max_nudge_steps: int = 100  # 2026-12-06: J4 sags 66 steps out of the folded rest (load 9.6 %): not a block
     # The gripper closes on things by design. Its torque is capped while it moves (0..1000), and once
     # the jaws stop on an object its goal is set this many steps past where they stopped, so it keeps
     # a bounded squeeze instead of driving at the closed end stop until its overload protection trips.
