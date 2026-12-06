@@ -981,6 +981,7 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
         return {"ok": False, "first": o1, "reason": f"no safe way to pick it from here: {why}"}
     v = cfg["poses"]["view"]
     cfg["poses"]["view"] = [v[0], v[1], z_t, v[3]]  # this pick's travel height
+    PICK_CONTEXT["approach"] = (float(o1.centroid[0]), float(o1.centroid[1]), float(yw), z_t)
     print(f"  plan: whole pick checked in the twin: travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg")
     yaw = yw
     return approach_and_refine(cfg, safe, scene, query, o1, yaw=yaw, real=real)
@@ -999,6 +1000,11 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
         return {"ok": False, "first": o1, "reason": f"could not move above it: {m.get('status')}"}
     if not (real and cfg["grasp"].get("refine", True)):
         return {"ok": True, "first": o1, "close": o1, "shift_m": 0.0, "yaw": yaw}
+    sk = cfg["grasp"].get("refine_skip") or {}
+    if (sk and o1.score >= sk.get("min_score", 1.1) and o1.n_points >= sk.get("min_points", 10**9)
+            and o1.cameras == "LR" and max(o1.size[0], o1.size[1]) >= sk.get("min_size_m", 1.0)):
+        print(f"  first sighting is solid (score {o1.score:.2f}, {o1.n_points} points, both cameras): no second look")
+        return {"ok": True, "first": o1, "close": o1, "shift_m": 0.0, "yaw": yaw, "note": "first sighting kept"}
     r2 = scene.observe(prompts)
     print_observation(r2)
     _, o2 = _nearest(r2, query, o1.centroid[:2], cfg["grasp"]["max_refine_shift_m"])
@@ -1139,7 +1145,12 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
            "stopped_at": None, "reason": ""}
     if not plan.ok:
         return {**out, "stopped_at": "plan", "reason": plan.reason}
-    if real:  # the close look moved/turned the grasp: search the whole rest of the pick again (height and jaw turn)
+    ap = PICK_CONTEXT.get("approach")
+    same = ap is not None and math.hypot(plan.x - ap[0], plan.y - ap[1]) < 0.003 and \
+        abs(math.remainder(plan.yaw - ap[2], 2 * math.pi)) < math.radians(2)
+    if same:  # nothing moved since the whole pick was checked: no second search (it costs 1-3 s)
+        print("  plan: unchanged since the twin check")
+    if real and not same:  # the close look moved/turned the grasp: search the rest of the pick again
         import dataclasses
 
         z_t, yw, why = choose_approach(cfg, safe, plan.x, plan.y, o.top_z, plan.yaw, o)
@@ -1215,7 +1226,7 @@ def cmd_pick(cfg: dict, args) -> int:
         if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
         container = None
-        PICK_CONTEXT.update(others=[], container=None, container_src=None)
+        PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None)
         rc = None
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.query, args.into]))  # one look for both (saves a detection)
