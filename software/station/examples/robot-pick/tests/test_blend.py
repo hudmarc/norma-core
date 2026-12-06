@@ -1,0 +1,185 @@
+"""Blended motion (app/blend.py, SafeArm.run_blended): offline, no arm API."""
+import copy
+import math
+import time
+
+import numpy as np
+import pytest
+from offline_twin import LOOK, URDF, OfflineTwin, twin_safe
+
+from robot_pick import load_config
+from robot_pick.app import blend, scene
+from robot_pick.arm.driver import ArmState, down
+from robot_pick.arm.safety import SafeArm
+from robot_pick.kin.urdf_model import RobotModel
+
+CFG = load_config()
+
+
+def cfg_blend(on=True, **motion):
+    c = copy.deepcopy(CFG)
+    c["motion"] = {"blend": on, **motion}
+    return c
+
+
+@pytest.fixture()
+def twin():
+    real = twin_safe(CFG, LOOK)
+    sim = twin_safe(CFG, LOOK, real.model)
+    scene._SIM.clear()
+    scene._SIM.update(safe=sim, pts={}, cam=None)  # the planner's twin: offline (no arm API)
+    yield real, sim
+    scene._SIM.clear()
+
+
+def legs():
+    above, hover = down(0.15, 0.02, 0.075, -1.47), down(0.15, 0.02, 0.045, -1.47)
+    return [lambda a: a.move_to(above, label="above it"), (lambda a: a.move_to(hover, label="hover"), 0.1)]
+
+
+def test_blending_off_runs_each_move_on_the_arm(twin):
+    real, _ = twin
+    r = blend.run(cfg_blend(False), real, "above, hover", legs())
+    assert r["ok"] and r["status"] == "reached"
+    assert [p["label"] for p in real.paths] == ["above it", "hover"]  # two separate moves, as before
+
+
+def test_blending_on_plans_in_the_twin_and_runs_one_motion(twin):
+    real, _ = twin
+    speeds = []
+    send = real.arm.send_goals
+    real.arm.send_goals = lambda q, speed, accel=10, wait=False: speeds.append(speed) or send(q, speed, accel, wait)
+    r = blend.run(cfg_blend(True, transit_speed_fraction=0.5), real, "above, hover", legs())
+    assert r["ok"] and r["status"] == "reached", r
+    assert speeds == [750, 150]  # transit at motion.transit_speed_fraction; the hover keeps its own (descent) fraction
+    # the arm checked both segments itself and ended where the twin's last move ended
+    assert [p["label"] for p in real.paths] == ["above, hover: above it", "above, hover: hover"]
+    assert np.allclose(real.model.tcp(real.arm.q)[:3, 3], [0.15, 0.02, 0.045], atol=1e-3)
+    assert real._motion_goal is not None and np.allclose(real._motion_goal[:7], real.arm.q[:7])
+
+
+def test_blending_refuses_before_moving_when_a_segment_fails_the_check(twin):
+    real, _ = twin
+    q0 = real.arm.q.copy()
+    bad = np.array(q0[:7])
+    bad[5] = math.radians(110)  # joint 6 beyond its limit margin
+    r = real.run_blended([q0[:7], bad], label="t")
+    assert not r["ok"] and r["status"] == "blocked"
+    assert np.allclose(real.arm.q, q0)
+
+
+class FakeServoArm:
+    """A 'real' arm for the sending loop: joints move toward the last goal at `rate` rad/s (sag: stop `sag` short)."""
+
+    simulated = False
+
+    def __init__(self, model, q0, rate=1.0, sag=0.0, refuse_at=None, stuck=False):
+        self.model, self.q = model, np.array(q0, float)
+        self.goal, self.rate, self.sag, self.stuck = self.q[:7].copy(), rate, sag, stuck
+        self.t = time.monotonic()
+        self.sent, self.holds, self.refuse_at = [], 0, refuse_at
+
+    def _advance(self):
+        now = time.monotonic()
+        dt, self.t = now - self.t, now
+        if self.stuck:
+            return
+        d = self.goal - self.q[:7]
+        n = float(np.abs(d).max())
+        target = self.goal - np.sign(d) * min(self.sag, n)
+        dd = target - self.q[:7]
+        m = float(np.abs(dd).max())
+        if m > 1e-9:
+            self.q[:7] += dd * min(1.0, self.rate * dt / m)
+
+    def state(self):
+        self._advance()
+        return ArmState(self.q.copy(), self.model.tcp(self.q), 0.5, True, True, time.time(),
+                        [{"motor": i, "torque_enabled": True, "voltage_v": 12.2, "error": None} for i in range(1, 9)])
+
+    def send_goals(self, q7, speed, accel=10, wait=False):
+        self._advance()
+        k = len(self.sent)
+        progress = None
+        if self.sent:
+            prev, now = np.asarray(self.sent[-1][0]), self.q[:7]
+            start = np.asarray(self.sent[-2][0]) if len(self.sent) > 1 else self.start
+            d = prev - start
+            j = int(np.argmax(np.abs(d)))
+            progress = float((now[j] - start[j]) / d[j]) if abs(d[j]) > 1e-9 else 1.0
+        self.sent.append((np.asarray(q7, float)[:7].copy(), wait, progress))
+        if self.refuse_at == k:
+            return {"motion": {"status": "refused"}, "detail": "collision: test"}
+        self.goal = np.asarray(q7, float)[:7].copy()
+        if not wait:
+            return {"motion": {"status": "sent"}, "duration_s": 0.2}
+        while float(np.abs(self.goal - self.q[:7]).max()) > self.sag + 1e-6:
+            time.sleep(0.01)
+            self._advance()
+        return {"motion": {"status": "reached", "duration_ms": 10}}
+
+    def hold(self):
+        self.holds += 1
+        self.goal = self.q[:7].copy()
+        return {"held": True}
+
+
+def real_safe(arm, model):
+    s = SafeArm(arm, model, CFG, real=True, auto=True, out=lambda *_: None, work_area=None)
+    s.tool_clearance = None  # speed: the loop is under test, not the clearance check
+    s.driven = True
+    return s
+
+
+def waypoints(model):
+    q = np.array(LOOK, float)
+    out = []
+    for k in range(1, 4):
+        w = q[:7].copy()
+        w[0] += math.radians(10) * k  # base turns 10 deg per waypoint
+        out.append(w)
+    return out
+
+
+def test_sending_loop_blends_each_goal_in_before_the_last_is_reached():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm.start = np.array(LOOK, float)[:7]
+    s = real_safe(arm, model)
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert r["ok"] and r["status"] == "reached", r
+    assert [w for _, w, _ in arm.sent] == [False, False, True]  # only the last goal waits
+    for _, _, prog in arm.sent[1:]:  # each next goal went out at ~85 % of the previous segment, not after arrival
+        assert 0.8 <= prog < 1.0
+    assert arm.holds == 0
+
+
+def test_sending_loop_tolerates_sag_short_of_the_blend_point():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60), sag=math.radians(2))  # 2 deg of a 10 deg segment: 80 %
+    arm.start = np.array(LOOK, float)[:7]
+    s = real_safe(arm, model)
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert r["ok"], r
+    assert arm.holds == 0
+
+
+def test_sending_loop_holds_on_a_refused_goal_and_sends_nothing_more():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60), refuse_at=1)
+    arm.start = np.array(LOOK, float)[:7]
+    s = real_safe(arm, model)
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert not r["ok"] and r["status"] == "refused"
+    assert arm.holds == 1 and len(arm.sent) == 2
+
+
+def test_sending_loop_holds_when_the_arm_stops_making_progress():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, stuck=True)
+    arm.start = np.array(LOOK, float)[:7]
+    s = real_safe(arm, model)
+    t0 = time.monotonic()
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert not r["ok"] and r["status"] == "stalled" and arm.holds == 1 and len(arm.sent) == 1
+    assert time.monotonic() - t0 < 2.0

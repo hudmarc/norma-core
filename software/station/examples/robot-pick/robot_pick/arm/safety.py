@@ -83,6 +83,7 @@ class SafeArm:
         self.driven = False  # a real move ran this session: from then on every motor must hold torque
         self.moving = False  # a real motion is running (Ctrl+C in `serve` then sends HOLD)
         self.stopped = False  # the operator pressed Stop: every move is refused until a new request clears it
+        self.halted = False  # HOLD was sent during the motion in flight: a blended motion sends nothing more
         if work_area is _UNSET:
             from robot_pick.arm.work_area import load_work_area
 
@@ -283,6 +284,124 @@ class SafeArm:
             plan.ok, plan.reason = False, "IK did not return the requested joint configuration"
         return self._run_plan(plan, label)
 
+    # -- blended (continuous) motion through joint waypoints ---------------------------------------------
+
+    def run_blended(self, qs, *, labels: list[str] | None = None, label: str = "", speed=None,
+                    accel: int = 10, blend_at: float = 0.85) -> dict:
+        """ONE continuous motion through joint waypoints (arm joints 1-7, rad), e.g. the goals the twin reached.
+
+        Every segment is checked here first exactly like a single move (limits, table, meshes, work area, joint
+        change; the first from the arm's present joints, each next from the previous waypoint), and nothing moves
+        unless all pass; one confirmation for the whole motion. Then each goal goes to POST /goals (every joint
+        gets its own servo speed so all arrive together on the straight joint line, the path checked here)
+        without waiting, and the next one when the lead joint is `blend_at` of the way: no stop in between.
+        Only the last goal waits for arrival. HOLD on SPACE/Ctrl+C, Stop, a motor fault, a refused goal, or a
+        joint that stops making progress. speed: lead-joint steps/s, one for all or one per waypoint."""
+        if s := self._stopped():
+            return s
+        qs = [np.asarray(q, float)[:7] for q in qs]
+        speeds = [self.speed if v is None else int(v) for v in (speed if isinstance(speed, (list, tuple)) else [speed] * len(qs))]
+        if not qs:
+            return {"ok": True, "status": "already there"}
+        q = np.asarray(self.arm.state().q, float).copy()
+        paths, checks = [], []
+        for k, q7 in enumerate(qs):
+            q1 = q.copy()
+            q1[:7] = q7
+            plan = Plan(self.model.tcp(q1), q.copy(), q1, None, True, "", {})
+            c = self.check(plan)
+            name = labels[k] if labels and k < len(labels) else f"{label} ({k + 1}/{len(qs)})"
+            self.out(("[SIM] " if not self.real else "[REAL] ") + f"{name} [blended {k + 1}/{len(qs)}]: " + c.describe())
+            paths.append(self._record(plan, c, name))
+            checks.append(c)
+            if not c.ok:
+                return {"ok": False, "status": "blocked", "problems": c.problems, "check": c}
+            q = q1
+        if bad := self.health():
+            return self._fault(bad, "before this motion")
+        if self.real and not self.auto:
+            for p in paths:
+                self._set_status(p, "waiting_for_go")
+            if self.confirm(f"Type 'go' to move the REAL arm through {len(qs)} blended waypoints: ").strip().lower() != "go":
+                for p in paths:
+                    self._set_status(p, "cancelled")
+                return {"ok": False, "status": "cancelled"}
+        for p in paths:
+            self._set_status(p, "moving")
+        motion = self._run_with_estop(lambda: self._blend(qs, speeds, accel, blend_at))
+        st = motion.get("status")
+        if bad := self._after_motion(motion):
+            for p in paths:
+                self._set_status(p, "motor_fault", problems=bad, motion=motion)
+            return {**self._fault(bad, f"after this motion ({st})"), "motion": motion, "check": checks[-1]}
+        for p in paths:
+            self._set_status(p, str(st), motion=motion)
+        return {"ok": st == "reached", "status": st, "motion": motion, "check": checks[-1]}
+
+    def _blend(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float) -> dict:
+        """The sending loop of run_blended (runs in _run_with_estop's worker thread on the real arm)."""
+        arm = self.arm
+        q_prev = np.asarray(arm.state().q[:7], float)
+        t_start = time.monotonic()
+        for k, q7 in enumerate(qs):
+            if self.halted or self.stopped:
+                return self._held_again(k)
+            last = k == len(qs) - 1
+            speed = speeds[k]
+            r = arm.send_goals(q7, speed, accel, wait=last)
+            m = dict(r.get("motion") or {})
+            if last:
+                return {**m, "blended": len(qs), "total_ms": int((time.monotonic() - t_start) * 1000)}
+            if m.get("status") != "sent":
+                self._halt(f"waypoint {k + 1}: {m.get('status')} {r.get('detail', '')}")
+                return {**m, "status": m.get("status") or "refused", "detail": r.get("detail"), "at": k}
+            d = q7 - q_prev
+            lead = int(np.argmax(np.abs(d)))
+            if arm.simulated or abs(d[lead]) < math.radians(0.3):
+                q_prev = q7
+                continue
+            expect = float(r.get("duration_s") or abs(d[lead]) * STEPS_PER_RAD / max(1, speed))
+            t0 = time.monotonic()
+            while True:
+                if self.halted or self.stopped:
+                    return self._held_again(k)
+                s = arm.state()
+                if bad := health_problems(s, expect_torque=True):
+                    self._halt("; ".join(bad))
+                    return {"status": "motor_fault", "problems": bad, "at": k}
+                prog = float((s.q[lead] - q_prev[lead]) / d[lead])
+                waited = time.monotonic() - t0
+                if prog >= blend_at:
+                    break
+                if waited >= 1.5 * expect + 0.5:
+                    if prog >= 0.5:  # load sag: the lead stopped short of blend_at, but it got there
+                        break
+                    why = f"joint {lead + 1} only {prog * 100:.0f} % of the way to waypoint {k + 1} after {waited:.1f} s"
+                    self._halt(why)
+                    return {"status": "stalled", "detail": why, "at": k}
+                time.sleep(0.02)
+            q_prev = q7
+        return {"status": "reached"}
+
+    def _held_again(self, k: int) -> dict:
+        """Stopped from outside (SPACE/Ctrl+C/Stop) while a goal may have been in flight: HOLD once more, so a goal
+        that reached the API after the first HOLD is overwritten too."""
+        if self.real:
+            try:
+                self.arm.hold()
+            except Exception as e:
+                self.out(f"  HOLD FAILED: {e}")
+        return {"status": "held", "at": k}
+
+    def _halt(self, why: str) -> None:
+        """HOLD the real arm (goals := present, torque stays on) and send nothing more."""
+        self.halted = True
+        if self.real:
+            try:
+                self.out(f"  HOLD ({why}): {self.arm.hold()}")
+            except Exception as e:
+                self.out(f"  HOLD FAILED ({why}): {e}")
+
     def gripper(self, open_: float, max_load_pct: float | None = None) -> dict:
         if not 0.0 <= open_ <= 1.0:
             return {"ok": False, "status": "blocked", "problems": ["gripper must be 0..1"]}
@@ -311,6 +430,7 @@ class SafeArm:
                 result["motion"] = {"status": "error", "detail": str(e)}
 
         t = threading.Thread(target=worker, daemon=True)
+        self.halted = False
         self.moving = True
         t.start()
         # Keys are read only on the main thread; under `serve` the terminal loop there turns Ctrl+C into HOLD.
@@ -325,7 +445,7 @@ class SafeArm:
                 if fd is not None and select.select([sys.stdin], [], [], 0.05)[0]:
                     ch = sys.stdin.read(1)
                     if ch == " " and not held:
-                        held = True
+                        held = self.halted = True
                         self.out("  HOLD sent: " + str(self.arm.hold()))
                         self.out("  press 't' to release torque (the arm WILL drop), anything else to keep holding")
                     elif ch == "t" and held:
@@ -334,6 +454,7 @@ class SafeArm:
                 else:
                     t.join(0.05)
         except KeyboardInterrupt:
+            self.halted = True
             self.out("  HOLD sent: " + str(self.arm.hold()))
             held = True
         finally:

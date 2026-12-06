@@ -571,10 +571,19 @@ def release_over_rim(cfg: dict, safe, container) -> dict:
         print(f"  release over the rim: tips {z * 100:.1f} cm (model), {tilt:.0f} deg tilt; rim {container.top_z * 100:.1f} cm; "
               f"the object falls ~{fall * 100:.0f} cm inside (the lowest this arm can release over this rim)")
         sp = into.get("drop_speed_fraction", 0.15)
+        from robot_pick.app import blend
+
         steps = [("up to the look posture", lambda: _slow(safe, lambda: safe.move_to_joints(q_rise, label="up to the look posture"), sp)),
                  ("over the rim", lambda: _slow(safe, lambda: safe.move_to_joints(q_drop, label="over the rim"), sp)),
                  ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
-                 ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from it"), sp))]
+                 ("away", lambda: _slow(safe, lambda: safe.move_to_joints(q_away, label="away from it"), sp))
+                 ] if not blend.enabled(cfg) else [  # blended (config motion.blend): up to the look posture -> over the rim in one motion
+                 ("over the rim", lambda: blend.run(cfg, safe, "up to the look posture, over the rim", [
+                     lambda a: a.move_to_joints(q_rise, label="up to the look posture"),
+                     lambda a: a.move_to_joints(q_drop, label="over the rim")], fraction=sp)),
+                 ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+                 ("away", lambda: blend.run(cfg, safe, "away from it", [
+                     lambda a: a.move_to_joints(q_away, label="away from it")], fraction=sp))]
         for name, step in steps:
             res = step()
             if not res.get("ok"):
@@ -617,12 +626,23 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
         return {"ok": False, "status": "blocked", "problems": [bad]}
     z_release = max(g["min_tip_z_m"], plan.z_grasp + into.get("floor_m", 0.005) + into.get("release_gap_m", 0.005))
     carry = into.get("carry_speed_fraction", 0.15)
+    from robot_pick.app import blend
+
     steps = [
         ("up to carry height", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height"), carry)),
         ("over the container", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container"), carry)),
         ("lower it in", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower it in"))),
         ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
         ("up", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_carry, plan.yaw), label="up"))),
+    ] if not blend.enabled(cfg) else [  # blended (config motion.blend): carry in one motion; up -> look in one
+        ("carry it over the container", lambda: blend.run(cfg, safe, "carry it over the container", [
+            lambda a: a.move_to(down(plan.x, plan.y, z_carry, plan.yaw), label="up to carry height"),
+            lambda a: a.move_to(down(cx, cy, z_carry, plan.yaw), label="over the container")], fraction=carry)),
+        ("lower it in", lambda: _slow(safe, lambda: safe.move_to(down(cx, cy, z_release, plan.yaw), label="lower it in"))),
+        ("let go", lambda: safe.gripper(min(1.0, safe.arm.state().gripper + into.get("release_open_frac", 0.3)))),
+        ("up, back to look", lambda: blend.run(cfg, safe, "up, back to look", [
+            (lambda a: a.move_to(down(cx, cy, z_carry, plan.yaw), label="up"), _SPEEDS["descent"]),
+            lambda a: go_view(cfg, a)])),
     ]
     print(f"  place: carry at {z_carry * 100:.1f} cm over a {container.top_z * 100:.1f} cm rim, release with the tips at "
           f"{z_release * 100:.1f} cm (as low as at the pick + floor + gap)")
@@ -1007,8 +1027,11 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     grip = None
     if skip:  # no close look: open the jaws on the way (the self mask only matters for a look)
         grip = plan_grasp(o1, yaw, cfg["grasp"]).open_frac
-    m = safe.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
-                     label="above it" + (", jaws opening on the way" if grip else ", to look again"))
+    from robot_pick.app import blend
+
+    m = blend.run(cfg, safe, "above it", [  # config motion.blend: one motion (incl. a wrist pre-turn), no settle
+        lambda a: a.move_to(down(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
+                            label="above it" + (", jaws opening on the way" if grip else ", to look again"))])
     if not m.get("ok"):
         return {"ok": False, "first": o1, "reason": f"could not move above it: {m.get('status')}"}
     if not (real and cfg["grasp"].get("refine", True)):
@@ -1182,7 +1205,13 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
             print(f"  plan: jaws turned {math.degrees(yw):.0f} deg: that one passes")
     need_open = safe.arm.state().gripper < plan.open_frac - 0.03  # open at travel height, well above the fruit
-    if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
+    from robot_pick.app import blend
+
+    turn = abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10)
+    open_on_turn = plan.open_frac if need_open else None  # blended: the jaws open during the turn, at travel height
+    if turn and blend.enabled(cfg):
+        need_open = False
+    if turn and not blend.enabled(cfg):
         r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw),
                          gripper=plan.open_frac if need_open else None, label="turn the jaws (and open them)")
         if not r.get("ok"):
@@ -1197,6 +1226,15 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"))),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
                                                              label=f"down to {last * 100:.0f} cm above grasp height"))),
+    ] if not blend.enabled(cfg) else [  # blended (config motion.blend): (turn the jaws ->) hover -> 1 cm above, one motion
+        ("hover", lambda: blend.run(cfg, safe, "hover, down to 1 cm above", (
+            [lambda a: a.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), gripper=open_on_turn,
+                                 label="turn the jaws (and open them)")] if turn else []) + [
+            (lambda a: a.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it"), _SPEEDS["descent"]),
+            (lambda a: a.move_to(down(plan.x, plan.y, plan.z_grasp + last, plan.yaw),
+                                 label=f"down to {last * 100:.0f} cm above grasp height"), _SPEEDS["descent"])])),
+    ]
+    steps += [
         ("last cm", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="the last cm, slowly"),
                                   cfg["grasp"].get("final_descent_speed_fraction", 0.1))),
         ("close", lambda: close_with_force(safe, g, query, plan.width_m)),
@@ -1208,11 +1246,11 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             if name in ("hover", "descend", "last cm", "close"):
                 lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
-    time.sleep(0.15)
+    time.sleep(0.0 if blend.enabled(cfg) else 0.15)  # the gripper call returned once the jaws stood still
     held, mm = holding(safe.arm.state().gripper, g)
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
-    safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")
-    time.sleep(0.15)
+    blend.run(cfg, safe, "lift", [lambda a: a.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")])
+    time.sleep(0.0 if blend.enabled(cfg) else 0.15)
     still, mm2 = holding(safe.arm.state().gripper, g)
     ok = held and still
     print(f"after lifting: jaws {mm2:.0f} mm apart -> {'PICKED' if ok else 'NOT PICKED'}")
@@ -1244,7 +1282,9 @@ def cmd_pick(cfg: dict, args) -> int:
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     try:
         if args.real:
-            if not go_view(cfg, safe).get("ok"):
+            from robot_pick.app import blend
+
+            if not blend.run(cfg, safe, "look", [lambda a: go_view(cfg, a)]).get("ok"):  # motion.blend: one motion
                 return 1
         else:
             print("SIMULATED pick: observing from where the real arm is now; moves only in the twin")
@@ -1354,7 +1394,14 @@ def cmd_pick(cfg: dict, args) -> int:
             plan = res["plan"]
             d = _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
             o = safe.gripper(1.0) if d.get("ok") else {"ok": False, "status": "not sent"}
-            u = lift(cfg, safe, plan.yaw)
+            from robot_pick.app import blend
+
+            if d.get("ok") and blend.enabled(cfg):  # blended: lift -> look in one motion
+                u = blend.run(cfg, safe, "lift, back to look", [
+                    lambda a: a.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift"),
+                    lambda a: go_view(cfg, a)])
+            else:
+                u = lift(cfg, safe, plan.yaw)
             print(f"held it; set down: {d.get('status')}, open: {o.get('status')}, lift: {u.get('status')}")
         elif ok:
             print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
