@@ -89,7 +89,7 @@ detect:                               # zero-shot detection from text: perceptio
 
 touch:                                # P3 touch test
   clearance_m: 0.02                   # hover this far above the object's top
-  reach_r_m: [0.09, 0.155]            # gripper-down hover reach, from the base axis (IK scan 2026-12-05,
+  reach_r_m: [0.09, 0.17]             # (2026-12-06: 17 cm at y -4.6 passes from look, 3 jaw turns) gripper-down hover reach, from the base axis (IK scan 2026-12-05,
                                       # yaw -84 deg, view -> above -> hover all pass the safety layer)
 
 grasp:                                # planning/grasp.py: top-down pick
