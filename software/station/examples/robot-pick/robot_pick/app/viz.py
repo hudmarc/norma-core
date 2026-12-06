@@ -40,6 +40,12 @@ def init(app_id: str, *, spawn: bool, save: str | None) -> None:
                 time.sleep(0.1)
         rr.connect_grpc(f"rerun+http://127.0.0.1:{VIEWER_PORT}/proxy")
     rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+    try:  # the demo layout (blueprint), status panel and plots: app/viz_demo.py; never fatal
+        from robot_pick.app import viz_demo
+
+        viz_demo.enable()
+    except Exception:
+        pass
 
 
 def hello() -> int:
