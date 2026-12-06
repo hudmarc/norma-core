@@ -78,6 +78,7 @@ detect:
   aliases: {currant: [strawberry, berry, cherry, ball], blueberry: [cube, ball, berry, grape], cup: [cube, mug, glass],
             strawberry: [currant, berry, cherry, ball, toy]}
   min_size_m: {strawberry: 0.025}    # smallest plausible footprint (a 0.6 cm 'strawberry' is the redcurrant)
+  max_top_m: {strawberry: 0.05, blueberry: 0.03, currant: 0.03}   # fruit lies low (the cup's red logo read 'strawberry')
   colour_of: {currant: red, blueberry: '!red'}   # a small red thing is the currant, never the blueberry
   ignore_tall_near_xy_r: [0.095, 0.002, 0.045]   # the jaws, seen from look (tool tip at (9.5, 0.2) cm)   # labels small fruit gets
   small_on_table: {enabled: true, max_box_px: 80, height_m: 0.009, max_depth_disagree_m: 0.012}   # see _small_on_table                               # zero-shot detection from text: perception/detect/

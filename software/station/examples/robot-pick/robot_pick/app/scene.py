@@ -706,6 +706,7 @@ _MAX_SIZE: dict = {}  # object name -> largest plausible footprint (m), from con
 _ALIASES: dict = {}  # query noun -> other detector labels that may be it, from config detect.aliases
 _MIN_SIZE: dict = {}  # object name -> smallest plausible footprint (m), from config detect.min_size_m
 _TASK_ITEMS: list = []  # the nouns of a task's items (an alias is never one of them)
+_MAX_TOP: dict = {}  # config detect.max_top_m: object name -> highest plausible top (m)
 _COLOURS: dict = {}  # config detect.colour_of: object name -> colour it must read ('!red': must not)
 _IGNORE_NEAR: dict = {}  # config detect.ignore_tall_near_xy_r: the jaws seen from look
 
@@ -728,6 +729,9 @@ def _pick(r: dict, query: str | None, all_: bool = False):
             for name, lim in _MIN_SIZE.items():
                 if name in query.lower():
                     cs = [(i, o) for i, o in cs if max(o.size[0], o.size[1]) >= lim]
+            for name, hmax in _MAX_TOP.items():  # fruit lies low: a 6.6 cm tall "strawberry" is the cup (its red logo)
+                if name in query.lower():
+                    cs = [(i, o) for i, o in cs if o.top_z <= hmax]
             for name, col in _COLOURS.items():  # a currant reads red, a blueberry never does (when a colour was read)
                 if name in query.lower():
                     if col.startswith("!"):
@@ -1394,7 +1398,7 @@ def _left_out(r: dict, item: str, container) -> list:
     out = []
     for _, o in _pick(r, item, all_=True):
         if container is not None:
-            R = max(container.size[0], container.size[1]) / 2 + 0.01
+            R = max(container.size[0], container.size[1]) / 2 + 0.02  # in, on or against the container
             if np.linalg.norm(o.centroid[:2] - container.centroid[:2]) < R:
                 continue  # in (or on) the container
         out.append(o)
@@ -1414,6 +1418,7 @@ def cmd_task(cfg: dict, args) -> int:
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
     _COLOURS.update(cfg["detect"].get("colour_of", {}) or {})
+    _MAX_TOP.update(cfg["detect"].get("max_top_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     tries = {it: 0 for it in args.items}
     prompts = _prompts(cfg, list(args.items) + ([args.into] if args.into else []))
@@ -1491,6 +1496,7 @@ def cmd_pick(cfg: dict, args) -> int:
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
     _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
     _COLOURS.update(cfg["detect"].get("colour_of", {}) or {})
+    _MAX_TOP.update(cfg["detect"].get("max_top_m", {}) or {})
     if cfg["detect"].get("ignore_tall_near_xy_r"):
         _IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
     safe = getattr(args, "safe", None) or _safe(cfg, args.real)
