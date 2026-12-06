@@ -719,7 +719,7 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                  ("away", lambda: blend.run(cfg, safe, "away from it", [
                      lambda a: a.move_to_joints(q_away, label="away from it")], fraction=sp))]
         for name, step in steps:
-            if name == "let go" and PICK_CONTEXT.get("scene") is not None:  # is the cup really under us?
+            if name == "let go" and PICK_CONTEXT.get("scene") is not None and cfg.get("into", {}).get("rim_check", False):
                 ok, why = rim_present(cfg, PICK_CONTEXT["scene"], container)
                 print(f"  rim check over the remembered {PICK_CONTEXT.get('into_name') or 'container'}: {why}")
                 if not ok:

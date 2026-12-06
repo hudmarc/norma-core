@@ -120,6 +120,8 @@ into:                                 # pick --into <container>: carry, lower to
   carry_speed_fraction: 0.3          # carry slowly: a held soft object must not swing
   known_containers: {cup: {height_m: 0.09, diameter_m: 0.08}}   # the paper cup (operator: ~9 cm high)
   container_margin_m: 0.015            # keep-out around a container's walls and rim (the lower jaw edge pushed the cup)
+  rim_check: false                    # depth check of the rim before letting go: off (the cup's position estimate wanders
+                                      # 2-4 cm between looks, so a 1.5 cm rim check failed with the cup in place)
   allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture
   drop_sag_m: 0.015
   drop_radius_tol_m: 0.006
