@@ -554,6 +554,76 @@ def _posture_table(sim) -> dict:
     return d
 
 
+def _known_container(cfg: dict, obs, name: str):
+    """A container sighting with its known size (config into.known_containers) and a rim-circle-fitted centre."""
+    import copy
+
+    known = (cfg.get("into", {}).get("known_containers") or {}).get(name)
+    c = copy.copy(obs)
+    if known:
+        h, dia = float(known["height_m"]), float(known["diameter_m"])
+        fit = _rim_centre(c, dia / 2)
+        if fit is not None:
+            c.centroid = np.array([fit[0], fit[1], h / 2])
+        c.top_z, c.size, c.yaw = h, (dia, dia, h), 0.0
+    return c
+
+
+def verify_container(cfg: dict, safe, container):
+    """Before letting go over a container: look at the table from the folded look posture (the wrist as it is, the
+    object still held) and check the container is still where the release was planned. Moved -> its new position
+    (and remembered for the rest of the task); not seen -> a quick swipe to find it; still not found -> None.
+    (Operator 2026-12-06: check the cup is there before dropping; adjust if moved; scan if it cannot be seen.)"""
+    scene, name = PICK_CONTEXT.get("scene"), PICK_CONTEXT.get("into_name") or "cup"
+    if scene is None:
+        return container
+    known = (cfg.get("into", {}).get("known_containers") or {}).get(name)
+    q = np.radians(cfg["poses"]["look"]["joints_deg"])
+    q[6] = float(safe.arm.state().q[6])  # keep the wrist turn (no big wrist move with the object held)
+    r = _slow(safe, lambda: safe.move_to_joints(q, label="look at the container before letting go"),
+              cfg.get("into", {}).get("drop_speed_fraction", 0.3))
+    if not r.get("ok"):
+        return container
+
+    def candidates(objs):
+        out = []
+        for _, o in objs:
+            if o is None or o.n_points < 1000 or max(o.size[0], o.size[1]) < 0.04:
+                continue
+            if known and not (0.55 * known["height_m"] <= o.top_z <= 1.3 * known["height_m"]):
+                continue
+            if name in o.label or o.label in (_ALIASES.get(name) or []):
+                out.append(o)
+        return out
+
+    obs = scene.observe(_prompts(cfg, [name]))
+    cands = candidates(obs["objects"])
+    if not cands:
+        print(f"  the {name} is not in view: a quick scan to find it")
+        from robot_pick.app.scan import scan_field
+
+        sw = scan_field(cfg, safe, scene, _prompts(cfg, [name]))
+        cands = candidates([(so.db_id, so.obs) for so in sw.get("objects", [])])
+        if not cands:
+            print(f"  scan: no {name} found")
+            return None
+    best = min(cands, key=lambda o: np.linalg.norm(o.centroid[:2] - container.centroid[:2]))
+    new = _known_container(cfg, best, name)
+    moved = float(np.linalg.norm(new.centroid[:2] - container.centroid[:2]))
+    if moved < cfg.get("into", {}).get("container_moved_m", 0.02):
+        print(f"  the {name} is where it was ({moved * 100:.1f} cm): releasing as planned")
+        return container
+    print(f"  the {name} moved {moved * 100:.1f} cm, to ({new.centroid[0] * 100:.1f}, {new.centroid[1] * 100:.1f}) cm: "
+          "releasing over its new position")
+    PICK_CONTEXT["container"] = new
+    import json as _json
+    from robot_pick import ROOT
+
+    (ROOT / "data" / f"last_{name}.json").write_text(_json.dumps({"xy": [float(new.centroid[0]), float(new.centroid[1])],
+                                                                  "t": time.time()}))
+    return new
+
+
 def release_over_rim(cfg: dict, safe, container) -> dict:
     """A container too tall to lower into (operator 2026-12-06, the 9 cm paper cup): release with the held object
     just above the rim, from the LOWEST upright posture whose jaw tips clear it (tilted <= into.max_tilt_deg),
@@ -654,6 +724,9 @@ def put_into(cfg: dict, safe, plan, container) -> dict:
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
     z_carry = into.get("max_tool_z_m", 0.075)
     if into.get("allow_tall_drop") and _too_tall(cfg, container):
+        container = verify_container(cfg, safe, container)
+        if container is None:
+            return {"ok": False, "status": "blocked", "problems": ["the container is not where it was and a scan did not find it"]}
         return release_over_rim(cfg, safe, container)
     if bad := container_problem(cfg, container):
         return {"ok": False, "status": "blocked", "problems": [bad]}
@@ -1473,6 +1546,10 @@ def cmd_task(cfg: dict, args) -> int:
                                    backend=args.backend, safe=safe, scene=scene, first=world, no_view=True,
                                    container=container, container_src=container_src)
                 cmd_pick(cfg, ns)
+                if container is not None and PICK_CONTEXT.get("container") is not None and \
+                        PICK_CONTEXT["container"] is not container:  # the check before a release found it moved
+                    container = PICK_CONTEXT["container"]
+                    print(f"  task: the {args.into} is now at ({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm")
                 if container is None and PICK_CONTEXT.get("container") is not None:  # the cup: found once, then fixed
                     container, container_src = PICK_CONTEXT["container"], PICK_CONTEXT.get("container_src")
                     print(f"  task: the {args.into} is at ({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm for this run")
@@ -1540,7 +1617,8 @@ def cmd_pick(cfg: dict, args) -> int:
             if sw.get("objects"):  # the swipe's map is the first sighting: no second still look (saves ~9 s)
                 args.first = {"objects": [(so.db_id, so.obs) for so in sw["objects"]], "scan": True}
         container = None
-        PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None, tilt=0.0, tilt_dz=0.0)
+        PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None, tilt=0.0, tilt_dz=0.0,
+                            scene=scene if args.real else None, into_name=getattr(args, "into", None))
         rc = None
         if getattr(args, "into", None) and getattr(args, "container", None) is not None:  # fixed for the whole task
             container = args.container
