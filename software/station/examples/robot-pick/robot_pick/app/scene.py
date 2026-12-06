@@ -450,6 +450,39 @@ def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
     return r
 
 
+def _container_from_2d(cfg: dict, r: dict, name: str):
+    """A container the detector boxes but depth cannot localize (transparent): its centre where the ray through
+    the box centre meets its known half height (config into.known_containers.<name>: height_m, diameter_m)."""
+    from robot_pick.perception.objects import ObjectObs
+
+    known = (cfg.get("into", {}).get("known_containers") or {}).get(name)
+    if not known:
+        return None
+    dets = [(cam, d) for cam, d, _ in r.get("detections", []) if name in (d.phrase or d.label)]
+    if not dets:
+        return None
+    cam, d = max(dets, key=lambda cd: cd[1].score)
+    T_bc, K = r["T_base_cam"], r["K"]
+    R = T_bc[:3, :3]
+    base = 0.0
+    if cam == "R":
+        from robot_pick.perception.stereo_calib import Rectifier
+
+        base = Rectifier.load().baseline_m
+    o = T_bc[:3, 3] + R @ np.array([base, 0.0, 0.0])
+    u, v = (d.box[0] + d.box[2]) / 2, (d.box[1] + d.box[3]) / 2
+    ray = R @ np.linalg.inv(K) @ np.array([u, v, 1.0])
+    if ray[2] > -1e-6:
+        return None
+    h, dia = float(known["height_m"]), float(known["diameter_m"])
+    p = o + (h / 2 - o[2]) / ray[2] * ray
+    obs = ObjectObs(name, d.score, d.box, np.array([p[0], p[1], h / 2]), h, (dia, dia, h), 0.0, (0.0, 0.0, 0.0),
+                    None, 0, table_z=0.0, cameras=cam)
+    print(f"  {name}: depth cannot see it (transparent?): from the detector's box and its known size "
+          f"({dia * 100:.1f} cm across, {h * 100:.1f} cm high): centre ({p[0] * 100:.1f}, {p[1] * 100:.1f}) cm")
+    return obs
+
+
 def container_problem(cfg: dict, container) -> str:
     """Why a held object cannot be placed gently into this container ('' when it can)."""
     into = cfg.get("into", {})
@@ -1056,6 +1089,9 @@ def cmd_pick(cfg: dict, args) -> int:
         if getattr(args, "into", None):
             rc = scene.observe(_prompts(cfg, [args.into]))
             cid, container = _pick(rc, args.into)
+            if container is None:  # e.g. a clear plastic cup: the detector sees it, stereo depth looks through it
+                container = _container_from_2d(cfg, rc, args.into)
+                cid = "2d"
             if container is None:
                 print(f"pick stopped: no {args.into!r} located (see the live view)")
                 return 1
