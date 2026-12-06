@@ -261,7 +261,15 @@ def go_view(cfg: dict, safe) -> dict:
 
     look = cfg["poses"].get("look")
     if isinstance(look, dict):  # observe from the high look pose; `view` stays the travel / close-look height
-        return safe.move_to_joints(np.radians(look["joints_deg"]), label="look")
+        target = np.radians(look["joints_deg"])
+        q = np.asarray(safe.arm.state().q[:7], float)
+        if abs(target[6] - q[6]) > math.radians(100):  # SafeArm refuses > 120 deg of wrist turn in one move:
+            mid = q.copy()                              # turn the wrist halfway first, where the arm is
+            mid[6] = q[6] + (target[6] - q[6]) / 2
+            r = safe.move_to_joints(mid, label="turn the wrist halfway")
+            if not r.get("ok"):
+                return r
+        return safe.move_to_joints(target, label="look")
     x, y, z, yaw = cfg["poses"]["view"]
     return safe.move_to(down(x, y, z, yaw), label="view")
 
