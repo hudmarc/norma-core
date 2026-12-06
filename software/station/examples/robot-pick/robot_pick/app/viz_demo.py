@@ -414,6 +414,14 @@ def grasp(plan, o=None, max_open_mm: float | None = None) -> None:
 
 
 @_guard
+def forget_scan() -> None:
+    """The sweep's boxes off the 3D view: the map changed (a moved cup left ghost cups at its old places)."""
+    import rerun as rr
+
+    rr.log("world/scan", rr.Clear(recursive=True))
+
+
+@_guard
 def cup(container, name: str | None = None) -> None:
     """The container at its known size (centre fitted to the rim), with its rim drawn as a ring."""
     import rerun as rr

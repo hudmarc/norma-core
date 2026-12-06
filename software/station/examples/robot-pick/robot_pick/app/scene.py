@@ -1360,7 +1360,8 @@ def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None
     if o1 is None:
         return {"ok": False, "reason": f"no {query!r} located (see the live view)"}
     print(f"first sighting #{oid}: {o1.describe()}")
-    PICK_CONTEXT["others"] = [o for _, o in r1["objects"] if o is not None]
+    PICK_CONTEXT["others"] = _drop_container_ghosts([o for _, o in r1["objects"] if o is not None],
+                                                    PICK_CONTEXT.get("container"), PICK_CONTEXT.get("into_name"))
     yaw = yaw_for(o1) if yaw_for else _yaw(cfg)
     z_t, yw, why = choose_approach(cfg, safe, float(o1.centroid[0]), float(o1.centroid[1]), o1.top_z, yaw, o1)
     if z_t is None:
@@ -1669,6 +1670,23 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     return {**out, "ok": True, "picked": ok, "closed_mm": mm, "after_lift_mm": mm2, "reason": reason}
 
 
+def _drop_container_ghosts(objects: list, container, into: str | None) -> list:
+    """Earlier sightings of the container (it moved; or a tall box mislabelled 'cube') away from where it is now:
+    they are not obstacles and not cups (operator 2026-12-06: 4 ghost cups in the model)."""
+    if container is None:
+        return objects
+    R = max(container.size[0], container.size[1]) / 2
+    names = {"cup", "container", "cube", "mug", "glass", "box", (into or "cup").lower()}
+    out = []
+    for item in objects:
+        o = item[1] if isinstance(item, tuple) else item
+        if o is not None and o is not container and (o.top_z > 0.05 or str(o.label).lower() in names) and \
+                np.linalg.norm(o.centroid[:2] - container.centroid[:2]) > R + 0.01 and o.top_z > 0.04:
+            continue
+        out.append(item)
+    return out
+
+
 def _left_out(r: dict, item: str, container) -> list:
     """The item's sightings that are NOT in the container (still on the table: not done)."""
     out = []
@@ -1760,6 +1778,12 @@ def cmd_task(cfg: dict, args) -> int:
                 if container is None and PICK_CONTEXT.get("container") is not None:  # the cup: found once, then fixed
                     container, container_src = PICK_CONTEXT["container"], PICK_CONTEXT.get("container_src")
                     print(f"  task: the {args.into} is at ({container.centroid[0] * 100:.1f}, {container.centroid[1] * 100:.1f}) cm for this run")
+                if container is not None:
+                    n0 = len(world["objects"])
+                    world = {**world, "objects": _drop_container_ghosts(world["objects"], container, args.into)}
+                    if len(world["objects"]) < n0:
+                        print(f"  map: {n0 - len(world['objects'])} old {args.into} sighting(s) removed")
+                        vd.forget_scan()
                 ap = PICK_CONTEXT.get("approach")
                 if ap is not None:  # whatever was there has been picked (or tried): off the map
                     world = {**world, "objects": [(i, o) for i, o in world["objects"] if o is None or
@@ -1768,6 +1792,7 @@ def cmd_task(cfg: dict, args) -> int:
                 break
             world = look_all(False)  # the check: one look at the end of the round
             cont = PICK_CONTEXT.get("container")
+            world = {**world, "objects": _drop_container_ghosts(world["objects"], cont, args.into)}
             left = {it: _left_out(world, it, cont) for it in args.items}
             seen = [f"{it} at ({o.centroid[0] * 100:.0f}, {o.centroid[1] * 100:.0f})" for it, os_ in left.items() for o in os_]
             print(f"check: still on the table: {', '.join(seen) or 'nothing'}")
