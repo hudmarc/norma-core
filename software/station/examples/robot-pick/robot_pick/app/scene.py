@@ -1181,6 +1181,14 @@ def cmd_pick(cfg: dict, args) -> int:
             if container is None:  # e.g. a clear plastic cup: the detector sees it, stereo depth looks through it
                 container = _container_from_2d(cfg, rc, args.into)
                 cid = "2d"
+            known = (cfg.get("into", {}).get("known_containers") or {}).get(args.into)
+            if container is not None and known:  # its size is known: the cameras only say where it is
+                import copy
+
+                container = copy.copy(container)
+                h, dia = float(known["height_m"]), float(known["diameter_m"])
+                container.top_z, container.size, container.yaw = h, (dia, dia, h), 0.0
+                print(f"  {args.into}: using its known size ({dia * 100:.1f} cm across, {h * 100:.1f} cm high)")
             if container is None:
                 print(f"pick stopped: no {args.into!r} located (see the live view)")
                 return 1

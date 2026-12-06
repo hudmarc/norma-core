@@ -107,6 +107,7 @@ into:                                 # pick --into <container>: carry, lower to
   floor_m: 0.005                      # container floor above the table
   release_gap_m: 0.005                # let go this far above the floor: lowered, not dropped
   carry_speed_fraction: 0.15          # carry slowly: a held soft object must not swing
+  known_containers: {cup: {height_m: 0.09, diameter_m: 0.08}}   # the paper cup (operator: ~9 cm high)
   allow_tall_drop: true               # operator 2026-12-06 (9 cm paper cup): release just over the rim, lowest posture
   drop_sag_m: 0.01
   drop_radius_tol_m: 0.012
