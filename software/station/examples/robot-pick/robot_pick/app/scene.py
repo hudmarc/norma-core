@@ -594,13 +594,35 @@ def local_cup(cfg: dict, scene, container):
     R = max(container.size[0], container.size[1]) / 2
     c0 = np.asarray(container.centroid[:2], float)
     d = np.linalg.norm(P[:, :2] - c0, axis=1)
-    sel = P[(d < R + 0.04) & (P[:, 2] > container.top_z - 0.025) & (P[:, 2] < container.top_z + 0.012)]
+    band = (P[:, 2] > container.top_z - 0.025) & (P[:, 2] < container.top_z + 0.012)
+    sel = P[(d < R + 0.10) & band]  # wide: a cup moved up to ~10 cm still shows its rim here
     if len(sel) < cfg.get("into", {}).get("rim_min_points", 40):
         return None, len(sel)
-    obs = type("O", (), {})()
-    obs.points, obs.centroid = sel, np.r_[c0, container.top_z]
-    fit = _rim_centre(obs, R)
-    return (fit if fit is not None else sel[:, :2].mean(axis=0)), len(sel)
+    # global known-radius circle search (a Hough vote on a 4 mm grid +-10 cm around the remembered centre): the local
+    # least-squares fit started on a partial arc of a cup moved ~8 cm landed on the wrong side of it (1.7 cm 'off',
+    # the strawberry fell where the cup had been, 2026-12-06)
+    xy = sel[:, :2]
+    if len(xy) > 600:
+        xy = xy[np.random.default_rng(0).choice(len(xy), 600, replace=False)]
+    g = np.arange(-0.10, 0.1001, 0.004)
+    C = np.stack(np.meshgrid(c0[0] + g, c0[1] + g), -1).reshape(-1, 2)
+    dist = np.linalg.norm(C[:, None, :] - xy[None, :, :], axis=2)
+    votes = (np.abs(dist - R) < 0.008).sum(axis=1)
+    best = C[int(np.argmax(votes))]
+    inl = sel[np.abs(np.linalg.norm(sel[:, :2] - best, axis=1) - R) < 0.012]
+    if len(inl) < 20:
+        return None, len(sel)
+    c = best.copy()
+    for _ in range(30):  # refine on the inliers
+        dv = inl[:, :2] - c
+        n = np.linalg.norm(dv, axis=1) + 1e-9
+        step, *_ = np.linalg.lstsq(-dv / n[:, None], -(n - R), rcond=None)
+        c = c + step
+        if np.linalg.norm(step) < 1e-5:
+            break
+    if np.linalg.norm(c - best) > 0.02:
+        c = best
+    return c, len(inl)
 
 
 def rim_present(cfg: dict, scene, container) -> tuple:
