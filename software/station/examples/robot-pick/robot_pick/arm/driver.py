@@ -127,12 +127,15 @@ class _Http:
         return Plan(T, q_start, q, gripper, bool(r["reachable"]), "" if r["reachable"] else "unreachable", r), r
 
 
-    def goals(self, q7, speed: int, accel: int, wait: bool, after_ticket: int | None = None) -> dict:
+    def goals(self, q7, speed: int, accel: int, wait: bool, after_ticket: int | None = None,
+              gripper: float | None = None) -> dict:
         """POST /goals: joint goals for motors 1-7, synchronized; wait=False returns once written (blending).
         after_ticket: the previous goals' ticket (refused with 409 if a HOLD or anything else came in between)."""
         body = {"joints_rad": [float(a) for a in list(q7)[:7]], "speed": int(speed), "accel": int(accel), "wait": bool(wait)}
         if after_ticket is not None:
             body["after_ticket"] = int(after_ticket)
+        if gripper is not None:  # the jaws move to this opening during the segment; omitted: not written at all
+            body["gripper"] = float(gripper)
         return self.call("POST", f"/arms/{self.arm_id}/goals", body, timeout=60.0 if wait else 10.0)
 
 
@@ -162,11 +165,12 @@ class RealArm:
             return {**(r.get("motion") or {}), "warning": f"executed solution differs from the checked one by {drift:.1f} deg"}
         return r.get("motion", {}) or {"status": "not_executed"}
 
-    def send_goals(self, q7, speed: int, accel: int = 10, wait: bool = False, after_ticket: int | None = None) -> dict:
+    def send_goals(self, q7, speed: int, accel: int = 10, wait: bool = False, after_ticket: int | None = None,
+                   gripper: float | None = None) -> dict:
         """Joint goals (motors 1-7) through POST /goals: {"motion": {"status": "sent"|...}, "ticket", "duration_s", ...};
         on a refusal (409/422/500) {"motion": {"status": "refused"}, "detail": ...}."""
         try:
-            return self.http.goals(q7, speed, accel, wait, after_ticket)
+            return self.http.goals(q7, speed, accel, wait, after_ticket, gripper)
         except ApiError as e:
             if e.status in (409, 422, 500):
                 return {"motion": {"status": "refused"}, "detail": f"{e.body.get('error')}: {e.body.get('detail')}"}
@@ -218,8 +222,11 @@ class SimArm:
         self.q = plan.q_goal.copy()
         return {"status": "reached", "duration_ms": 0, "simulated": True}
 
-    def send_goals(self, q7, speed: int, accel: int = 10, wait: bool = False, after_ticket: int | None = None) -> dict:
+    def send_goals(self, q7, speed: int, accel: int = 10, wait: bool = False, after_ticket: int | None = None,
+                   gripper: float | None = None) -> dict:
         self.q[:7] = np.asarray(q7, float)[:7]
+        if gripper is not None:
+            self.q[7] = (1 - float(gripper)) * 2.2026
         return {"motion": {"status": "reached" if wait else "sent", "simulated": True}, "duration_s": 0.0}
 
     def set_gripper(self, open_: float, speed: int = 300, max_load_pct: float | None = None) -> dict:

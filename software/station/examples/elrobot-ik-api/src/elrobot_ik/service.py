@@ -381,7 +381,7 @@ class ArmService:
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
     async def drive_joints(self, arm_id: str, angles: list[float], *, speed, accel, wait: bool,
-                           after_ticket: int | None = None) -> dict:
+                           after_ticket: int | None = None, gripper: float | None = None) -> dict:
         """Joint goals for motors 1-7 (rad), synchronized: each joint's servo speed is the request's `speed` scaled
         by its distance to go over the lead joint's (from where the joints ARE: at a blend point they still owe the
         rest of the previous segment), so all arrive together on the straight joint line; every joint gets the
@@ -390,24 +390,25 @@ class ArmService:
         `wait=False` returns as soon as the goals are written (status `sent`) for the caller to blend the next goal
         in; `wait=True` waits for arrival like move-to. `after_ticket`: the `ticket` of the previous /goals call of
         the same blended motion; if any other command (HOLD, a move, the gripper, torque) took the arm since, the
-        goals are refused (409 superseded): a HOLD is never overridden by the rest of a blend. The gripper (motor 8)
-        is never written."""
+        goals are refused (409 superseded): a HOLD is never overridden by the rest of a blend. `gripper` (0..1):
+        the jaws move to that opening during this segment (torque-capped like any gripper move); omitted, the
+        gripper is not written at all (a squeeze on a held object survives)."""
         if len(angles) not in (7, 8):
             raise ServiceError(422, "invalid_request", "joints_rad needs 7 angles (motors 1-7)")
         bus = self.resolve(arm_id)
         self._require_movable(bus)
         present = self._current_angles(bus)
-        target = [float(a) for a in angles[:7]] + [present[7]]
+        target = [float(a) for a in angles[:7]] + [present[7] if gripper is None else self._gripper_angle(gripper)]
         async with self._model_lock:
             await asyncio.to_thread(self._validate_joints, target, present)
-        ids = ELROBOT_MOTOR_IDS[:7]
+        ids = ELROBOT_MOTOR_IDS[:7] if gripper is None else ELROBOT_MOTOR_IDS
         goals = {i: self.mapper.angle_to_steps(k, target[k], bus.motor(i)) for k, i in enumerate(ids)}
         speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
         accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
         accel = max(1, min(accel, self.settings.max_accel))
         dist = {i: step_distance(goals[i], bus.motor(i).steps) for i in ids}
-        lead = max(dist.values())
-        speeds = {i: int(clamp(math.ceil(speed * dist[i] / lead) if lead else speed, self.settings.blend_min_speed, speed))
+        lead = max(d for i, d in dist.items() if i != GRIPPER_MOTOR)  # the gripper follows the arm's timing
+        speeds = {i: int(clamp(math.ceil(speed * dist[i] / lead) if lead else speed, self.settings.sync_min_speed, speed))
                   for i in ids}
         accels = {i: accel for i in ids}
         duration = trapezoid_duration(lead, speed, accel_steps_s2(accel))
@@ -449,6 +450,8 @@ class ArmService:
         self._require_movable(fresh)
         limp = {m.id: m.steps for m in fresh.motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled and not m.error_detail}
         setup = [speeds_command(bus.serial, speeds), accels_command(bus.serial, accels)]
+        if GRIPPER_MOTOR in goals:
+            setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
         if limp:
             await self._send([goal_command(bus.serial, limp)])
             await self._send([torque_command(bus.serial, list(goals), True), *setup])
@@ -463,7 +466,7 @@ class ArmService:
         if not wait:
             await self._send([goal])
             return MotionResult("sent", int((time.monotonic() - t0) * 1000))
-        return await self._arrive(fresh, goals, goal, ticket, t0)
+        return await self._arrive(fresh, goals, goal, ticket, t0, max(speeds.values()))
 
     # -- motion internals ----------------------------------------------------------
 
@@ -622,11 +625,12 @@ class ArmService:
             log.warning("arm %s: torque readback: motors %s read torque OFF after torque-on; no target sent", bus.serial, off)
             return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
 
-        return await self._arrive(bus, goals, goal, ticket, t0)
+        return await self._arrive(bus, goals, goal, ticket, t0, speed)
 
-    async def _arrive(self, bus: BusSnapshot, goals: dict[int, int], goal, ticket: int, t0: float) -> MotionResult:
+    async def _arrive(self, bus: BusSnapshot, goals: dict[int, int], goal, ticket: int, t0: float,
+                      speed: int) -> MotionResult:
         """Send `goal` (the goal write for `goals`), then wait for arrival: re-command small residuals
-        (load sag) up to max_nudges times, relieve blocked motors."""
+        (load sag) up to max_nudges times at one `speed`, relieve blocked motors."""
         commanded = dict(goals)
         final = bus.steps()
         for attempt in range(self.settings.max_nudges + 1):

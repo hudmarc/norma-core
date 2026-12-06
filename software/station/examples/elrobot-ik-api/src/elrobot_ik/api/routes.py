@@ -107,12 +107,13 @@ async def goals(arm_id: str, body: GoalsRequest, request: Request) -> dict:
     line, and the request's `accel`. Checked first: joint limits, collision at the goal and along that line.
     `wait: false` returns right after the goals are written (`motion.status: sent`): send the next goal before
     this one is reached for one continuous motion, and the last one with `wait: true`. The gripper is never
-    written. Pass the returned `ticket` as `after_ticket` with the next goals: if a HOLD (or any other command)
+    written unless `gripper` (0..1) is given: then the jaws move to that opening during the segment. Pass the
+    returned `ticket` as `after_ticket` with the next goals: if a HOLD (or any other command)
     took the arm in between, they are refused with 409 `superseded`. Stop with `POST /hold`. Errors as move-to
     (422 `collision` / `limit_violation`, 409, 503).
     """
     return await get_service(request).drive_joints(arm_id, body.joints_rad, speed=body.speed, accel=body.accel,
-                                                   wait=body.wait, after_ticket=body.after_ticket)
+                                                   wait=body.wait, after_ticket=body.after_ticket, gripper=body.gripper)
 
 
 @router.post("/arms/{arm_id}/gripper", tags=["motion"], summary="Open or close the jaws", response_model=GripperResponse)

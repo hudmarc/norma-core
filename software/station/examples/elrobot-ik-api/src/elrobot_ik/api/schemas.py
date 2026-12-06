@@ -84,10 +84,13 @@ class GoalsRequest(ServoOptions):
     model_config = ConfigDict(json_schema_extra={"example": {"joints_rad": [0, -0.5, 0.2, 0.3, 0, 1.2, 0], "speed": 450, "accel": 10, "wait": False}})
 
     joints_rad: list[float] = Field(min_length=7, max_length=8, description=(
-        "joint goals for motors 1-7 (rad, URDF convention); an 8th value (gripper) is ignored: the gripper is never written"))
+        "joint goals for motors 1-7 (rad, URDF convention); an 8th value (gripper) is ignored: use `gripper`"))
     wait: bool = Field(default=False, description=(
         "false: return as soon as the goals are written (motion.status `sent`), so the next goal can be blended in "
         "before this one is reached; true: wait for arrival like move-to"))
+    gripper: float | None = Field(default=None, ge=0.0, le=1.0, description=(
+        "jaw opening (0 closed .. 1 open) to reach during this segment, moved with the arm; omitted: the gripper is "
+        "not written (a grip on an object survives)"))
     after_ticket: int | None = Field(default=None, description=(
         "the `ticket` of the previous /goals call of the same blended motion: refused with 409 `superseded` if any "
         "other command (HOLD, a move, the gripper, torque) took the arm since"))
@@ -173,8 +176,8 @@ class ErrorBody(BaseModel):
 class GoalsResponse(BaseModel):
     id: str
     ticket: int = Field(description="pass it as `after_ticket` with the next goals of the same motion")
-    goal_steps: list[int] = Field(description="servo goal per motor 1-7")
-    speeds: list[int] = Field(description="Goal Speed register written per motor 1-7 (by distance to go: all arrive together)")
-    accels: list[int] = Field(description="Acc register written per motor 1-7 (the request's, for every joint)")
+    goal_steps: list[int] = Field(description="servo goal per motor 1-7 (and 8 when `gripper` was given)")
+    speeds: list[int] = Field(description="Goal Speed register written per motor (by distance to go: all arrive together)")
+    accels: list[int] = Field(description="Acc register written per motor (the request's, for every joint)")
     duration_s: float = Field(description="expected duration of the synchronized servo profile")
     motion: MotionOut

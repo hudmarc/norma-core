@@ -56,7 +56,7 @@ def run(cfg: dict, safe, label: str, moves: list, *, fraction: float | None = No
     sim = scene._sim(cfg)
     sim.arm.q = np.asarray(safe.arm.state().q, float).copy()
     sim._motion_goal = getattr(safe, "_motion_goal", None)  # IK seed, where the move helpers use one
-    qs, names, speeds = [], [], []
+    qs, names, speeds, grippers = [], [], [], []
     r = {"ok": True, "status": "already there"}
     for item in moves:
         fn, frac = _split(item, fraction)
@@ -72,10 +72,11 @@ def run(cfg: dict, safe, label: str, moves: list, *, fraction: float | None = No
                 qs.append(np.asarray(p["goal"]["joints_rad"], float))
                 names.append(f"{label}: {p['label']}")
                 speeds.append(max(100, min(SPEED_MAX, int(round(v)))))
+                grippers.append(p.get("gripper"))  # a move that also opens/closes the jaws (move_to(..., gripper=))
     if not qs:
         return r
     out = safe.run_blended([q[:7] for q in qs], labels=names, speed=speeds, accel=int(m.get("accel", 10)),
-                           blend_at=float(m.get("blend_at", 0.85)))
+                           blend_at=float(m.get("blend_at", 0.85)), grippers=grippers)
     if out.get("ok"):
         safe._motion_goal = qs[-1].copy()  # the next IK seed, where the move helpers use one
     return out

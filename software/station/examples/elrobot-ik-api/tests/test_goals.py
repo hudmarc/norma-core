@@ -162,3 +162,16 @@ async def test_goals_stop_when_torque_does_not_come_on(model, solver):
     assert out["motion"]["status"] == "stalled"
     assert addresses(client)[-1] != R.ADDR_GOAL_POSITION or len(goal_steps(client.st3215_commands[-1:])) == 0
     assert [a for a in addresses(client)].count(R.ADDR_GOAL_POSITION) == 1  # only goal := present, no target
+
+
+async def test_goals_with_a_gripper_opening_move_the_jaws_with_the_arm(model, solver):
+    """Operator: the jaws open on the way down to hover, as one movement. Without `gripper`, motor 8 is never written."""
+    svc, client = make_service(model, solver, frame())
+    client.set_frame(at(svc, READY))
+    out = await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False, gripper=1.0)
+    goals = goal_steps(client.st3215_commands)
+    assert sorted(goals) == [1, 2, 3, 4, 5, 6, 7, 8] and len(out["goal_steps"]) == 8
+    assert R.ADDR_TORQUE_LIMIT in addresses(client)  # the gripper's torque cap, as on every gripper move
+    with pytest.raises(ServiceError) as e:
+        await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False, gripper=1.5)
+    assert e.value.code == "invalid_gripper"

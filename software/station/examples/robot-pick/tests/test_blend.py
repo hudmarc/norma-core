@@ -78,7 +78,7 @@ class FakeServoArm:
         self.goal, self.rate, self.sag, self.stuck = self.q[:7].copy(), rate, sag, stuck
         self.t = time.monotonic()
         self.sent, self.holds, self.refuse_at = [], 0, refuse_at
-        self.tickets, self.held_ticket, self.bad_voltage_polls = [], None, 0
+        self.tickets, self.held_ticket, self.bad_voltage_polls, self.grippers = [], None, 0, []
 
     def _advance(self):
         now = time.monotonic()
@@ -103,8 +103,9 @@ class FakeServoArm:
                         [{"motor": i, "torque_enabled": True, "voltage_v": v if i == 7 else 12.2, "error": None}
                          for i in range(1, 9)])
 
-    def send_goals(self, q7, speed, accel=10, wait=False, after_ticket=None):
+    def send_goals(self, q7, speed, accel=10, wait=False, after_ticket=None, gripper=None):
         self._advance()
+        self.grippers.append(gripper)
         self.tickets.append(after_ticket)
         if self.held_ticket is not None and after_ticket is not None and after_ticket < self.held_ticket:
             self.sent.append((np.asarray(q7, float)[:7].copy(), wait, None))
@@ -245,3 +246,19 @@ def test_sending_loop_holds_when_the_api_goes_away():
     s.health = lambda: []
     r = s.run_blended(waypoints(model), label="t", speed=450)
     assert not r["ok"] and r["status"] == "error" and arm.holds == 1
+
+
+def test_jaws_open_on_the_way_down_only_where_the_move_asks_for_it(twin):
+    """Operator: the jaws open during the move down to hover, as one movement; elsewhere the gripper is not written
+    (a squeeze on a held object must survive the carry)."""
+    real, _ = twin
+    sent = []
+    send = real.arm.send_goals
+    real.arm.send_goals = lambda q, speed, accel=10, wait=False, **kw: sent.append(kw.get("gripper")) or send(q, speed, accel, wait, **kw)
+    real.arm.q[7] = 2.2026  # jaws closed
+    above, hover = down(0.15, 0.02, 0.075, -1.47), down(0.15, 0.02, 0.045, -1.47)
+    r = blend.run(cfg_blend(True), real, "turn, hover", [lambda a: a.move_to(above, label="above it"),
+                                                       lambda a: a.move_to(hover, gripper=0.8, label="hover, jaws opening")])
+    assert r["ok"], r
+    assert sent == [None, 0.8]
+    assert real.arm.state().gripper == pytest.approx(0.8)

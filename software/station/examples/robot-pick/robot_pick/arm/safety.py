@@ -287,7 +287,7 @@ class SafeArm:
     # -- blended (continuous) motion through joint waypoints ---------------------------------------------
 
     def run_blended(self, qs, *, labels: list[str] | None = None, label: str = "", speed=None,
-                    accel: int = 10, blend_at: float = 0.85) -> dict:
+                    accel: int = 10, blend_at: float = 0.85, grippers: list | None = None) -> dict:
         """ONE continuous motion through joint waypoints (arm joints 1-7, rad), e.g. the goals the twin reached.
 
         Every segment is checked here first exactly like a single move (limits, table, meshes, work area, joint
@@ -296,11 +296,13 @@ class SafeArm:
         gets its own servo speed so all arrive together on the straight joint line, the path checked here)
         without waiting, and the next one when the lead joint is `blend_at` of the way: no stop in between.
         Only the last goal waits for arrival. HOLD on SPACE/Ctrl+C, Stop, a motor fault, a refused goal, or a
-        joint that stops making progress. speed: lead-joint steps/s, one for all or one per waypoint."""
+        joint that stops making progress. speed: lead-joint steps/s, one for all or one per waypoint.
+        grippers: per waypoint a jaw opening (0..1) to reach on the way there, or None (the gripper not written)."""
         if s := self._stopped():
             return s
         qs = [np.asarray(q, float)[:7] for q in qs]
         speeds = [self.speed if v is None else int(v) for v in (speed if isinstance(speed, (list, tuple)) else [speed] * len(qs))]
+        grippers = list(grippers) if grippers is not None else [None] * len(qs)
         if not qs:
             return {"ok": True, "status": "already there"}
         q = np.asarray(self.arm.state().q, float).copy()
@@ -308,7 +310,9 @@ class SafeArm:
         for k, q7 in enumerate(qs):
             q1 = q.copy()
             q1[:7] = q7
-            plan = Plan(self.model.tcp(q1), q.copy(), q1, None, True, "", {})
+            if grippers[k] is not None:  # the jaws checked at the opening they move to
+                q1[7] = (1 - float(grippers[k])) * 2.2026
+            plan = Plan(self.model.tcp(q1), q.copy(), q1, grippers[k], True, "", {})
             c = self.check(plan)
             name = labels[k] if labels and k < len(labels) else f"{label} ({k + 1}/{len(qs)})"
             self.out(("[SIM] " if not self.real else "[REAL] ") + f"{name} [blended {k + 1}/{len(qs)}]: " + c.describe())
@@ -328,7 +332,7 @@ class SafeArm:
                 return {"ok": False, "status": "cancelled"}
         for p in paths:
             self._set_status(p, "moving")
-        motion = self._run_with_estop(lambda: self._blend(qs, speeds, accel, blend_at))
+        motion = self._run_with_estop(lambda: self._blend(qs, speeds, accel, blend_at, grippers))
         st = motion.get("status")
         if bad := self._after_motion(motion):
             for p in paths:
@@ -338,15 +342,15 @@ class SafeArm:
             self._set_status(p, str(st), motion=motion)
         return {"ok": st == "reached", "status": st, "motion": motion, "check": checks[-1]}
 
-    def _blend(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float) -> dict:
+    def _blend(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float, grippers: list) -> dict:
         """The sending loop of run_blended (runs in _run_with_estop's worker thread on the real arm)."""
         try:
-            return self._blend_loop(qs, speeds, accel, blend_at)
+            return self._blend_loop(qs, speeds, accel, blend_at, grippers)
         except Exception as e:  # the API or the station went away mid-motion: never leave the arm driving unwatched
             self._halt(f"error: {e}")
             return {"status": "error", "detail": str(e)}
 
-    def _blend_loop(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float) -> dict:
+    def _blend_loop(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float, grippers: list) -> dict:
         arm = self.arm
         q_prev = np.asarray(arm.state().q[:7], float)
         t_start = time.monotonic()
@@ -358,7 +362,7 @@ class SafeArm:
             speed = speeds[k]
             # after_ticket: if a HOLD (watchdog, operator) or any other command took the arm since the previous goal,
             # the API refuses this one (409) and the loop holds: a HOLD is never overridden by the rest of the blend
-            r = arm.send_goals(q7, speed, accel, wait=last, after_ticket=ticket)
+            r = arm.send_goals(q7, speed, accel, wait=last, after_ticket=ticket, gripper=grippers[k])
             ticket = r.get("ticket", ticket)
             m = dict(r.get("motion") or {})
             if last:
