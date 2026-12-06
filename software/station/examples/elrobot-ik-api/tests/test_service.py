@@ -71,6 +71,9 @@ def test_settings_from_env_defaults_and_overrides():
     assert s2.station_url == "ws://pi:8889/api"
     assert s2.motion_speed == 9999  # clamped where used, not here
     assert s2.port == 9000
+    assert (s.comms_timeout_ms, s.track_error_deg, s.min_voltage_v, s.max_accel, s.heavy_accel_budget) == (100.0, 5.0, 10.2, 30, 0)
+    s3 = Settings.from_env({"MOTION_COMMS_TIMEOUT_MS": "250", "MOTION_MAX_ACCEL": "10", "MOTION_HEAVY_ACCEL_BUDGET": "15"})
+    assert (s3.comms_timeout_ms, s3.max_accel, s3.heavy_accel_budget) == (250.0, 10, 15)
 
 
 def test_resolve_errors(model, solver):
@@ -235,8 +238,9 @@ async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model,
     accels = {m.motor_id: m.value[0] for m in accel.sync_write.motors}
     # per-motor values: the motor with the largest move gets the request's speed/accel, the others less
     lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
-    assert (speeds[lead], accels[lead]) == (800, 40)
-    assert all(1 <= v <= 800 for v in speeds.values()) and all(1 <= a <= 40 for a in accels.values())
+    cap = Settings().max_accel  # power: requests above the cap (30) are lowered to it
+    assert (speeds[lead], accels[lead]) == (800, min(40, cap))
+    assert all(1 <= v <= 800 for v in speeds.values()) and all(1 <= a <= cap for a in accels.values())
     assert list(goal_steps([goal]).values()) == out.motor_steps[:7]  # gripper omitted: motor 8 is not written
 
 
@@ -257,7 +261,7 @@ async def test_speed_and_accel_are_clamped(model, solver):
     _, speed, accel, *_ = client.st3215_commands
     lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
     assert {m.motor_id: int.from_bytes(m.value, "little") for m in speed.sync_write.motors}[lead] == 100
-    assert {m.motor_id: m.value[0] for m in accel.sync_write.motors}[lead] == 100
+    assert {m.motor_id: m.value[0] for m in accel.sync_write.motors}[lead] == min(100, Settings().max_accel)
 
 
 async def test_move_to_full_pose(model, solver):

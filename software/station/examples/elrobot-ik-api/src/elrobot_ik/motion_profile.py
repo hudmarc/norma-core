@@ -127,7 +127,26 @@ def plan_uniform(start: Mapping[int, float], goals: Mapping[int, int], speed: in
 
 
 def plan_sync(start: Mapping[int, float], goals: Mapping[int, int], speed: int, accel: int, *,
-              min_speed: int = 1) -> SyncPlan:
+              min_speed: int = 1, heavy_ids: Sequence[int] = (), heavy_accel_budget: int = 0) -> SyncPlan:
+    """Synchronized plan (see `_plan_sync`), optionally power-limited.
+
+    Peak supply current comes from the heavy joints (J2-J4 lift the arm) accelerating at the same time; on
+    a ~4 A adapter for all 8 servos that sags the voltage. Staggering them would bend the path, so instead,
+    with `heavy_accel_budget` > 0, the whole move's acceleration is lowered until the Acc registers of
+    `heavy_ids` sum to at most the budget (in Acc LSB). Every joint scales together: the path stays straight,
+    only slower. The lead never drops below 1 LSB.
+    """
+    plan = _plan_sync(start, goals, speed, accel, min_speed=min_speed)
+    if heavy_accel_budget <= 0:
+        return plan
+    while accel > 1 and sum(plan.accels[i] for i in heavy_ids if i in plan.accels and start[i] != goals[i]) > heavy_accel_budget:
+        accel -= 1
+        plan = _plan_sync(start, goals, speed, accel, min_speed=min_speed)
+    return plan
+
+
+def _plan_sync(start: Mapping[int, float], goals: Mapping[int, int], speed: int, accel: int, *,
+               min_speed: int = 1) -> SyncPlan:
     """Per-motor speed and accel so every motor runs the same normalised trapezoid and arrives together.
 
     The motor with the largest move (the lead) gets `speed` and `accel` (the caller clamps those to the

@@ -148,6 +148,9 @@ class MotionMonitor:
             return None
         return tr.valid.steps
 
+    def planned_duration(self) -> float:
+        return max((p.duration for p in self.profiles.values()), default=0.0)
+
     def expected(self, i: int, now: float) -> float | None:
         p = self.profiles.get(i)
         return None if p is None else p.position(now - self.t_write)

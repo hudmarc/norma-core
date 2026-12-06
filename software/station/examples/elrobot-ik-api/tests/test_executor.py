@@ -87,6 +87,28 @@ async def test_uniform_registers_would_have_bent_the_same_move(model, solver):
     assert path_deviation_deg(st, GOALS) > 10.0
 
 
+# -- power: low accelerations on a ~4 A adapter ------------------------------------------------------------------
+
+async def test_requested_accel_is_capped_per_move(model, solver):
+    svc, st = make(model, solver)
+    await execute(svc, speed=600, accel=100)
+    accel = next(c for c in st.st3215_commands if c.sync_write.address == R.ADDR_ACCEL)
+    assert max(m.value[0] for m in accel.sync_write.motors) == Settings().max_accel == 30
+
+
+async def test_heavy_joint_accel_budget_slows_the_whole_move_and_keeps_it_straight(model, solver):
+    st = SimStation(list(START))
+    svc = ArmService(st, model, solver, MotorMapper(model.joint_limits), Settings(heavy_accel_budget=20))
+    st.attach(svc)
+    out = await execute(svc, speed=600, accel=30)
+    assert out.status == "reached", out
+    accel = next(c for c in st.st3215_commands if c.sync_write.address == R.ADDR_ACCEL)
+    regs = {m.motor_id: m.value[0] for m in accel.sync_write.motors}
+    assert regs[2] + regs[3] + regs[4] <= 20  # J2-J4 never accelerate harder than the budget together
+    assert max(regs.values()) < 30  # the whole move was scaled down ...
+    assert path_deviation_deg(st, GOALS) < 0.5  # ... and still runs the straight line
+
+
 # -- BUG 3: hold limp motors before anything energizes them -----------------------------------------------------
 
 async def test_limp_motors_with_stale_goals_are_held_in_place_before_torque(model, solver):

@@ -511,6 +511,7 @@ class ArmService:
             return NOT_EXECUTED
         speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
         accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
+        accel = max(1, min(accel, self.settings.max_accel))  # power: low accelerations keep the peak current down
         t0 = self._clock()
         # Release the bus from the station's leader->follower mirroring, or the leader's goals
         # would override ours while we move.
@@ -521,7 +522,8 @@ class ArmService:
         self._require_movable(fresh)
         present = {i: fresh.motor(i).steps for i in goals}
         limp = {i: present[i] for i in goals if not fresh.motor(i).torque_enabled}
-        plan = plan_sync(present, goals, speed, accel, min_speed=self.settings.min_sync_speed)
+        plan = plan_sync(present, goals, speed, accel, min_speed=self.settings.min_sync_speed,
+                         heavy_ids=self.settings.heavy_joints, heavy_accel_budget=self.settings.heavy_accel_budget)
         hold, setup, goal_pack = synced_drive_commands(bus.serial, goals, plan.speeds, plan.accels, limp)
         if GRIPPER_MOTOR in goals:
             setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
@@ -612,7 +614,8 @@ class ArmService:
         """
         tol = self.settings.arrival_tolerance_steps
         t0 = self._clock()
-        deadline = t0 + self.settings.motion_timeout_s
+        # still moving after motion_timeout_s, or well past the planned duration of a slow (low-accel) move
+        deadline = t0 + max(self.settings.motion_timeout_s, 1.25 * monitor.planned_duration() + 0.5)
         stable_since = t0
         final = monitor.positions(ELROBOT_MOTOR_IDS)
         while True:
