@@ -1312,6 +1312,8 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     grip = None
     if skip:  # no close look: open the jaws on the way (the self mask only matters for a look)
         grip = plan_grasp(o1, yaw, cfg["grasp"]).open_frac
+        if safe.arm.state().gripper >= grip - 0.04:
+            grip = None  # already open: a gripper goal a few steps beyond where the jaws rest reads as 'stalled'
     from robot_pick.app import blend
 
     m = blend.run(cfg, safe, "above it", [  # config motion.blend: one motion (incl. a wrist pre-turn), no settle

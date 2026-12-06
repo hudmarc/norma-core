@@ -151,7 +151,7 @@ plan:
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
   open_margin_m: 0.015                # open this much wider than the object before descending
-  min_open_frac: 0.97                  # but never less than this (40 mm): jaw tips must not land on the object
+  min_open_frac: 0.95                  # but never less than this (40 mm): jaw tips must not land on the object
   hover_m: 0.02                       # pre-grasp: tool point this far above the object's top
   min_hover_z_m: 0.045                # and never lower than this above the table (a low top estimate must
                                       # not bring the jaws down onto the object before the descent)
