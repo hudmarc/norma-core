@@ -126,7 +126,7 @@ into:                                 # pick --into <container>: carry, lower to
 motion:                               # app/blend.py: blended (continuous) pick motion, operator 2026-12-06
   blend: true                         # true: to look, look -> above it, (turn the jaws ->) hover, lift, carry, up -> look,
                                       # the rim drop each run as ONE motion (needs the arm API with POST /goals: restart it)
-  transit_speed_fraction: 0.5         # lead-joint speed of blended transit moves (of 1500 steps/s; = safety.speed_fraction)
+  transit_speed_fraction: 0.35        # lead-joint speed of blended transit moves (of 1500 steps/s; = safety.speed_fraction)
   accel: 10                           # lead-joint servo Acc register (as every move so far)
   blend_at: 0.9                       # send the next waypoint when the lead joint is this far along the current one
                                       # (0.95 = closer to the checked corners, more of a slow-down at each waypoint)
