@@ -21,7 +21,7 @@ arm:
 
 safety:                               # enforced by arm/safety.py (SafeArm): every motion goes through it
   joint_margin_deg: 5                 # stay this far inside each URDF joint limit
-  speed_fraction: 0.2                 # of the API's max servo speed 1500 -> 300 steps/s (~26 deg/s)
+  speed_fraction: 0.3                 # of the API's max servo speed 1500 -> 450 steps/s (operator 2026-12-06; descent 10 %)
   workspace_box: {x: [0.05, 0.30], y: [-0.22, 0.22], z: [0.01, 0.30]}   # tool point, BASE frame, m
   # plus the work-area sphere from the Station's station.yaml (work-area.radius-m), target and path
   min_clearance_m: 0.01               # tool and every link origin above the table along the path
@@ -34,7 +34,9 @@ poses:                                # named tool poses, gripper pointing down:
   # jaw turn the hand-eye calibration was captured at.
   home: [0.16, 0.0, 0.06, -1.47]      # = voice-pick's ready position (joint 6 ~84 deg)
   above_table: [0.16, 0.0, 0.08, -1.47] # joint 6 ~92 deg
-  view: [0.12, 0.0, 0.08, -1.47]      # joint 6 ~91 deg; the cameras look at the table under the jaws
+  view: [0.13, 0.0, 0.075, -1.47]     # 2026-12-06: (0.12, 0, 0.08) now needs joint 6 96.3-98.4 deg (> SafeArm's 96.1 cap); this passes via home
+  look: {joints_deg: [0, -60, 0, 30, 0, 90, 0]}   # 2026-12-06 operator: observe standing up, cameras ~19 cm up looking
+                                                  # down (5.6 deg off vertical), table seen x -3..31, y -19..36 cm
   ready: {joints_deg: [0, -30, 30, 0, 0, 0, 0]}   # transit: tool ~28 cm out, 21 cm up, everything >4 cm above
                                                   # the table. Go through it between elbow configurations
 

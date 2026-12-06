@@ -259,6 +259,9 @@ def _safe(cfg: dict, real: bool):
 def go_view(cfg: dict, safe) -> dict:
     from robot_pick.arm.driver import down
 
+    look = cfg["poses"].get("look")
+    if isinstance(look, dict):  # observe from the high look pose; `view` stays the travel / close-look height
+        return safe.move_to_joints(np.radians(look["joints_deg"]), label="look")
     x, y, z, yaw = cfg["poses"]["view"]
     return safe.move_to(down(x, y, z, yaw), label="view")
 
@@ -283,6 +286,17 @@ def lift(cfg: dict, safe, yaw: float | None = None) -> dict:
 
     T = safe.arm.state().tcp
     return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
+
+
+def _slow(safe, fn, fraction: float = 0.10):
+    """Run one move at <= `fraction` of the API's max speed (operator 2026-12-06: descent <= 10 %)."""
+    from robot_pick.arm.safety import SPEED_MAX
+    old = safe.speed
+    safe.speed = min(old, int(round(fraction * SPEED_MAX)))
+    try:
+        return fn()
+    finally:
+        safe.speed = old
 
 
 def _pick(r: dict, query: str | None):
@@ -588,7 +602,8 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     steps = [
         ("open", lambda: safe.gripper(plan.open_frac)),
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
-        ("descend", lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw), label="down to grasp height")),
+        ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
+                                                             label="down to grasp height"))),
         ("close", lambda: safe.gripper(0.0)),
     ]
     for name, step in steps:
@@ -641,7 +656,15 @@ def cmd_pick(cfg: dict, args) -> int:
         res = grasp_and_lift(cfg, safe, fr["close"], fr["yaw"], query=args.query, real=args.real,
                              backend=scene.cfg["detect"]["backend"], shift_m=fr["shift_m"])
         ok = res["picked"]
-        if ok:
+        if ok and args.real:  # set it down where it was (descent <= 10 %), open, straight up: ready for the next pick
+            from robot_pick.arm.driver import down
+
+            plan = res["plan"]
+            _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp + 0.008, plan.yaw), label="set it down"))
+            safe.gripper(1.0)
+            lift(cfg, safe, plan.yaw)
+            print("held it, set it down where it was and opened")
+        elif ok:
             print("holding it. Put it down: arm-gripper 1 --real (opens the jaws where the arm is)")
         return 0 if ok else 1
     finally:
