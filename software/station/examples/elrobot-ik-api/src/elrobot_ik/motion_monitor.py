@@ -11,7 +11,7 @@ is never taken for real values; it counts as a failed read instead.
 Rules (thresholds in Settings; every rule except comms must hold on `debounce_samples` consecutive distinct
 samples of the motor, because the far servos report isolated 0x3E/0x3F outliers in 0.3-1 % of samples):
   comms_lost      no new sample of a motor for > comms_timeout_ms (status unknown)
-  read_failed     `max_failed_reads` consecutive failed reads of a motor (status unknown)
+  read_failed     `max_failed_reads` (3) consecutive failed reads of a motor (status unknown)
   motor_missing   a motor seen at the start is gone from the bus (the station drops it after 100 ms of
                   failed reads) (status unknown)
   voltage_low     < min_voltage_v at any servo (status stalled)
@@ -22,9 +22,9 @@ samples of the motor, because the far servos report isolated 0x3E/0x3F outliers 
   torque_lost     torque reads off on a motor that should hold (torque on at the start, or commanded) (stalled)
   tracking        an arm joint (not the gripper: closing on objects is its job) further than track_error_deg
                   from its expected position on the synchronized profile, for > track_error_s (stalled)
-  readback        the goal / speed registers read back differ from what was written, on samples first seen
-                  more than readback_grace_s after the write (stalled). Accel is not checked: some firmware
-                  clamps it (port.rs), a difference is only logged.
+  readback        the goal register read back differs from what was written, on samples first seen more than
+                  readback_grace_s after the write (stalled). Speed and accel are only logged when they differ:
+                  some firmware clamps accel (port.rs) and the speed register's storage is unverified.
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ class Sample:
     speed_reg: int = 0
     accel_reg: int = 0
     torque: bool = False
+    present_speed: int = 0  # steps/s, signed (the servo reports it in coarse steps)
     voltage_v: float = 0.0
     temperature_c: int = 0
     fault_bits: int = 0  # status bits that are faults (registers.blocking_status)
@@ -77,7 +78,7 @@ def parse_samples(frame: bytes | None, serial: str) -> dict[int, Sample] | None:
         out[m.id] = Sample(
             m.id, m.monotonic_stamp_ns, True, steps=R.present_position(data), goal=R.goal_position(data),
             speed_reg=R.goal_speed(data), accel_reg=R.accel(data), torque=R.torque_enabled(data),
-            voltage_v=R.voltage_v(data), temperature_c=R.temperature_c(data), fault_bits=R.blocking_status(data),
+            present_speed=R.present_speed(data), voltage_v=R.voltage_v(data), temperature_c=R.temperature_c(data), fault_bits=R.blocking_status(data),
             flags=tuple(R.status_flags(data)))
     return out
 
@@ -222,12 +223,12 @@ class MotionMonitor:
         if now - self.t_write < self.s.readback_grace_s:
             return False, ""
         want_goal = self.commanded[i]
-        want_speed = self.speeds.get(i)
-        if (want_accel := self.accels.get(i)) is not None and smp.accel_reg != want_accel and i not in self._accel_logged:
+        want_speed, want_accel = self.speeds.get(i), self.accels.get(i)
+        if ((want_accel is not None and smp.accel_reg != want_accel) or (want_speed is not None and smp.speed_reg != want_speed)) \
+                and i not in self._accel_logged:
             self._accel_logged.add(i)
-            log.warning("motor %d accel register reads %d, %d written (not a stop: firmware may clamp it)",
-                        i, smp.accel_reg, want_accel)
+            log.warning("motor %d reads speed %d accel %d, written %s / %s (not a stop: firmware may store them "
+                        "differently; the tracking rule catches a motor that does not follow)",
+                        i, smp.speed_reg, smp.accel_reg, want_speed, want_accel)
         bad_goal = abs(smp.goal - want_goal) > self.s.readback_tolerance_steps
-        bad_speed = want_speed is not None and smp.speed_reg != want_speed
-        return bad_goal or bad_speed, f"motor {i} reads goal {smp.goal} speed {smp.speed_reg}, " \
-                                      f"written goal {want_goal} speed {want_speed}"
+        return bad_goal, f"motor {i} reads goal {smp.goal}, written goal {want_goal}"

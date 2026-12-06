@@ -90,7 +90,11 @@ class SimServo:
             dv = max(-a * dt, min(a * dt, v_target - self.v))
             self.v += dv
             step = self.v * dt
-            if abs(step) >= abs(d) or (abs(d) < 0.5 and abs(self.v) < a * dt * 2):
+            # Snap onto the goal only when the setpoint can actually stop there (speed within what one step
+            # of deceleration or ~1 step of travel removes). Faster, it overshoots and comes back: a goal
+            # change can never stop a moving joint quicker than its acceleration register allows.
+            can_stop = abs(self.v) <= max(2 * a * dt, math.sqrt(2 * a))
+            if (can_stop and abs(step) >= abs(d)) or (abs(d) < 0.5 and abs(self.v) < 2 * a * dt):
                 self.sp, self.v = float(self.goal), 0.0
             else:
                 self.sp += step
@@ -104,7 +108,8 @@ class SimServo:
 
     def snapshot(self) -> bytes:
         return make_snapshot(int(round(self.pos)) % 4096, voltage_v=self.voltage_v, torque=self.torque, status=self.status,
-                             goal=self.goal, speed=self.speed_reg, accel=self.accel_reg, temperature_c=self.temperature_c)
+                             goal=self.goal, speed=self.speed_reg, accel=self.accel_reg, temperature_c=self.temperature_c,
+                             present_speed=int(round(self.v)) if self.torque else 0)
 
 
 class SimStation:

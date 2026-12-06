@@ -30,9 +30,12 @@ FAST = {"motion_timeout_s": 0.3, "settle_window_s": 0.05, "track_error_deg": mat
 
 
 def make_snapshot(position: int, *, voltage_v: float = 12.0, torque: bool = True, status: int = 0,
-                  goal: int | None = None, speed: int = 0, accel: int = 0, temperature_c: int = 30) -> bytes:
+                  goal: int | None = None, speed: int = 0, accel: int = 0, temperature_c: int = 30,
+                  present_speed: int = 0) -> bytes:
     """Build a 0x47-byte ST3215 register snapshot with the given values (goal defaults to the position)."""
     buf = bytearray(R.SNAPSHOT_SIZE)
+    raw_speed = min(abs(present_speed), 0x7FFF) | (0x8000 if present_speed < 0 else 0)
+    buf[R.ADDR_PRESENT_SPEED : R.ADDR_PRESENT_SPEED + 2] = raw_speed.to_bytes(2, "little")
     buf[R.ADDR_PRESENT_POSITION : R.ADDR_PRESENT_POSITION + 2] = (position & 0xFFFF).to_bytes(2, "little")
     goal = position if goal is None else goal
     buf[R.ADDR_GOAL_POSITION : R.ADDR_GOAL_POSITION + 2] = (goal & 0xFFFF).to_bytes(2, "little")

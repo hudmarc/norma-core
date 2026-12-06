@@ -52,7 +52,7 @@ class Settings:
 
     # -- execution monitor (motion_monitor): stop rules while a move runs; a stop holds the arm ------------
     comms_timeout_ms: float = 100.0  # no new frame / no new sample of a motor for this long (rest: max gap 28 ms)
-    max_failed_reads: int = 2  # consecutive failed reads of one motor
+    max_failed_reads: int = 3  # consecutive failed reads of one motor (the lead's 3-distinct-sample debounce)
     debounce_samples: int = 3  # every other rule must hold on this many consecutive distinct samples (60 ms)
     min_voltage_v: float = 10.2  # any servo below this: stop (and refuse to start)
     max_temperature_c: int = 60

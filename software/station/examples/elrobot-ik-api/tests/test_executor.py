@@ -77,6 +77,35 @@ async def test_synchronized_move_with_sag_and_lag_stays_on_the_line_and_is_not_s
     assert path_deviation_deg(st, GOALS) < math.hypot(29, 25) / K + 0.1
 
 
+async def test_sag_nudge_of_a_slow_follower_is_replanned_not_crawled(model, solver):
+    """J2 is a tiny follower (20 steps while J7 moves 700: ~17 steps/s, accel 1 LSB). Its 29-step sag nudge
+    must not crawl at those registers (and be mistaken for settled half way)."""
+    goals = {2: 2048 + 20, 7: 2048 + 700}
+    svc, st = make(model, solver)
+    st.servos[2].sag = 29
+    out = await execute(svc, goals)
+    assert out.status == "reached", out
+    assert len(goal_writes(st)) == 2  # the move and exactly one nudge
+    assert abs(st.servos[2].pos - goals[2]) <= Settings().arrival_tolerance_steps
+
+
+async def test_superseding_a_move_in_flight_stops_it_before_new_registers(model, solver):
+    """J1 is the fast lead of move A; move B, sent mid-flight, makes J1 a tiny follower (accel 1 LSB). Writing
+    B's registers onto a joint still at ~600 steps/s would need ~1800 steps to stop it."""
+    import asyncio
+
+    svc, st = make(model, solver)
+    a = asyncio.create_task(execute(svc, {1: 2048 + 900, 7: 2048 + 100}))
+    while st.now < 0.6:
+        await asyncio.sleep(0)
+    j1_at_switch = st.servos[1].pos
+    b = await execute(svc, {1: round(j1_at_switch) + 10, 7: 2048 - 600})
+    assert (await a).status == "unknown"
+    assert b.status == "reached", b
+    overshoot = max(p for t, _, p in st.servos[1].trace if t >= 0.6) - j1_at_switch
+    assert overshoot < 120  # decelerated under A's registers (~60 steps at 600 steps/s, 3000 steps/s^2)
+
+
 async def test_uniform_registers_would_have_bent_the_same_move(model, solver):
     """Before: one speed/accel for all motors. The same move on the same simulated servos."""
     st = SimStation(list(START))
@@ -178,6 +207,25 @@ async def test_voltage_dip_stops_and_holds(model, solver):
     assert all(s.torque for s in st.servos.values() if s.id in GOALS)  # never switched off
 
 
+async def test_low_supply_refuses_to_start_but_a_single_outlier_does_not(model, solver):
+    from elrobot_ik.service import ServiceError
+
+    svc, st = make(model, solver)
+    for s in st.servos.values():
+        s.voltage_v = 9.6  # adapter at its current limit / a leader arm
+    st.advance(0.02)
+    with pytest.raises(ServiceError) as e:
+        await execute(svc)
+    assert e.value.status == 409 and e.value.code == "motor_error" and e.value.extra["motors"] == list(range(1, 9))
+    assert goal_writes(st) == []  # nothing energized or moved
+
+    svc, st = make(model, solver)
+    st.outliers[6] = [{R.ADDR_PRESENT_VOLTAGE: 96}]
+    st.advance(0.02)  # the outlier is the newest sample when the move starts
+    out = await execute(svc)
+    assert out.status == "reached", out
+
+
 async def test_isolated_register_outliers_do_not_stop_a_move(model, solver):
     """Measured: J6/J7/gripper report single-sample 0x3E/0x3F outliers (10.4 V, 46 C, ...). Two consecutive
     bad samples are still not three: no stop."""
@@ -263,7 +311,7 @@ async def test_consecutive_failed_reads_stop_and_never_hold_at_zero(model, solve
     svc, st = make(model, solver)
     st.at(0.4, lambda s: s.read_errors.add(4))
     out = await execute(svc)
-    assert out.status == "unknown" and out.reason.startswith("read_failed: motor 4: 2 consecutive failed reads"), out.reason
+    assert out.status == "unknown" and out.reason.startswith("read_failed: motor 4: 3 consecutive failed reads"), out.reason
     held = hold_goals(st)
     assert 2048 < held[4] <= GOALS[4]  # last valid position / profile point, never the decoded 0
 
