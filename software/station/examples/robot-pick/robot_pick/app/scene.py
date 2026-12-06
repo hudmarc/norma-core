@@ -792,39 +792,49 @@ def _points(sim, q8: np.ndarray) -> np.ndarray:
 
 
 def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
-    """(cx, cy, r_in, r_out, top, name): a solid cylinder when r_in = 0, else a wall (the container while the
-    jaws are inside it). The target itself is never a keep-out; the other objects are, with a margin."""
+    """Obstacles as (kind, ...): ("box", cx, cy, yaw, half_len, half_wid, top, name) for every other object's
+    footprint (oriented rectangle + margin, so a long object blocks only what it covers), and for the container
+    ("wall", cx, cy, r_in, r_out, top, name) while the jaws are inside it. The target itself is never one."""
     m = cfg.get("into", {}).get("keepout_margin_m", 0.008)
-    out = []
     look = cfg["poses"].get("look")
     tip = None
     if isinstance(look, dict) and "safe" in _SIM:
         tip = _SIM["safe"].model.tcp(np.r_[np.radians(look["joints_deg"]), 0.5])[:2, 3]
+    c = PICK_CONTEXT.get("container")
+    out = []
     for o in PICK_CONTEXT.get("others", []):
-        if o is target or o is PICK_CONTEXT.get("container"):
+        if o is target or (o is c and phase == "inside"):
             continue
         if tip is not None and o.top_z > 0.04 and np.linalg.norm(o.centroid[:2] - tip) < 0.045:
             continue  # the gripper's own jaws, seen from the look pose (they hang into the view)
         if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
                 cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.01):
             continue  # the target itself, seen again (the close look can move its estimate by up to 4 cm)
-        out.append((o.centroid[0], o.centroid[1], 0.0, max(o.size[0], o.size[1]) / 2 + m, o.top_z + m, o.label))
-    c = PICK_CONTEXT.get("container")
-    if c is not None:
-        R = max(c.size[0], c.size[1]) / 2
-        if phase == "inside":
-            out.append((c.centroid[0], c.centroid[1], R - 0.008, R + m, c.top_z + m, "container rim"))
-        else:
-            out.append((c.centroid[0], c.centroid[1], 0.0, R + m, c.top_z + m, "container"))
+        out.append(("box", o.centroid[0], o.centroid[1], float(getattr(o, "yaw", 0.0) or 0.0),
+                    o.size[0] / 2 + m, o.size[1] / 2 + m, o.top_z + m, o.label))
+    if c is not None and phase == "inside":
+        R = min(c.size[0], c.size[1]) / 2
+        out.append(("wall", c.centroid[0], c.centroid[1], R - 0.008, R + m, c.top_z + m, "container rim"))
+    elif c is not None and c not in PICK_CONTEXT.get("others", []):
+        out.append(("box", c.centroid[0], c.centroid[1], float(getattr(c, "yaw", 0.0) or 0.0),
+                    c.size[0] / 2 + m, c.size[1] / 2 + m, c.top_z + m, "container"))
     return out
 
 
 def _hits(sim, qs: list[np.ndarray], keep: list[tuple]) -> str:
     for q in qs:
         P = _points(sim, q)
-        for cx, cy, r_in, r_out, top, name in keep:
-            rr = np.hypot(P[:, 0] - cx, P[:, 1] - cy)
-            if np.any((rr < r_out) & (rr >= r_in) & (P[:, 2] < top)):
+        for k in keep:
+            if k[0] == "box":
+                _, cx, cy, yaw, hl, hw, top, name = k
+                dx, dy = P[:, 0] - cx, P[:, 1] - cy
+                a, b = np.cos(yaw) * dx + np.sin(yaw) * dy, -np.sin(yaw) * dx + np.cos(yaw) * dy
+                hit = (np.abs(a) < hl) & (np.abs(b) < hw) & (P[:, 2] < top)
+            else:
+                _, cx, cy, r_in, r_out, top, name = k
+                rr = np.hypot(P[:, 0] - cx, P[:, 1] - cy)
+                hit = (rr < r_out) & (rr >= r_in) & (P[:, 2] < top)
+            if np.any(hit):
                 return f"the gripper would touch the {name} at ({cx * 100:.1f}, {cy * 100:.1f}) cm"
     return ""
 
@@ -898,7 +908,7 @@ def choose_approach(cfg: dict, safe, x: float, y: float, top: float, yaw: float,
             if not bad:
                 return z_t, yw, ""
             tried.append(f"travel {z_t * 100:.1f} cm, jaws {math.degrees(yw):.0f} deg: {bad}")
-    return None, None, " | ".join(tried[:3])
+    return None, None, " | ".join(tried)
 
 
 def find_and_refine(cfg: dict, safe, scene: "Scene", query: str, *, yaw_for=None, real: bool) -> dict:
