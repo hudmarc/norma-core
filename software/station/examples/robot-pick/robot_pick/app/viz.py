@@ -1,6 +1,7 @@
 """Rerun helpers. Everything is logged in the BASE frame under "world/"."""
 from __future__ import annotations
 
+import math
 import socket
 import subprocess
 import time
@@ -79,3 +80,64 @@ class ArmTwin:
         rr.log("world/tcp", rr.Arrows3D(origins=[T[:3, 3]] * 3, vectors=(T[:3, :3] * 0.04).T,
                                         colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]]))
         rr.log("world/tcp_point", rr.Points3D([T[:3, 3]], radii=0.004, labels=[tcp_label]))
+
+
+# -- work area and motion paths ------------------------------------------------------------------
+
+PATH_COLOURS = {  # status -> RGB
+    "planned": [80, 160, 255], "waiting_for_go": [255, 200, 0], "moving": [0, 220, 255],
+    "reached": [0, 200, 80], "blocked": [255, 60, 60], "motor_fault": [255, 0, 200],
+}
+PATH_OTHER = [255, 140, 0]  # stalled, held, cancelled, timeout...
+
+
+def work_area_lines(center, radius: float, n_rings: int = 6, n_meridians: int = 12, n: int = 72,
+                    z_min: float = 0.0) -> list[np.ndarray]:
+    """Wireframe of the sphere's part above z_min (the table): latitude rings and meridians."""
+    cx, cy, cz = center
+    strips = []
+    for k in range(n_rings + 1):  # rings from the table (or the equator) up to near the top
+        lo = math.asin(max(-1.0, min(1.0, (z_min - cz) / radius)))
+        phi = lo + (math.pi / 2 - lo) * k / (n_rings + 1)
+        z, rr_ = cz + radius * math.sin(phi), radius * math.cos(phi)
+        a = np.linspace(0, 2 * math.pi, n)
+        strips.append(np.c_[cx + rr_ * np.cos(a), cy + rr_ * np.sin(a), np.full(n, z)])
+    for m in range(n_meridians):
+        a = 2 * math.pi * m / n_meridians
+        phi = np.linspace(-math.pi / 2, math.pi / 2, n // 2)
+        pts = np.c_[cx + radius * np.cos(phi) * math.cos(a), cy + radius * np.cos(phi) * math.sin(a),
+                    cz + radius * np.sin(phi)]
+        strips.append(pts[pts[:, 2] >= z_min])
+    return [s for s in strips if len(s) >= 2]
+
+
+def log_work_area(work_area) -> None:
+    """The work-area sphere (station.yaml work-area) as a wireframe above the table, at world/work_area."""
+    if work_area is None:
+        rr.log("world/work_area", rr.Clear(recursive=True), static=True)
+        return
+    strips = work_area_lines(work_area.center_m, work_area.radius_m)
+    rr.log("world/work_area", rr.LineStrips3D(strips, colors=[120, 200, 255, 90], radii=0.0006), static=True)
+    rr.log("world/work_area/label", rr.Points3D(
+        [[work_area.center_m[0], work_area.center_m[1], work_area.center_m[2] + work_area.radius_m]],
+        radii=0.003, colors=[120, 200, 255], labels=[f"work area r={work_area.radius_m * 100:.0f} cm"]), static=True)
+
+
+def log_motion(current: dict | None, recent: list[dict] = ()) -> None:
+    """The current planned path (tool point, BASE) at world/motion/current, its target and goal pose, and
+    the earlier ones dimmed at world/motion/recent. Takes the path dicts of SafeArm / GET /motion/path."""
+    if current is None:
+        rr.log("world/motion", rr.Clear(recursive=True))
+        return
+    col = PATH_COLOURS.get(current["status"], PATH_OTHER)
+    pts = np.asarray(current["tcp_path_m"], float)
+    rr.log("world/motion/current", rr.LineStrips3D([pts], colors=[col], radii=0.002,
+                                                   labels=[f"#{current['id']} {current['label'] or 'move'}: {current['status']}"]))
+    rr.log("world/motion/current/waypoints", rr.Points3D(pts, colors=[col], radii=0.0025))
+    rr.log("world/motion/target", rr.Points3D([current["target"]["position_m"]], colors=[col], radii=0.006,
+                                              labels=["target"]))
+    old = [np.asarray(p["tcp_path_m"], float) for p in recent if p["id"] != current["id"] and len(p["tcp_path_m"]) >= 2]
+    if old:
+        rr.log("world/motion/recent", rr.LineStrips3D(old, colors=[[160, 160, 160, 120]] * len(old), radii=0.001))
+    else:
+        rr.log("world/motion/recent", rr.Clear(recursive=False))

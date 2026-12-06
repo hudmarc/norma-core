@@ -14,6 +14,48 @@ pub struct Config {
 
     #[serde(rename = "cloud-offload", skip_serializing_if = "Option::is_none")]
     pub cloud_offload: Option<CloudOffloadConfig>,
+
+    /// The arm's work area: a sphere the tool point must stay inside. Read by the robot-pick
+    /// example (its safety layer refuses moves that leave it, and its Rerun view draws it).
+    #[serde(rename = "work-area", default, skip_serializing_if = "Option::is_none")]
+    pub work_area: Option<WorkAreaConfig>,
+}
+
+/// Work-area sphere in the arm's base frame: origin on the base yaw axis at table level,
+/// X forward, Y left, Z up, metres.
+/// ```yaml
+/// work-area:
+///   radius-m: 0.40
+///   center-m: [0.0, 0.0, 0.0]   # optional, default the base origin
+/// ```
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkAreaConfig {
+    /// Sphere radius in metres (> 0).
+    #[serde(rename = "radius-m")]
+    pub radius_m: f64,
+
+    /// Sphere centre [x, y, z] in metres, base frame.
+    #[serde(rename = "center-m", default)]
+    pub center_m: [f64; 3],
+}
+
+impl WorkAreaConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.radius_m.is_finite() && self.radius_m > 0.0) {
+            return Err(format!(
+                "work-area.radius-m must be a positive number of metres, got {}",
+                self.radius_m
+            ));
+        }
+        if self.center_m.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "work-area.center-m must be three finite numbers, got {:?}",
+                self.center_m
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn deserialize_inference_configs<'de, D>(
@@ -32,6 +74,7 @@ impl Default for Config {
             drivers: Drivers::default(),
             inference: Some(vec![Inference::default_normvla()]),
             cloud_offload: None,
+            work_area: None,
         }
     }
 }
@@ -661,6 +704,9 @@ impl Config {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = std::fs::read_to_string(path)?;
         let config: Config = serde_yaml::from_str(&contents)?;
+        if let Some(work_area) = &config.work_area {
+            work_area.validate()?;
+        }
         Ok(config)
     }
 
@@ -709,6 +755,44 @@ mod config_tests {
         let cfg: Config =
             serde_yaml::from_str("drivers:\n  system-info: true\ninference: []\n").unwrap();
         assert_eq!(cfg.inference.as_ref().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn work_area_is_optional() {
+        let cfg: Config = serde_yaml::from_str(MINIMAL_CONFIG).unwrap();
+        assert!(cfg.work_area.is_none());
+    }
+
+    #[test]
+    fn parses_work_area_sphere() {
+        let cfg: Config = serde_yaml::from_str(
+            "drivers:\n  system-info: true\nwork-area:\n  radius-m: 0.4\n  center-m: [0.0, 0.01, 0.0]\n",
+        )
+        .unwrap();
+        let wa = cfg.work_area.unwrap();
+        assert_eq!(wa.radius_m, 0.4);
+        assert_eq!(wa.center_m, [0.0, 0.01, 0.0]);
+        assert!(wa.validate().is_ok());
+    }
+
+    #[test]
+    fn work_area_center_defaults_to_base_origin() {
+        let cfg: Config =
+            serde_yaml::from_str("drivers:\n  system-info: true\nwork-area:\n  radius-m: 0.3\n")
+                .unwrap();
+        assert_eq!(cfg.work_area.unwrap().center_m, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn work_area_rejects_bad_radius_and_unknown_keys() {
+        let bad: Config =
+            serde_yaml::from_str("drivers:\n  system-info: true\nwork-area:\n  radius-m: -1\n")
+                .unwrap();
+        assert!(bad.work_area.unwrap().validate().is_err());
+        assert!(serde_yaml::from_str::<Config>(
+            "drivers:\n  system-info: true\nwork-area:\n  radius: 0.3\n"
+        )
+        .is_err());
     }
 
     #[test]

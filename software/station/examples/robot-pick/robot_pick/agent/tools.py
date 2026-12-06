@@ -15,6 +15,7 @@ people and for the agent. No tool takes a position back.
 from __future__ import annotations
 
 import math
+import threading
 import time
 from dataclasses import dataclass
 
@@ -140,17 +141,50 @@ class RobotTools:
         self.last_anaglyph: str | None = None  # left (blue) + right (red) of the last look
         self.confirm_fn = None  # how 'go' is asked (default: input() on this thread; `serve` asks on its main thread)
         self.auto = False  # real moves run without asking for 'go' (`serve --real --auto`)
+        from robot_pick.app.models import LoadProgress
+        from robot_pick.arm.work_area import load_work_area
+
+        self.loading = LoadProgress()  # cameras + models: GET /model/progress
+        self._load_lock = threading.Lock()
+        self._load_thread: threading.Thread | None = None
+        self.work_area = load_work_area(cfg)  # station.yaml work-area (None: no sphere)
+        self.rerun_open = False  # the Rerun viewer was opened: draw each planned path there
 
     # -- plumbing ------------------------------------------------------------------------------
 
     @property
     def scene(self):
+        """Cameras, depth model, detector: loaded on first use (or earlier by load_models), once."""
         if self._scene is None:
-            from robot_pick.app.scene import Scene
-
-            self._scene = Scene(self.cfg, backend=self.backend, live=self.live)
-            self._db = self._scene.db
+            self.load_models(wait=True)
+            if self._scene is None:
+                raise RuntimeError(f"loading the cameras and models failed: {self.loading.error}")
         return self._scene
+
+    def load_models(self, wait: bool = False) -> dict:
+        """Start loading the scene (cameras, depth model, detector) in the background unless it is loaded or
+        loading; wait=True blocks until it is done. Returns the progress (GET /model/progress)."""
+        with self._load_lock:
+            if self._scene is None and (self._load_thread is None or not self._load_thread.is_alive()):
+                self.loading.start(self.backend or self.cfg["detect"]["backend"])
+                self._load_thread = threading.Thread(target=self._load_scene, daemon=True, name="model-load")
+                self._load_thread.start()
+            t = self._load_thread
+        if wait and t is not None:
+            t.join()
+        return self.loading.snapshot()
+
+    def _load_scene(self) -> None:
+        from robot_pick.app.scene import Scene
+
+        try:
+            scene = Scene(self.cfg, backend=self.backend, live=self.live, progress=self.loading.stage)
+        except BaseException as e:
+            self.loading.fail(e)
+            return
+        self._db = scene.db
+        self._scene = scene
+        self.loading.finish()
 
     @property
     def safe(self):
@@ -159,6 +193,8 @@ class RobotTools:
 
             self._safe = _safe(self.cfg, self.real)
             self._safe.auto = self.auto
+            self._safe.work_area = self.work_area
+            self._safe.on_path = self._draw_path
             terminal_confirm, terminal_out = self.confirm_fn or self._safe.confirm, self._safe.out
 
             def out(msg: str) -> None:  # also remember it: the viewer shows what the 'go' is for
@@ -183,6 +219,13 @@ class RobotTools:
             self._db = ObjectDB()
         return self._db
 
+    def _draw_path(self, path: dict) -> None:
+        """SafeArm.on_path: the planned path into the open Rerun viewer."""
+        if self.rerun_open and self._safe is not None:
+            from robot_pick.app import viz
+
+            viz.log_motion(path, list(self._safe.paths))
+
     def launch_rerun(self) -> dict:
         """Open the Rerun viewer on this computer (or reuse an open one) and fill it: table, reach, the last
         observation, every later one, and the arm twin following the real arm. Not an agent tool."""
@@ -193,6 +236,10 @@ class RobotTools:
         was_open = viz._viewer_running()
         viz.init(self.cfg["viz"]["rerun_app_id"], spawn=True, save=None)
         viz.hello()
+        viz.log_work_area(self.work_area)
+        if self._safe is not None:
+            viz.log_motion(self._safe.current_path(), list(self._safe.paths))
+        self.rerun_open = True
         scene = self.scene
         scene.rerun = True
         if scene.last_log is not None:
@@ -217,6 +264,7 @@ class RobotTools:
             self._twin_thread.start()
         return {"ok": True, "viewer": "already open" if was_open else "opened",
                 "observation_logged": scene.last_log is not None, "arm_twin": True,
+                "work_area": self.work_area is not None, "motion_path": True,
                 "note": "the viewer runs on the computer that runs robot-pick serve"}
 
     def close(self) -> None:

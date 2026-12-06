@@ -2,6 +2,12 @@
 
   GET  /              this help
   GET  /status        mode (real or simulated), detector, what the jaws hold, the last frame
+  GET  /model         which models: detector (backend, weights, device), depth net, Claude; loaded or not
+  GET  /model/progress  loading the cameras and models: state, percent, stage, seconds left, every stage
+  POST /model/load    start loading now, in the background (serve does it at startup unless --no-preload)
+  GET  /motion/path   the current planned arm path (tool-point polyline + joint waypoints, BASE frame,
+                      metres) and the last ones, with their status (planned, moving, reached, blocked...)
+  GET  /work-area     the work-area sphere from the Station's station.yaml (centre, radius), or null
   GET  /tools         the tool list: names, descriptions, JSON input schemas
   POST /tools/<name>  run one tool; body = its JSON arguments ({} when it takes none)
   POST /rerun         open the Rerun 3D viewer on this computer: point cloud, objects, live arm twin
@@ -35,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from robot_pick.agent.tools import TOOL_SPECS
+from robot_pick.app.models import describe_models
 
 HELP = __doc__
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
@@ -323,7 +330,23 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
             if not self._cors_ok():
                 return
             path = self.path.split("?", 1)[0]
-            if path == "/status":
+            if path == "/model/progress":
+                self._json(200, {"ok": True, **tools.loading.snapshot()})
+            elif path == "/model":
+                prog = tools.loading.snapshot()
+                self._json(200, {"ok": True, "state": prog["state"], "percent": prog["percent"],
+                                 **describe_models(tools.cfg, tools.backend, tools._scene, chat.agent)})
+            elif path == "/motion/path":
+                safe = tools._safe
+                paths = [dict(p) for p in list(safe.paths)] if safe is not None else []
+                self._json(200, {"ok": True, "frame": "BASE", "units": "m", "real": tools.real,
+                                 "current": paths[-1] if paths else None, "recent": paths[:-1],
+                                 "work_area": tools.work_area.to_json() if tools.work_area else None})
+            elif path == "/work-area":
+                wa = tools.work_area
+                self._json(200, {"ok": True, "work_area": wa.to_json() if wa else None,
+                                 **({} if wa else {"note": "no work-area in station.yaml: only the workspace box applies"})})
+            elif path == "/status":
                 self._json(200, {"ok": True, "real": tools.real,
                                  "backend": tools.backend or tools.cfg["detect"]["backend"],
                                  "holding": tools.held["label"] if tools.held else None,
@@ -331,7 +354,8 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
                                  "frame": tools.last_frame, "n_looks": tools.n_looks,
                                  "awaiting_go": tools.awaiting_go, "autolook": autolook.state(),
                                  "auto": bool(tools.auto), "chat_running": chat.running,
-                                 "stopped": bool(tools._safe is not None and tools._safe.stopped)})
+                                 "stopped": bool(tools._safe is not None and tools._safe.stopped),
+                                 "models": tools.loading.state})
             elif path == "/chat":
                 self._json(200, {"ok": True, **chat.state()})
             elif path == "/":
@@ -368,6 +392,9 @@ def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
                 print(f"\n[api] autolook {'on' if st['enabled'] else 'off'}"
                       + (f", every {st['interval_s']} s" if st["interval_s"] else ", as fast as it can" if st["enabled"] else ""))
                 self._json(200, {"ok": True, **st})
+                return
+            if path == "/model/load":
+                self._json(200, {"ok": True, **tools.load_models(wait=False)})
                 return
             if path == "/stop":  # never waits for the gate: it must reach the arm while a tool runs
                 print("\n[api] STOP")
@@ -446,6 +473,8 @@ def cmd_serve(cfg: dict, args) -> int:
     terminal = Terminal()
     tools.confirm_fn = terminal.ask
     httpd = make_server(tools, args.port)
+    if not getattr(args, "no_preload", False):
+        tools.load_models(wait=False)  # cameras, depth net, detector: GET /model/progress shows how far
     if tools.auto:
         mode = "REAL arm, AUTO: moves run WITHOUT asking (the page's Stop button or Ctrl+C here holds the arm)"
     elif args.real:

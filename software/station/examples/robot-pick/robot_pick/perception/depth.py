@@ -31,6 +31,7 @@ class CREStereo:
         if not path.is_file():
             raise FileNotFoundError(f"{path} missing: see the download note at the top of {__file__}")
         self.h, self.w = map(int, size.split("x"))
+        self.path = path
         self.session = ort.InferenceSession(str(path), providers=providers or ["CPUExecutionProvider"])
         self.last_ms = 0.0
 
@@ -81,6 +82,7 @@ class HitNet:
         if not path.is_file():
             raise FileNotFoundError(f"{path} missing: see the HitNet note in {__file__}")
         self.h, self.w = map(int, size.split("x"))
+        self.path = path
         self.session = ort.InferenceSession(str(path), providers=providers or ["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
         self.last_ms = 0.0

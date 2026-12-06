@@ -54,3 +54,26 @@ it('rejects an empty message and resets the conversation', async () => {
   expect((await get(api, '/chat')).events).toEqual([]);
   api.stop();
 });
+
+it('reports the model, its load progress, the work area and each planned path', async () => {
+  const api = new MockRobotPick({ delayScale: 0.3 });
+  const first = await get(api, '/model/progress');
+  expect(first.state).toBe('loading');
+  expect(first.stages.map((s: { name: string }) => s.name)).toEqual(['arm', 'hand_eye', 'depth', 'detector', 'cameras', 'memory', 'self_mask']);
+  while ((await get(api, '/model/progress')).state !== 'ready') await new Promise((resolve) => setTimeout(resolve, 20));
+  const m = await get(api, '/model');
+  expect(m).toMatchObject({ state: 'ready', percent: 100, detector: { loaded: true }, depth: { model: 'crestereo', loaded: true } });
+  expect((await get(api, '/work-area')).work_area).toMatchObject({ shape: 'sphere', radius_m: 0.4 });
+  expect((await get(api, '/motion/path')).current).toBeNull();
+  await post(api, '/tools/go_home');
+  const p = await get(api, '/motion/path');
+  expect(p.current).toMatchObject({ label: 'home', status: 'reached', target: { position_m: [0.16, 0, 0.06] } });
+  expect(p.current.tcp_path_m).toHaveLength(25);
+  expect(p.current.tcp_path_m[0]).toEqual([0.12, 0, 0.08]);
+  const plan = await post(api, '/tools/plan_grasp', { object_id: 1 });
+  await post(api, '/tools/execute', { plan_id: plan.plan_id });
+  const after = await get(api, '/motion/path');
+  expect(after.current.label).toBe('lift');
+  expect(after.recent.map((x: { label: string }) => x.label)).toEqual(['home', 'above it, to look again', 'pre-grasp, above it', 'down to grasp height']);
+  api.stop();
+});

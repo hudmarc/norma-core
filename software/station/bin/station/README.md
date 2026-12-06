@@ -319,6 +319,19 @@ view works, nothing is stored or uploaded. Use it for queues too large for the
 uplink, such as camera and thermal frames on LTE, and for the commands and tx
 queues, so that driving never waits for the bucket.
 
+```yaml
+# Optional: the arm's work area, a sphere its tool point must stay inside.
+work-area:
+  radius-m: 0.40              # metres, > 0
+  center-m: [0.0, 0.0, 0.0]   # optional; base frame (base yaw axis at table level, X forward, Y left, Z up)
+```
+
+Station itself only validates `work-area`: a radius that is not positive, or an unknown key, stops it
+with an error. The robot-pick example (`examples/robot-pick`) reads it from this file. Its safety
+layer refuses any move whose target, or whose path, takes the tool outside the sphere. It draws the
+sphere in its Rerun view and returns it from `GET /work-area`. Restart `robot-pick serve` after
+changing the value.
+
 ## 🌐 Web Interface
 
 Access the web interface at `http://localhost:8889` (when `--web` is enabled):
