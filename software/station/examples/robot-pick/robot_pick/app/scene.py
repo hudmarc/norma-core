@@ -709,6 +709,7 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
     # within `band` of the lowest release, the most upright jaws first: a berry let go from steeply tilted jaws rolls
     # off the lower jaw sideways (2026-12-06: a strawberry released at 42 deg hit the rim and nearly fell out)
     cands.sort(key=lambda c: (c[0] > zmin + band, round(c[1]), c[0]))
+    fails: dict = {}
     keep = _keepouts(cfg, None, "out")
     ap = PICK_CONTEXT.get("approach")
     if ap is not None:  # the object being carried is not an obstacle at the spot it was picked from
@@ -720,14 +721,18 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
         # rise into the folded, upright look posture first (wrist kept): lifting straight from the low, stretched-out
         # lift into the drop posture overloaded J2 (20 % output, crawled, declared blocked 481 steps short, 2026-12-06)
         q_rise = np.radians(cfg["poses"]["look"]["joints_deg"])
+        q_rise[0] = q_now[0]  # at the object's own bearing: the folded rise never sweeps past the container
         q_rise[6] = q_now[6]
         sim.arm.q = q_now.copy()
         ok = True
-        for qq in (q_rise, q_drop):  # (no 'away' move any more)
+        for lab, qq in (("rise", q_rise), ("over the rim", q_drop)):  # (no 'away' move any more)
             q0 = sim.arm.q.copy()
             with contextlib.redirect_stdout(io.StringIO()):
                 res = sim.move_to_joints(qq, label="t")
-            if not res.get("ok") or _hits(sim, _path(q0, sim.arm.q.copy()), keep):
+            hit = "" if not res.get("ok") else _hits(sim, _path(q0, sim.arm.q.copy()), keep)
+            if not res.get("ok") or hit:
+                why = f"{lab}: " + (hit or "; ".join(res.get("problems", [])) or str(res.get("status")))
+                fails[why[:110]] = fails.get(why[:110], 0) + 1
                 ok = False
                 break
         if not ok:
@@ -778,7 +783,7 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
         return {"ok": True, "status": f"released over the rim (fall ~{fall * 100:.0f} cm)"}
     return {"ok": False, "status": "blocked", "problems": [
         f"no checked posture puts the jaws over the rim ({container.top_z * 100:.1f} cm) {rc * 100:.1f} cm from the base "
-        f"({len(cands)} candidates)"]}
+        f"({len(cands)} candidates)", *[f"{n} x {w}" for w, n in sorted(fails.items(), key=lambda kv: -kv[1])[:3]]]}
 
 
 def container_problem(cfg: dict, container) -> str:
@@ -1538,6 +1543,11 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         held = True  # carry on and release over the container: if it was empty, the round's check retries the berry
         print("  jaws reached their floor gap: uncertain whether the berry is held; carrying on (the check will tell)")
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
+    # the first 1.2 cm straight up, slowly, as its own short move (a long equal-speed lift curves sideways at the start and
+    # rolled a loosely held strawberry over the table, 2026-12-06), then the rest of the way up
+    first = g.get("first_lift_m", 0.012)
+    _slow(safe, lambda: safe.move_to(_pose(plan.x, plan.y, plan.z_grasp + first, plan.yaw), label="the first cm up, slowly"),
+          g.get("final_descent_speed_fraction", 0.1))
     blend.run(cfg, safe, "lift", [lambda a: a.move_to(_pose(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")])
     time.sleep(0.0 if blend.enabled(cfg) else 0.15)
     still, mm2 = holding(safe.arm.state().gripper, g)

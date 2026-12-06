@@ -36,7 +36,8 @@ poses:                                # named tool poses, gripper pointing down:
   home: [0.16, 0.0, 0.06, -1.47]      # = voice-pick's ready position (joint 6 ~84 deg)
   above_table: [0.16, 0.0, 0.08, -1.47] # joint 6 ~92 deg
   view: [0.13, 0.0, 0.075, -1.47]     # 2026-12-06: (0.12, 0, 0.08) now needs joint 6 96.3-98.4 deg (> SafeArm's 96.1 cap); this passes via home
-  look: {joints_deg: [0, -60, 0, 30, 0, 90, 0]}   # 2026-12-06 operator: observe standing up, cameras ~19 cm up looking
+  look: {joints_deg: [0, -40, 0, 10, 0, 94, 0]}   # 2026-12-06 operator: higher, elbow straighter (cams ~21 cm up)
+  look_old: {joints_deg: [0, -60, 0, 30, 0, 90, 0]}   # 2026-12-06 operator: observe standing up, cameras ~19 cm up looking
                                                   # down (5.6 deg off vertical), table seen x -3..31, y -19..36 cm
   ready: {joints_deg: [0, -30, 30, 0, 0, 0, 0]}   # transit: tool ~28 cm out, 21 cm up, everything >4 cm above
                                                   # the table. Go through it between elbow configurations
@@ -80,7 +81,7 @@ detect:
   min_size_m: {strawberry: 0.025}    # smallest plausible footprint (a 0.6 cm 'strawberry' is the redcurrant)
   max_top_m: {strawberry: 0.05, blueberry: 0.03, currant: 0.03}   # fruit lies low (the cup's red logo read 'strawberry')
   colour_of: {currant: red, blueberry: [none, blue]}   # currant: red; blueberry: dark or blue (the green tea-bag tag read 'blueberry')
-  ignore_tall_near_xy_r: [0.095, 0.002, 0.045]   # the jaws, seen from look (tool tip at (9.5, 0.2) cm)   # labels small fruit gets
+  ignore_tall_near_xy_r: [0.12, 0.002, 0.045]   # the jaws, seen from look (tool tip at (9.5, 0.2) cm)   # labels small fruit gets
   small_on_table: {enabled: true, max_box_px: 80, height_m: 0.009, max_depth_disagree_m: 0.012}   # see _small_on_table                               # zero-shot detection from text: perception/detect/
   # grounding_dino (~20 s/frame here) | yolo_world (~0.3 s, +9 s once per run) | colour (no model). On the gripper camera's
   # close top-down view YOLO-World missed a white tube that Grounding DINO found (0.42 vs 0.05).
@@ -150,7 +151,7 @@ plan:
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
   open_margin_m: 0.015                # open this much wider than the object before descending
-  min_open_frac: 0.8                  # but never less than this (40 mm): jaw tips must not land on the object
+  min_open_frac: 1.0                  # but never less than this (40 mm): jaw tips must not land on the object
   hover_m: 0.02                       # pre-grasp: tool point this far above the object's top
   min_hover_z_m: 0.045                # and never lower than this above the table (a low top estimate must
                                       # not bring the jaws down onto the object before the descent)
