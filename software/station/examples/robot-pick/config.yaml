@@ -112,7 +112,7 @@ touch:                                # P3 touch test
 into:                                 # pick --into <container>: carry, lower to the rim, release
   max_tool_z_m: 0.075                 # gripper-down tool height ceiling here (J6 margin above ~8 cm)
   release_above_rim_m: 0.02           # tool tips this far above the rim when opening
-  release_open_frac: 0.3              # open only this much more (15 mm): the jaws stay clear of the rim
+  release_open_frac: 1.0              # open only this much more (15 mm): the jaws stay clear of the rim
   held_hang_m: 0.012                  # the held object reaches this far below the jaw tips
   rim_clear_m: 0.025                   # carried object this far above the rim
   min_opening_m: 0.065                # container opening the open jaws need
@@ -151,7 +151,7 @@ plan:
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
   open_margin_m: 0.015                # open this much wider than the object before descending
-  min_open_frac: 1.0                  # but never less than this (40 mm): jaw tips must not land on the object
+  min_open_frac: 0.97                  # but never less than this (40 mm): jaw tips must not land on the object
   hover_m: 0.02                       # pre-grasp: tool point this far above the object's top
   min_hover_z_m: 0.045                # and never lower than this above the table (a low top estimate must
                                       # not bring the jaws down onto the object before the descent)
