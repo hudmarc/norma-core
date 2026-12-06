@@ -225,9 +225,9 @@ async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model,
     client.arrive_at_goals()
     out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=800, accel=40)
     assert out.executed and out.motion.status == "reached"
-    assert client.driver_types[0] == 1  # STC_MOTOR_MIRRORING_COMMAND first
-    stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
-    assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
+    # One bus on the station: no leader can be mirroring, so no stop-mirror (the station's stop handler would
+    # switch torque off on every motor of the bus, asynchronously, possibly after our torque-on).
+    assert 1 not in client.driver_types
     assert addresses(client) == DRIVE_ADDRESSES
     torque, speed, accel, goal = client.st3215_commands
     assert all(m.value == b"\x01" for m in torque.sync_write.motors)
@@ -270,7 +270,7 @@ async def test_set_torque(model, solver):
     assert client.driver_types == [0]  # releasing does not touch mirroring
     client.sent.clear()
     await svc.set_torque("F1", True)
-    assert client.driver_types == [1, 0]  # holding the arm first releases it from leader mirroring
+    assert client.driver_types == [0]  # one bus: no mirroring to release, so no stop-mirror (it frees the bus)
 
 
 async def test_hold_writes_present_positions_as_goals(model, solver):
@@ -282,7 +282,20 @@ async def test_hold_writes_present_positions_as_goals(model, solver):
     written = {m.motor_id: int.from_bytes(m.value, "little") for m in client.st3215_commands[0].sync_write.motors}
     assert sorted(written) == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [written[i] for i in range(1, 9)] == res["goal_steps"] == present
-    assert client.driver_types[0] == 1  # releases leader mirroring first
+    assert client.driver_types == [0]  # one bus: no stop-mirror, which would switch the held arm's torque off
+
+
+async def test_mirroring_is_released_only_when_a_second_bus_could_lead(model, solver):
+    frame = make_frame(make_elrobot_bus("F1"), make_elrobot_bus("L1", voltage_v=7.0))
+    svc, client = make_service(model, solver, frame)
+    client.arrive_at_goals()
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=800, accel=40)
+    assert out.executed and client.driver_types[0] == 1  # STC_MOTOR_MIRRORING_COMMAND first
+    stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
+    assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
+    svc2, client2 = make_service(model, solver, frame)  # fresh fake: the first one now reports one bus at the goals
+    await svc2.hold("F1")
+    assert client2.driver_types[0] == 1
 
 
 async def test_hold_stops_the_running_motion(model, solver):

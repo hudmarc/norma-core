@@ -353,7 +353,7 @@ class ArmService:
         bus = self.resolve(arm_id)
         async with self._exclusive(bus.serial):
             if enabled:
-                await self._send([mirroring_stop_command(bus.serial)])  # the leader must not fight the hold
+                await self._release_mirroring(bus)  # the leader must not fight the hold
             await self._send([torque_command(bus.serial, ELROBOT_MOTOR_IDS, enabled)])
         return {"id": bus.serial, "torque_enabled": enabled}
 
@@ -366,8 +366,10 @@ class ArmService:
         bus = self.resolve(arm_id)
         async with self._exclusive(bus.serial):
             now = self.resolve(arm_id)  # the freshest snapshot, taken after any queued request
-            goals = {i: s for i, s in zip(ELROBOT_MOTOR_IDS, now.steps()) if s >= 0}
-            await self._send([mirroring_stop_command(bus.serial)])
+            # A failed read is published with empty/short data, which decodes as position 0: holding there would
+            # drive the joint toward 0. Hold only motors with a full, error-free snapshot (others are left alone).
+            goals = {m.id: m.steps for m in now.motors if m.id in ELROBOT_MOTOR_IDS and not m.error_detail}
+            await self._release_mirroring(bus)
             await self._send([goal_command(bus.serial, goals)])
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
@@ -471,6 +473,19 @@ class ArmService:
                 found[kind].extend(p for p in pairs if frozenset(p) not in known and p not in found[kind])
         return found["self"], found["table"]
 
+    async def _release_mirroring(self, bus: BusSnapshot) -> None:
+        """Stop leader->follower mirroring before we drive the bus, but only when mirroring is possible.
+
+        The station's stop-mirror handler frees the bus: it switches torque OFF on EVERY motor of it, from an async
+        task (drivers/motors-mirroring/src/inference/mod.rs, stop()), so that torque-off can land after our own
+        torque-on and goals and leave the arm limp at the start of a move. Measured 2026-12-06 03:43: each motion
+        and HOLD was followed by `sync_write 0x28 = 0` to all 8 motors. Mirroring needs a leader bus as its source,
+        so with a single ST3215 bus on the station there is nothing to stop and the command is not sent.
+        """
+        if len(self.client.buses()) < 2:
+            return
+        await self._send([mirroring_stop_command(bus.serial)])
+
     async def _send(self, commands) -> None:
         try:
             await self.client.send_commands(commands)
@@ -486,7 +501,7 @@ class ArmService:
         t0 = time.monotonic()
         # Release the bus from the station's leader->follower mirroring, or the leader's goals
         # would override ours while we move; then torque, speed and accel in one write.
-        await self._send([mirroring_stop_command(bus.serial)])
+        await self._release_mirroring(bus)
         *setup, goal = drive_commands(bus.serial, goals, speed, accel)
         if GRIPPER_MOTOR in goals:
             setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
