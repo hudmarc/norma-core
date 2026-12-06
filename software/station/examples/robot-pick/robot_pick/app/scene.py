@@ -1092,8 +1092,10 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
     c = PICK_CONTEXT.get("container")
     out = []
     src = PICK_CONTEXT.get("container_src")
-    if phase == "approach" and target is not None:  # coming over the target: tilted jaws hang below the tool point,
-        mt = cfg.get("plan", {}).get("target_margin_m", 0.015)  # so the target is an obstacle until the descent
+    if phase in ("approach", "hover") and target is not None:  # coming over the target: tilted jaws hang below the
+        mt = cfg.get("plan", {}).get("target_margin_m", 0.015)   # tool point: the target is an obstacle until the descent
+        if phase == "hover":  # hover is just above it by design: the jaws must only stay off the fruit itself
+            mt = cfg.get("plan", {}).get("target_hover_margin_m", 0.005)
         out.append(("box", target.centroid[0], target.centroid[1], float(getattr(target, "yaw", 0.0) or 0.0),
                     target.size[0] / 2 + mt, target.size[1] / 2 + mt, target.top_z + mt, f"target {target.label}"))
     for o in PICK_CONTEXT.get("others", []):
@@ -1154,7 +1156,7 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
     z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0)) + dz
     z_grasp = max(g["min_tip_z_m"], top - g["depth_m"]) + dz
     moves = [("above it", _pose(x, y, max(z_travel, top + 0.03), yaw), "approach"),
-             ("hover", _pose(x, y, z_hover, yaw), "approach"),
+             ("hover", _pose(x, y, z_hover, yaw), "hover"),
              ("grasp", _pose(x, y, z_grasp, yaw), "out"),
              ("lift", _pose(x, y, z_travel, yaw), "out")]
     c = PICK_CONTEXT.get("container")
