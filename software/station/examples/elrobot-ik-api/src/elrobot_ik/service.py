@@ -535,6 +535,12 @@ class ArmService:
                 await self._relieve(bus, blocked, final)
                 return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
             # P-only servos stop short under load; push each goal by its residual and retry.
+            if attempt == self.settings.max_nudges:
+                worst = max(off.values(), default=0)
+                log.info("arm %s: after %d nudges residual steps %s", bus.serial, attempt, {i: residual[i] for i in residual if off[i] > 3})
+                if worst <= self.settings.final_tolerance_steps:  # sag left a small residual: good enough, go on
+                    return MotionResult("reached", int((time.monotonic() - t0) * 1000))
+                break
             commanded = {i: clamp_to_arc(commanded[i] + residual.get(i, 0), bus.motor(i).range_min, bus.motor(i).range_max)
                          for i in commanded}
         return MotionResult("stalled", int((time.monotonic() - t0) * 1000))

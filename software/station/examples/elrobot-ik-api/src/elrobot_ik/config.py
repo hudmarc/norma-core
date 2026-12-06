@@ -22,6 +22,7 @@ class Settings:
     motion_accel: int = 30
     stale_after_ms: int = 500
     arrival_tolerance_steps: int = 15
+    final_tolerance_steps: int = 30  # after the nudges, a residual this small still counts as reached (sag)
     motion_timeout_s: float = 8.0  # per attempt: give up waiting if the arm is still moving after this
     settle_window_s: float = 0.15  # positions unchanged this long = stopped (2026-12-06: 0.4 -> 0.15, operator: no pauses)
     settle_jitter_steps: int = 2
