@@ -15,6 +15,8 @@ from elrobot_ik import URDF_PATH
 from elrobot_ik.api.schemas import (
     ArmOut,
     CameraInfo,
+    GoalsRequest,
+    GoalsResponse,
     GripperRequest,
     GripperResponse,
     HoldResponse,
@@ -95,6 +97,20 @@ async def move_to(arm_id: str, body: MoveToRequest, request: Request) -> SolveRe
         seed=body.seed_rad, nearest=body.nearest,
     )
     return solve_response(out)
+
+
+@router.post("/arms/{arm_id}/goals", response_model=GoalsResponse, tags=["motion"],
+             summary="Joint goals, synchronized, optionally without waiting (blending)")
+async def goals(arm_id: str, body: GoalsRequest, request: Request) -> dict:
+    """Drive motors 1-7 to `joints_rad` (no IK). Every joint gets its own servo speed and acceleration so all
+    of them arrive together along the straight joint-space line from the goals the servos hold now (the lead
+    joint gets `speed`/`accel`). Checked first: joint limits, collision at the goal and along that line.
+    `wait: false` returns right after the goals are written (`motion.status: sent`): send the next goal before
+    this one is reached for one continuous motion, and the last one with `wait: true`. The gripper is never
+    written. Stop with `POST /hold`. Errors as move-to (422 `collision` / `limit_violation`, 409, 503).
+    """
+    return await get_service(request).drive_joints(arm_id, body.joints_rad, speed=body.speed, accel=body.accel,
+                                                   wait=body.wait)
 
 
 @router.post("/arms/{arm_id}/gripper", tags=["motion"], summary="Open or close the jaws", response_model=GripperResponse)

@@ -31,11 +31,15 @@ from elrobot_ik.station.cameras import (
     parse_camera_entry,
     parse_camera_queues,
 )
+from elrobot_ik.motion_monitor import parse_samples
+from elrobot_ik.motion_profile import plan_sync
 from elrobot_ik.station.client import StationError
 from elrobot_ik.station.commands import (
+    accels_command,
     drive_commands,
     goal_command,
     mirroring_stop_command,
+    speeds_command,
     torque_command,
     torque_limit_command,
     speed_map_command,
@@ -377,6 +381,85 @@ class ArmService:
             await self._send([goal_command(bus.serial, goals)])
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
+    async def drive_joints(self, arm_id: str, angles: list[float], *, speed, accel, wait: bool) -> dict:
+        """Joint goals for motors 1-7 (rad), synchronized: each joint gets its own speed and accel
+        (motion_profile.plan_sync) so all of them arrive together along the straight joint line from the
+        goals the servos hold now. No IK. Checked here: joint limits, collision at the target and along
+        that line. `wait=False` returns as soon as the goals are written (status `sent`): the caller
+        blends the next goal in before this one is reached. `wait=True` waits for arrival like move-to.
+        The gripper (motor 8) is never written."""
+        if len(angles) not in (7, 8):
+            raise ServiceError(422, "invalid_request", "joints_rad needs 7 angles (motors 1-7)")
+        bus = self.resolve(arm_id)
+        self._require_movable(bus)
+        present = self._current_angles(bus)
+        target = [float(a) for a in angles[:7]] + [present[7]]
+        samples = parse_samples(getattr(self.client, "latest_frame", None), bus.serial) or {}
+        start_steps: dict[int, int] = {}
+        for k, i in enumerate(ELROBOT_MOTOR_IDS[:7]):
+            m, s = bus.motor(i), samples.get(i)
+            # the goal register is where the servo is heading (the previous blended goal); present otherwise
+            use_goal = s is not None and s.valid and s.torque and s.goal >= 0 and step_distance(s.goal, m.steps) <= self.settings.max_nudge_steps
+            start_steps[i] = s.goal if use_goal else m.steps
+        start = [self.mapper.steps_to_angle(k, start_steps[i], bus.motor(i)) for k, i in enumerate(ELROBOT_MOTOR_IDS[:7])] + [present[7]]
+        async with self._model_lock:
+            await asyncio.to_thread(self._validate_joints, target, start)
+        goals = {i: self.mapper.angle_to_steps(k, target[k], bus.motor(i)) for k, i in enumerate(ELROBOT_MOTOR_IDS[:7])}
+        speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
+        accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
+        accel = max(1, min(accel, self.settings.max_accel))
+        plan = plan_sync(start_steps, goals, speed, accel, min_speed=self.settings.min_sync_speed)
+        async with self._exclusive(bus.serial) as ticket:
+            motion = await self._drive_sync(bus, goals, plan.speeds, plan.accels, ticket, wait)
+        return {"id": bus.serial, "goal_steps": [goals[i] for i in ELROBOT_MOTOR_IDS[:7]],
+                "speeds": [plan.speeds[i] for i in ELROBOT_MOTOR_IDS[:7]],
+                "accels": [plan.accels[i] for i in ELROBOT_MOTOR_IDS[:7]],
+                "duration_s": round(plan.duration, 3), "motion": motion.public()}
+
+    def _validate_joints(self, target: list[float], start: list[float]) -> None:
+        violations = [(lim.name, a) for a, lim in zip(target[:7], self.mapper.limits[:7])
+                      if a < lim.lower - LIMIT_EPS_RAD or a > lim.upper + LIMIT_EPS_RAD]
+        if violations:
+            raise ServiceError(422, "limit_violation", "joint goals outside the joint limits", joints=violations)
+        at_target = self.model.collisions(target)
+        if at_target.any:
+            raise ServiceError(422, "collision", "the joint goals collide with the robot or the table",
+                               self_pairs=at_target.self_pairs, table_pairs=at_target.table_pairs)
+        self_pairs, table_pairs = self._check_path(start, target)
+        if self_pairs or table_pairs:
+            raise ServiceError(422, "collision", "the path to the joint goals collides with the robot or the table",
+                               self_pairs=self_pairs, table_pairs=table_pairs)
+
+    async def _drive_sync(self, bus: BusSnapshot, goals: dict[int, int], speeds: dict[int, int], accels: dict[int, int],
+                          ticket: int, wait: bool) -> MotionResult:
+        """Per-motor speed/accel, then the goals. Operator rules kept: a limp motor is first held in place
+        (goal := present energizes it), and after a torque-on every motor must read torque ON before a
+        target is sent. When every motor already holds torque, no torque-on is sent (nothing to read back
+        beyond the fresh snapshot, which shows all of them on): a blended goal costs no 80 ms wait."""
+        if self._superseded(bus.serial, ticket):
+            return NOT_EXECUTED
+        t0 = time.monotonic()
+        await self._release_mirroring(bus)
+        fresh = self.resolve(bus.serial)
+        self._require_movable(fresh)
+        limp = {m.id: m.steps for m in fresh.motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled and not m.error_detail}
+        setup = [speeds_command(bus.serial, speeds), accels_command(bus.serial, accels)]
+        if limp:
+            await self._send([goal_command(bus.serial, limp)])
+            await self._send([torque_command(bus.serial, list(goals), True), *setup])
+            await asyncio.sleep(0.08)
+            off = [m.id for m in self.resolve(bus.serial).motors if m.id in ELROBOT_MOTOR_IDS and not m.torque_enabled]
+            if off:
+                log.warning("arm %s: torque readback: motors %s read torque OFF after torque-on; no target sent", bus.serial, off)
+                return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+        else:
+            await self._send(setup)
+        goal = goal_command(bus.serial, goals)
+        if not wait:
+            await self._send([goal])
+            return MotionResult("sent", int((time.monotonic() - t0) * 1000))
+        return await self._arrive(fresh, goals, goal, ticket, t0)
+
     # -- motion internals ----------------------------------------------------------
 
     def _collision_free(self, angles: list[float]) -> bool:
@@ -534,6 +617,11 @@ class ArmService:
             log.warning("arm %s: torque readback: motors %s read torque OFF after torque-on; no target sent", bus.serial, off)
             return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
 
+        return await self._arrive(bus, goals, goal, ticket, t0)
+
+    async def _arrive(self, bus: BusSnapshot, goals: dict[int, int], goal, ticket: int, t0: float) -> MotionResult:
+        """Send `goal` (the goal write for `goals`), then wait for arrival: re-command small residuals
+        (load sag) up to max_nudges times, relieve blocked motors."""
         commanded = dict(goals)
         final = bus.steps()
         for attempt in range(self.settings.max_nudges + 1):

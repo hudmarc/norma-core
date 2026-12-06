@@ -80,6 +80,16 @@ class GripperRequest(ServoOptions):
         "wherever the object pushes back this hard. Default: the service setting (50 %)."))
 
 
+class GoalsRequest(ServoOptions):
+    model_config = ConfigDict(json_schema_extra={"example": {"joints_rad": [0, -0.5, 0.2, 0.3, 0, 1.2, 0], "speed": 450, "accel": 10, "wait": False}})
+
+    joints_rad: list[float] = Field(min_length=7, max_length=8, description=(
+        "joint goals for motors 1-7 (rad, URDF convention); an 8th value (gripper) is ignored: the gripper is never written"))
+    wait: bool = Field(default=False, description=(
+        "false: return as soon as the goals are written (motion.status `sent`), so the next goal can be blended in "
+        "before this one is reached; true: wait for arrival like move-to"))
+
+
 class TorqueRequest(BaseModel):
     model_config = ConfigDict(json_schema_extra={"example": {"enabled": False}})
 
@@ -155,3 +165,12 @@ class ErrorBody(BaseModel):
     error: str
     detail: str
     context: dict[str, Any] = Field(default_factory=dict)
+
+
+class GoalsResponse(BaseModel):
+    id: str
+    goal_steps: list[int] = Field(description="servo goal per motor 1-7")
+    speeds: list[int] = Field(description="Goal Speed register written per motor 1-7 (synchronized: all arrive together)")
+    accels: list[int] = Field(description="Acc register written per motor 1-7")
+    duration_s: float = Field(description="expected duration of the synchronized servo profile")
+    motion: MotionOut
