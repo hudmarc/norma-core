@@ -1233,7 +1233,7 @@ def cmd_pick(cfg: dict, args) -> int:
 
             def solid(r):  # a container is a substantial object: a 40-point blob called "cube" is not the cup
                 big = {"objects": [(i, o) for i, o in r["objects"]
-                                   if o is not None and (o.n_points >= 300 or o.cameras == "LR")]}
+                                   if o is not None and o.n_points >= 1000 and max(o.size[0], o.size[1]) >= 0.04]}
                 return _pick(big, args.into)
 
             cid, container = solid(rc)
