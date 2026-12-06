@@ -784,6 +784,12 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
                 if ok:
                     off = float(np.linalg.norm(cxy - container.centroid[:2]))
                     print(f"  rim seen under us ({n} points): the {nm} centre is {off * 100:.1f} cm from where we aimed")
+                    if off > cfg.get("into", {}).get("moved_m", 0.035) and _search:  # moved for real (scatter is 2-3 cm)
+                        print(f"  the {nm} has moved (~{off * 100:.0f} cm): looking for it")
+                        found = find_container(cfg, safe, container)
+                        if found is None:
+                            return {"ok": False, "status": "blocked", "problems": [f"the {nm} moved and was not found"]}
+                        return release_over_rim(cfg, safe, found, _search=False)
                     if off > cfg.get("into", {}).get("reaim_m", 0.01) and _search:
                         import copy
 
@@ -1201,6 +1207,17 @@ def check_chain(cfg: dict, safe, x: float, y: float, top: float, yaw: float, z_t
                   ("over the container", _pose(c.centroid[0], c.centroid[1], zc, yaw), "out"),
                   ("lower it in", _pose(c.centroid[0], c.centroid[1], zr, yaw), "inside"),
                   ("up", _pose(c.centroid[0], c.centroid[1], zc, yaw), "inside")]
+    q_up = np.radians(cfg["poses"]["look"]["joints_deg"])  # first: up and turn toward it at the folded look height
+    q_up[0] = math.atan2(y, x)
+    q_up[6] = sim.arm.q[6]
+    if np.degrees(np.abs(q_up - sim.arm.q[:7])).max() > 3.0:
+        q0 = sim.arm.q.copy()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = sim.move_to_joints(q_up, label="up and turn toward it")
+        if not r.get("ok"):
+            return f"up and turn toward it: {'; '.join(r.get('problems', [])) or r.get('status')}"
+        if hit := _hits(sim, _path(q0, sim.arm.q.copy()), _keepouts(cfg, target, "out")):
+            return f"up and turn toward it: {hit}"
     for label, T, phase in moves:
         q0 = sim.arm.q.copy()
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1340,7 +1357,15 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
             grip = None  # already open: a gripper goal a few steps beyond where the jaws rest reads as 'stalled'
     from robot_pick.app import blend
 
-    m = blend.run(cfg, safe, "above it", [  # config motion.blend: one motion (incl. a wrist pre-turn), no settle
+    wps = []
+    if real:  # first up and turn toward it at the folded look height (raise before rotating: a descending turn tipped the cup)
+        q_up = np.radians(cfg["poses"]["look"]["joints_deg"])
+        q_up[0] = math.atan2(o1.centroid[1], o1.centroid[0])
+        q_now_ = np.asarray(safe.arm.state().q[:7], float)
+        q_up[6] = q_now_[6]
+        if np.degrees(np.abs(q_up - q_now_)).max() > 3.0:
+            wps.append(lambda a: a.move_to_joints(q_up, label="up and turn toward it"))
+    m = blend.run(cfg, safe, "above it", wps + [  # config motion.blend: one motion (incl. a wrist pre-turn), no settle
         lambda a: a.move_to(_pose(o1.centroid[0], o1.centroid[1], max(z_view, o1.top_z + 0.03), yaw), gripper=grip,
                             label="above it" + (", jaws opening on the way" if grip else ", to look again"))])
     if not m.get("ok"):
@@ -1490,6 +1515,16 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         if name in (query or "").lower():
             g = {**g, "min_tip_z_m": float(z)}
     plan = plan_grasp(o, look_yaw, g)
+    if not plan.ok and "wider than the jaws" in (plan.reason or ""):  # across the other axis (the narrow side)
+        import copy as _cp
+
+        o90 = _cp.copy(o)
+        o90.yaw = float(getattr(o, "yaw", 0.0) or 0.0) + math.pi / 2
+        o90.size = (o.size[1], o.size[0], o.size[2])
+        p90 = plan_grasp(o90, look_yaw + math.pi / 2, g)
+        if p90.ok:
+            print(f"  too wide that way ({plan.reason}): closing across the other side instead")
+            plan, o = p90, o90
     print(plan.describe())
     out = {"ok": False, "picked": False, "plan": plan, "closed_mm": None, "after_lift_mm": None,
            "stopped_at": None, "reason": ""}
