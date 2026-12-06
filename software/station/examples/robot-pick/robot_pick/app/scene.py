@@ -845,6 +845,8 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
             continue  # the gripper's own jaws, seen from the look pose (they hang into the view)
         if o.top_z > 0.03 and o.cameras != "LR" and 0 < o.n_points < 500:
             continue  # a tall, thin, one-camera phantom (parts of the arm in view): real tall things are 1000s of points
+        if o.top_z > 0.04 and min(o.size[0], o.size[1]) < 0.015:
+            continue  # tall but under 1.5 cm thick: the gripper's own jaw plates at the edge of the view (9.4 x 0.6 x 8.4 cm)
         if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
                 cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.01):
             continue  # the target itself, seen again (the close look can move its estimate by up to 4 cm)
