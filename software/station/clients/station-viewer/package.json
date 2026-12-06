@@ -11,6 +11,7 @@
   "type": "module",
   "scripts": {
     "dev": "npm run build:libav && vite",
+    "mock": "npm run build:libav && vite --mode mock",
     "build": "npm run build:hashes && npm run build:libav && npm run build:proto && tsc -b && vite build",
     "build:hashes": "node scripts/generate-asset-hashes.mjs",
     "build:libav": "node scripts/copy-libav.mjs",
