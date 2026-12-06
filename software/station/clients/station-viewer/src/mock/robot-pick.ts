@@ -5,6 +5,10 @@
 // The object memory starts with the objects of robot-pick's tests/test_tools.py `tools` fixture
 // (ball, cube, cup), and reach/jaw limits come from its config.yaml, so the tools answer as there:
 // the ball can be picked, the cube is too far, the cup is wider than the jaws.
+//
+// The chat (POST /chat) is answered by a scripted stand-in for Claude, not the model: it understands
+// "pick the red ball", "find/where is ...", "what do you see", "put it down" and "go home", and runs the
+// same tools the real agent would, one step at a time, so the page's live steps and STOP can be tried.
 
 export interface MockResponse {
   status: number;
@@ -13,6 +17,24 @@ export interface MockResponse {
 }
 
 type Json = Record<string, unknown>;
+
+/** One line of the chat, as robot_pick/app/api.py Chat reports it. */
+export interface MockChatEvent {
+  kind: 'user' | 'claude' | 'tool' | 'reply' | 'error';
+  text?: string;
+  name?: string;
+  input?: Json;
+  running?: boolean;
+  ok?: boolean;
+  result?: Json;
+  at: number;
+}
+
+// Moves the real arm makes; refused after STOP until the next request (SafeArm.stopped).
+const MOVING_TOOLS = new Set(['refresh_view', 'scan_workspace', 'execute', 'put_down', 'go_home']);
+const STOPPED: Json = { ok: false, status: 'stopped', problems: ['the operator pressed Stop'] };
+const MOCK_CLAUDE_HELP = '(mock Claude) I can pick things up, find them, tell you what is on the table, put down '
+  + 'what I hold, or go home. Try "pick the red ball".';
 type Status = 'present' | 'remembered' | 'gone';
 
 interface MockObject {
@@ -138,9 +160,20 @@ export class MockRobotPick {
     error: null as string | null,
   };
   private autolookTimer: ReturnType<typeof setTimeout> | null = null;
+  private chatEvents: MockChatEvent[] = [];
+  private chatRunning = false;
+  private chatCancelled = false;
+  private stopped = false;
+  private readonly delayScale: number;
 
-  constructor() {
+  /** delayScale: 0 makes every simulated call instant (tests). */
+  constructor({ delayScale = 1 }: { delayScale?: number } = {}) {
+    this.delayScale = delayScale;
     this.look(); // the real server shows the last pictures of an earlier run; start with one look
+  }
+
+  private async delay(name: string): Promise<void> {
+    await sleep((TOOL_DELAY_MS[name] ?? 150) * this.delayScale);
   }
 
   stop(): void {
@@ -164,7 +197,12 @@ export class MockRobotPick {
             n_looks: this.nLooks,
             awaiting_go: null,
             autolook: this.autolook,
+            auto: false,
+            chat_running: this.chatRunning,
+            stopped: this.stopped,
           });
+        case '/chat':
+          return json(200, { ok: true, running: this.chatRunning, events: [...this.chatEvents] });
         case '/':
           return { status: 200, contentType: 'text/plain; charset=utf-8', body: 'Mock robot-pick API (npm run mock).\n' };
         case '/tools':
@@ -194,6 +232,22 @@ export class MockRobotPick {
     const a = args as Json;
 
     if (path === '/autolook') return this.setAutolook(a);
+    if (path === '/stop') {
+      this.stopped = true;
+      this.chatCancelled = true;
+      return json(200, { ok: true, held: { held: true, simulated: true } });
+    }
+    if (path === '/chat/reset') {
+      if (this.chatRunning) return json(200, { ok: false, error: 'Claude is still working on the last message: Stop it first' });
+      this.chatEvents = [];
+      return json(200, { ok: true });
+    }
+    if (path === '/chat') {
+      const message = typeof a.message === 'string' ? a.message.trim() : '';
+      if (!message) return json(400, { ok: false, error: 'send {"message": "pick the red strawberry"}' });
+      if (this.chatRunning) return json(409, { ok: false, error: 'Claude is still working on the last message' });
+      return json(200, await this.chat(message));
+    }
     if (path === '/rerun') {
       return json(200, { ok: true, viewer: 'opened', observation_logged: this.nLooks > 0, arm_twin: true, note: 'mock: no Rerun viewer was started' });
     }
@@ -206,8 +260,9 @@ export class MockRobotPick {
 
     const name = path.slice('/tools/'.length);
     this.running = name;
+    this.stopped = false; // a new operator request ends a Stop
     try {
-      await sleep(TOOL_DELAY_MS[name] ?? 150);
+      await this.delay(name);
       return json(TOOL_NAMES.has(name) ? 200 : 404, this.call(name, a));
     } finally {
       this.running = null;
@@ -215,6 +270,7 @@ export class MockRobotPick {
   }
 
   private call(name: string, args: Json): Json {
+    if (this.stopped && MOVING_TOOLS.has(name)) return { ...STOPPED };
     const spec = TOOL_SPECS.find((t) => t.name === name);
     if (!spec) return { ok: false, error: `unknown tool '${name}'; tools: ${JSON.stringify([...TOOL_NAMES].sort())}` };
     const props = Object.keys(spec.input_schema.properties);
@@ -234,6 +290,87 @@ export class MockRobotPick {
       case 'go_home': return { ok: true, simulated: true };
       default: return { ok: false, error: `unknown tool '${name}'` };
     }
+  }
+
+  // -- chat (scripted stand-in for Claude) ----------------------------------------------------------
+
+  private addEvent(ev: Omit<MockChatEvent, 'at'>): void {
+    const e: MockChatEvent = { ...ev, at: Date.now() / 1000 };
+    const last = this.chatEvents[this.chatEvents.length - 1];
+    if (e.kind === 'tool' && !e.running && last?.running) this.chatEvents[this.chatEvents.length - 1] = e;
+    else this.chatEvents.push(e);
+  }
+
+  /** Runs one tool as a chat step: shown as running, then replaced by its result. null = stopped. */
+  private async step(name: string, input: Json): Promise<Json | null> {
+    if (this.chatCancelled) return null;
+    this.addEvent({ kind: 'tool', name, input, running: true });
+    await this.delay(name);
+    const result = this.call(name, input);
+    this.addEvent({ kind: 'tool', name, input, running: false, ok: Boolean(result.ok), result });
+    return this.chatCancelled ? null : result;
+  }
+
+  private async chat(message: string): Promise<Json> {
+    this.chatRunning = true;
+    this.chatCancelled = false;
+    this.stopped = false;
+    this.running = 'chat';
+    this.addEvent({ kind: 'user', text: message });
+    try {
+      const reply = (await this.script(message)) ?? 'Stopped: the arm is held where it is.';
+      this.addEvent({ kind: 'reply', text: reply });
+      return { ok: true, reply, running: false, events: [...this.chatEvents] };
+    } finally {
+      this.chatRunning = false;
+      this.running = null;
+    }
+  }
+
+  /** What the mock "Claude" does with a message; null when STOP ended it. */
+  private async script(message: string): Promise<string | null> {
+    const m = message.toLowerCase().replace(/[^a-z0-9 ]/g, ' ');
+    const words = m.split(/\s+/).filter(Boolean);
+    const has = (...ws: string[]) => ws.some((w) => words.includes(w));
+    const object = words
+      .filter((w) => !['pick', 'up', 'grab', 'take', 'get', 'find', 'where', 'is', 'the', 'a', 'an', 'please', 'me', 'can', 'you'].includes(w))
+      .join(' ');
+
+    if (has('home')) {
+      const r = await this.step('go_home', {});
+      return r && (r.ok ? 'The arm is home.' : `Could not go home: ${String(r.status ?? r.error)}.`);
+    }
+    if (has('put', 'drop', 'release')) {
+      const r = await this.step('put_down', {});
+      return r && (r.ok ? `Put the ${String(r.put_down)} back down.` : `${String(r.error ?? r.status)}.`);
+    }
+    if (has('see', 'describe', 'table', 'what')) {
+      const r = await this.step('describe_scene', {});
+      return r && String(r.text);
+    }
+    if (has('pick', 'grab', 'take', 'get', 'find', 'where') && object) {
+      this.addEvent({ kind: 'claude', text: `Looking for the ${object}.` });
+      let r = await this.step('find_objects', { query: object });
+      if (!r) return null;
+      let found = (r.objects as Json[]).filter((o) => o.status === 'present');
+      if (!found.length) {
+        r = await this.step('refresh_view', { look_for: [object] });
+        if (!r) return null;
+        r = await this.step('find_objects', { query: object });
+        if (!r) return null;
+        found = (r.objects as Json[]).filter((o) => o.status === 'present');
+      }
+      if (!found.length) return `I can't see a ${object} on the table.`;
+      const o = found[0];
+      if (has('find', 'where') && !has('pick', 'grab', 'take', 'get')) return `The ${object} is #${String(o.id)}, ${String(o.position_hint)}.`;
+      const plan = await this.step('plan_grasp', { object_id: o.id });
+      if (!plan) return null;
+      if (!plan.feasible) return `I can't pick the ${object}: ${String(plan.reason || plan.error)}.`;
+      const ex = await this.step('execute', { plan_id: plan.plan_id });
+      if (!ex) return null;
+      return ex.ok && ex.picked ? `Picked up the ${object}.` : `The pick failed: ${String(ex.error ?? ex.reason ?? ex.status)}.`;
+    }
+    return MOCK_CLAUDE_HELP;
   }
 
   // -- tools -------------------------------------------------------------------------------------
