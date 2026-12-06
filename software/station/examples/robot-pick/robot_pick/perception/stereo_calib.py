@@ -1,9 +1,15 @@
-"""Stereo calibration of the two gripper cameras with a checkerboard, and rectification.
+"""Stereo calibration of the two gripper cameras with the ChArUco board, and rectification.
 
-    robot_pick calib-board              write calib/board.png (print at 100 %, measure a square)
-    robot_pick calib-capture            live view http://localhost:8070, saves still, two-view board pairs
-    robot_pick calib-solve --square-mm 25
-                                        intrinsics + stereo pose + rectification -> calib/stereo.npz
+The same board as the hand-eye calibration (config.yaml hand_eye_board: 9 x 6 squares of 28 mm,
+DICT_5X5_100), so one printed board does every camera calibration. Its markers identify each
+corner, so a view needs only part of the board: close to the gripper, where the two cameras share
+only a small field of view, a patch seen by both is enough. Corners are matched between the two
+views by their ids.
+
+    robot_pick calib-board              write calib/charuco_board.png (only if you need a new print)
+    robot_pick calib-capture            live view http://localhost:8070, saves still pairs that both see
+    robot_pick calib-solve              intrinsics + stereo pose + rectification -> calib/stereo.npz
+                                        (--square-mm <measured> if the print is not exactly 28 mm)
 
 Conventions (OpenCV): a camera frame has X right, Y down, Z forward (out of the lens). R, T map points
 from the left camera's frame to the right camera's: X_r = R X_l + T, so a proper pair has T[0] < 0.
@@ -19,26 +25,25 @@ import cv2
 import numpy as np
 
 from robot_pick import ROOT
+from robot_pick.perception.hand_eye import BoardSpec, Detection, board_points, detect
 
 CALIB_DIR = ROOT / "calib"
 PAIRS_DIR = CALIB_DIR / "pairs"
 STEREO_FILE = CALIB_DIR / "stereo.npz"
-PATTERN = (9, 6)  # inner corners (columns, rows) = 10 x 7 squares
-SB_FLAGS = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
+MIN_PAIR_CORNERS = 12  # corners both cameras see, per pair (and not all on one line)
 
 
 # -- board ---------------------------------------------------------------------------------------
 
-def write_board(path: Path = CALIB_DIR / "board.png", square_mm: float = 25.0, dpi: int = 300) -> Path:
-    """A 10 x 7 checkerboard with a white margin, sized for A4 landscape at the given dpi."""
-    px = int(round(square_mm / 25.4 * dpi))
-    cols, rows = PATTERN[0] + 1, PATTERN[1] + 1
-    margin = px
-    img = np.full((rows * px + 2 * margin, cols * px + 2 * margin), 255, np.uint8)
-    for r in range(rows):
-        for c in range(cols):
-            if (r + c) % 2 == 0:
-                img[margin + r * px: margin + (r + 1) * px, margin + c * px: margin + (c + 1) * px] = 0
+def write_board(spec: BoardSpec, path: Path = CALIB_DIR / "charuco_board.png", dpi: int = 300,
+                margin_mm: float = 10.0) -> Path:
+    """The ChArUco board as an image to print at 100 % (new OpenCV layout) with a white margin: 9 x 6
+    squares of 28 mm + 1 cm margins = 27.2 x 18.8 cm, A4 landscape."""
+    px = spec.square_mm / 25.4 * dpi
+    m = int(round(margin_mm / 25.4 * dpi))
+    cols, rows = spec.squares
+    img = spec.board(legacy=False).generateImage((int(round(cols * px)) + 2 * m, int(round(rows * px)) + 2 * m),
+                                                 marginSize=m, borderBits=1)
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), img)
     return path
@@ -46,69 +51,98 @@ def write_board(path: Path = CALIB_DIR / "board.png", square_mm: float = 25.0, d
 
 # -- detection -----------------------------------------------------------------------------------
 
-def find_corners(img_bgr: np.ndarray, scale: float = 1.0) -> np.ndarray | None:
-    """Checkerboard corners (N, 2) in full-resolution pixels, or None. scale < 1 detects on a
-    smaller copy (fast, for the live view)."""
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    small = gray if scale == 1.0 else cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    ok, corners = cv2.findChessboardCornersSB(small, PATTERN, SB_FLAGS)
-    if not ok:
+def _read_as(img_bgr: np.ndarray, spec: BoardSpec, squares: tuple[int, int], legacy: bool) -> Detection | None:
+    """The board read with one given orientation and layout (to match the other camera's reading)."""
+    return detect(img_bgr, BoardSpec(tuple(squares), spec.square_mm, spec.marker_mm, spec.dictionary, legacy))
+
+
+def _spans(ids: np.ndarray, squares: tuple[int, int]) -> bool:
+    cols = squares[0] - 1
+    return len(set(ids % cols)) >= 2 and len(set(ids // cols)) >= 2
+
+
+def detect_pair(L: np.ndarray, R: np.ndarray, spec: BoardSpec, scale: float = 1.0):
+    """(left detection, right detection, common corner ids) with both views read the same way, or
+    None when they share fewer than MIN_PAIR_CORNERS corners. scale < 1 detects on smaller copies
+    (fast, for the live view); corners are returned in full-resolution pixels."""
+    if scale != 1.0:
+        L = cv2.resize(L, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        R = cv2.resize(R, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    dl = detect(L, spec)
+    if dl is None:
         return None
-    return corners.reshape(-1, 2) / scale
+    dr = _read_as(R, spec, dl.squares, dl.legacy)
+    if dr is None:
+        return None
+    if scale != 1.0:
+        dl = Detection(dl.ids, dl.corners / scale, dl.squares, dl.legacy)
+        dr = Detection(dr.ids, dr.corners / scale, dr.squares, dr.legacy)
+    common = np.intersect1d(dl.ids, dr.ids)
+    if len(common) < MIN_PAIR_CORNERS or not _spans(common, dl.squares):
+        return None
+    return dl, dr, common
+
+
+def _pick(d: Detection, ids: np.ndarray) -> np.ndarray:
+    idx = {int(i): k for k, i in enumerate(d.ids)}
+    return d.corners[[idx[int(i)] for i in ids]]
 
 
 # -- capture -------------------------------------------------------------------------------------
 
-def capture(cam, port: int = 8070, target: int = 25, still_px: float = 2.0, min_move: float = 0.06) -> int:
-    """Live two-view page; auto-saves a pair when both views see the board, it has been still for
-    ~0.5 s and it differs from every saved pose (centre moved > min_move of the width, or tilted)."""
+def capture(cam, spec: BoardSpec, port: int = 8070, target: int = 25, still_px: float = 2.0,
+            min_move: float = 0.06) -> int:
+    """Live two-view page; auto-saves a pair when both views see enough of the same part of the
+    board, it has been still for ~0.5 s and it differs from every saved pose (centre moved >
+    min_move of the width, size changed, or turned)."""
     from robot_pick.app.web import LatestImageServer
 
     PAIRS_DIR.mkdir(parents=True, exist_ok=True)
     saved = sorted(PAIRS_DIR.glob("*_L.png"))
-    poses: list[np.ndarray] = []  # (cx, cy, size, tilt) of saved boards, left view, normalised
-    server = LatestImageServer(port, title="stereo calibration")
+    poses: list[np.ndarray] = []  # (cx, cy, size, angle) of saved views, left image, normalised
+    server = LatestImageServer(port, title="stereo calibration (ChArUco)")
     print(f"live view: http://localhost:{port}   saving to {PAIRS_DIR}   ({len(saved)} pairs already)  Ctrl+C stops")
     prev, still_since = None, None
     n = len(saved)
     try:
         while n < target:
             L, R, _ = cam.read()
-            cl, cr = find_corners(L, 0.5), find_corners(R, 0.5)
-            msg, colour = "show the whole board to both cameras", (0, 0, 255)
-            if cl is not None and cr is not None:
-                moved = np.inf if prev is None else float(np.abs(cl - prev).max())
+            pair = detect_pair(L, R, spec, 0.5)
+            msg, colour = f"show the same part of the board to both cameras (>= {MIN_PAIR_CORNERS} corners)", (0, 0, 255)
+            if pair is not None:
+                dl, _, common = pair
+                cl = _pick(dl, common)
+                moved = np.inf if prev is None or prev.shape != cl.shape else float(np.abs(cl - prev).max())
                 prev = cl
                 still_since = (still_since or time.time()) if moved < still_px * 2 else None
                 w = L.shape[1]
-                d = cl[-1] - cl[0]
-                pose = np.array([cl[:, 0].mean() / w, cl[:, 1].mean() / w, np.linalg.norm(d) / w,
-                                 np.arctan2(d[1], d[0])])
+                (cx, cy), (bw, bh), ang = cv2.minAreaRect(cl.astype(np.float32))
+                pose = np.array([cx / w, cy / w, np.sqrt(bw * bh) / w, np.radians(ang)])
                 new = all(np.linalg.norm(pose[:3] - p[:3]) > min_move or abs(pose[3] - p[3]) > 0.25 for p in poses)
                 if not new:
                     msg, colour = "move/tilt the board to a new spot", (0, 165, 255)
                 elif still_since is None or time.time() - still_since < 0.5:
-                    msg, colour = "hold still...", (0, 255, 255)
+                    msg, colour = f"hold still... ({len(common)} corners in both)", (0, 255, 255)
                 else:
-                    fl, fr = find_corners(L), find_corners(R)  # full-res for accuracy
-                    if fl is not None and fr is not None:
+                    if detect_pair(L, R, spec) is not None:  # full resolution, as solve() will read it
                         cv2.imwrite(str(PAIRS_DIR / f"{n:02d}_L.png"), L)
                         cv2.imwrite(str(PAIRS_DIR / f"{n:02d}_R.png"), R)
                         poses.append(pose)
                         n += 1
-                        print(f"saved pair {n}/{target}")
+                        print(f"saved pair {n}/{target} ({len(common)} common corners)")
                         msg, colour = f"saved {n}/{target}", (0, 255, 0)
                     still_since = None
             else:
                 prev, still_since = None, None
             views = []
-            for img, c in ((L, cl), (R, cr)):
+            for img, d in ((L, pair[0] if pair else None), (R, pair[1] if pair else None)):
                 v = img.copy()
-                if c is not None:
-                    cv2.drawChessboardCorners(v, PATTERN, c.reshape(-1, 1, 2).astype(np.float32), True)
+                if d is not None:
+                    cv2.aruco.drawDetectedCornersCharuco(v, d.corners.reshape(-1, 1, 2).astype(np.float32),
+                                                         d.ids.reshape(-1, 1), (0, 255, 0))
                 views.append(cv2.resize(v, (960, 540)))
             view = np.hstack(views)
-            cv2.putText(view, f"{msg}   [{n}/{target}]  left | right", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, colour, 2)
+            cv2.putText(view, f"{msg}   [{n}/{target}]  left | right", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, colour, 2)
             server.update(view)
     except KeyboardInterrupt:
         pass
@@ -117,24 +151,28 @@ def capture(cam, port: int = 8070, target: int = 25, still_px: float = 2.0, min_
 
 # -- solve ---------------------------------------------------------------------------------------
 
-def solve(square_mm: float, rational: bool = False, pairs_dir: Path = PAIRS_DIR, out: Path = STEREO_FILE) -> dict:
-    """Calibrate from the pairs in pairs_dir, save out (.npz), return the numbers."""
+def solve(spec: BoardSpec, square_mm: float | None = None, rational: bool = False, pairs_dir: Path = PAIRS_DIR,
+          out: Path = STEREO_FILE) -> dict:
+    """Calibrate from the pairs in pairs_dir, save out (.npz), return the numbers. square_mm overrides
+    the board's (measure the print)."""
+    square_mm = square_mm or spec.square_mm
     files = sorted(pairs_dir.glob("*_L.png"))
-    if len(files) < 8:
-        raise SystemExit(f"only {len(files)} pairs in {pairs_dir}: capture at least 8 (15-25 is better)")
-    obj = np.zeros((PATTERN[0] * PATTERN[1], 3), np.float32)
-    obj[:, :2] = np.mgrid[0:PATTERN[0], 0:PATTERN[1]].T.reshape(-1, 2) * square_mm / 1000.0  # metres
     objs, pl, pr, size = [], [], [], None
     for f in files:
         L, R = cv2.imread(str(f)), cv2.imread(str(f).replace("_L.png", "_R.png"))
-        cl, cr = find_corners(L), find_corners(R)
-        if cl is None or cr is None:
-            print(f"skip {f.name}: board not found at full resolution")
+        pair = detect_pair(L, R, spec)
+        if pair is None:
+            print(f"skip {f.name}: fewer than {MIN_PAIR_CORNERS} board corners seen by both cameras")
             continue
+        dl, dr, common = pair
         size = L.shape[1], L.shape[0]
-        objs.append(obj)
-        pl.append(cl.astype(np.float32).reshape(-1, 1, 2))
-        pr.append(cr.astype(np.float32).reshape(-1, 1, 2))
+        objs.append(board_points(dl.squares, square_mm, common, dl.legacy, spec.dictionary).astype(np.float32))
+        pl.append(_pick(dl, common).astype(np.float32).reshape(-1, 1, 2))
+        pr.append(_pick(dr, common).astype(np.float32).reshape(-1, 1, 2))
+    if len(objs) < 8:
+        raise SystemExit(f"only {len(objs)} usable pairs in {pairs_dir} (of {len(files)}): capture at least 8 "
+                         "(15-25 is better) with `calib-capture --fresh`; pairs of the old plain checkerboard "
+                         "are not read any more")
     flags = cv2.CALIB_RATIONAL_MODEL if rational else 0
     rms_l, K1, D1, _, _ = cv2.calibrateCamera(objs, pl, size, None, None, flags=flags)
     rms_r, K2, D2, _, _ = cv2.calibrateCamera(objs, pr, size, None, None, flags=flags)
@@ -155,7 +193,9 @@ def solve(square_mm: float, rational: bool = False, pairs_dir: Path = PAIRS_DIR,
     dy = np.concatenate(dy)
     angle = float(np.degrees(np.linalg.norm(cv2.Rodrigues(R)[0])))
     result = {
-        "pairs_used": len(objs), "image_size": list(size), "rational_model": rational,
+        "board": f"ChArUco {spec.squares[0]}x{spec.squares[1]}, {square_mm:g} mm squares, {spec.dictionary}",
+        "pairs_used": len(objs), "pairs_found": len(files), "corners_used": int(sum(len(o) for o in objs)),
+        "image_size": list(size), "rational_model": rational,
         "rms_px": {"left": round(rms_l, 3), "right": round(rms_r, 3), "stereo": round(rms_s, 3)},
         "baseline_mm": round(float(np.linalg.norm(T)) * 1000, 2),
         "angle_between_cameras_deg": round(angle, 2),

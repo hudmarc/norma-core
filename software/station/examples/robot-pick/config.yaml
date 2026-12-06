@@ -49,7 +49,8 @@ cameras:                              # two separate USB webcams (not a rectifie
   stereo_calib: calib/stereo.npz      # from calib-capture + calib-solve
   hand_eye: calib/hand_eye.npz        # tool -> rectified left camera, from hand-eye-capture + hand-eye-solve
 
-hand_eye_board:                       # the team's printed ChArUco board, flat on the table
+hand_eye_board:                       # the team's printed ChArUco board: used by every camera calibration
+                                      # (stereo calib-capture/solve, depth-check, hand-eye)
   squares: [9, 6]                     # columns x rows of squares (the other way round is tried too)
   square_mm: 28                       # measure it; hand-eye-solve --square-mm overrides
   marker_mm: 21                       # marker side; detection tolerates a wrong value (only the squares count)
