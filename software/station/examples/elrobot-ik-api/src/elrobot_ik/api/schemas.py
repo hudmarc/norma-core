@@ -107,6 +107,10 @@ class JointOut(BaseModel):
     motor: int = Field(description="servo id 1..8")
     angle_rad: float | None = Field(description="joint angle, URDF convention; null until the arm is calibrated")
     steps: int = Field(description="raw servo position")
+    torque_enabled: bool = Field(default=True, description="this motor holds torque")
+    voltage_v: float = Field(default=0.0, description="supply voltage the motor measures (follower arms: ~12 V)")
+    error: str | None = Field(default=None, description="why the station flags this motor, e.g. 'status register: "
+                              "overload' (the servo cut its output); null when healthy")
 
 
 class ArmOut(BaseModel):

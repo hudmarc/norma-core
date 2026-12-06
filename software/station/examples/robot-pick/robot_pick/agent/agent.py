@@ -45,7 +45,7 @@ def tools_for_api() -> list[dict]:
 
 
 class Agent:
-    def __init__(self, tools, *, model: str | None = None, client=None, out=print):
+    def __init__(self, tools, *, model: str | None = None, client=None, out=print, on_event=None):
         import anthropic
 
         self.tools = tools
@@ -53,6 +53,8 @@ class Agent:
         self.client = client or anthropic.Anthropic()
         self.messages: list = []
         self.out = out
+        self.on_event = on_event or (lambda ev: None)  # {"kind": "claude"|"tool", ...}: the chat page shows these
+        self.cancelled = False  # set by Stop: no further tool runs for this message
 
     def _create(self):
         return self.client.beta.messages.create(
@@ -75,6 +77,7 @@ class Agent:
             for b in response.content:
                 if b.type == "text" and b.text.strip() and response.stop_reason == "tool_use":
                     self.out(f"  claude: {b.text.strip()}")
+                    self.on_event({"kind": "claude", "text": b.text.strip()})
             if response.stop_reason == "refusal":
                 return "(Claude declined this request.)"
             if response.stop_reason == "max_tokens":
@@ -85,13 +88,21 @@ class Agent:
             for b in response.content:
                 if b.type != "tool_use":
                     continue
-                self.out(f"  -> {b.name}({json.dumps(b.input)})")
-                result = self.tools.call(b.name, dict(b.input))
-                self.out(f"  <- {json.dumps(result, default=str)[:400]}")
+                if self.cancelled:  # every tool_use still needs its result, or the next message is rejected
+                    result = {"ok": False, "error": "stopped by the operator"}
+                else:
+                    self.out(f"  -> {b.name}({json.dumps(b.input)})")
+                    self.on_event({"kind": "tool", "name": b.name, "input": dict(b.input), "running": True})
+                    result = self.tools.call(b.name, dict(b.input))
+                    self.out(f"  <- {json.dumps(result, default=str)[:400]}")
+                    self.on_event({"kind": "tool", "name": b.name, "input": dict(b.input), "running": False,
+                                   "ok": bool(result.get("ok")), "result": result})
                 results.append({"type": "tool_result", "tool_use_id": b.id,
                                 "content": json.dumps(result, default=str),
                                 "is_error": bool(not result.get("ok") and "error" in result)})
             self.messages.append({"role": "user", "content": results})
+            if self.cancelled:
+                return "Stopped: the arm is held where it is."
         return f"(stopped after {MAX_STEPS} tool rounds)"
 
 

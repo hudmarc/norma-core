@@ -26,6 +26,16 @@ class Settings:
     settle_window_s: float = 0.4  # positions unchanged this long = the servos have stopped
     settle_jitter_steps: int = 2
     max_nudges: int = 2  # re-command by the residual this many times when servos stop short
+    # Short by more than this = blocked (the jaws on the table, an object in the way), not load sag
+    # (measured 25-29 steps): never pushed further, and its goal is pulled back to where it stopped.
+    # Pushing a blocked servo on keeps it at full torque until its overload protection cuts the
+    # output, and the joint (or the whole arm, if the supply sags) goes limp.
+    max_nudge_steps: int = 60
+    # The gripper closes on things by design. Its torque is capped while it moves (0..1000), and once
+    # the jaws stop on an object its goal is set this many steps past where they stopped, so it keeps
+    # a bounded squeeze instead of driving at the closed end stop until its overload protection trips.
+    gripper_torque_limit: int = 500
+    gripper_squeeze_steps: int = 60
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:

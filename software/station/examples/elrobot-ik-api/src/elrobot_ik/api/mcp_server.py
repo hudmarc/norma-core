@@ -39,8 +39,8 @@ Gripper: parallel jaws, 0 = closed (0 mm) .. 1 = open (50 mm); the fingers are a
 to the palm, so set z to grip at most 45 mm below the object's top. A vertical gripper reaches about 0.20 out at
 z 0.05-0.08.
 Closing (open: 0) and getting status 'reached' means the jaws closed fully: nothing was gripped. 'stalled' means
-they met an object and the servo is straining against it (overload): immediately call set_gripper again with the
-opening about 0.05 wider than where it stopped, so it holds the object without overloading.
+they met an object: the service then keeps a small, bounded squeeze on it (and caps the gripper's torque), so
+nothing more is needed to hold it.
 motion.status: 'reached' = at the goal; 'stalled' = servos stopped short (on an arm move: blocked, stop and check
 a camera image); 'timeout' = still moving after 8 s (check list_arms before anything else); 'unknown' = the
 service stopped watching the move before it ended: station data or the arm's bus was lost, or a newer command for
@@ -106,8 +106,7 @@ def build_mcp(get_service: Callable[[], ArmService]) -> MCPServer:
 
     @tool(description=(
         "Open or close the jaws without moving the arm. open: 0 = closed, 1 = fully open. motion.status 'stalled' on closing means "
-        "the jaws met an object and the servo is straining against it: re-send with 'open' about 0.05 wider than the current gripper "
-        "value from list_arms, so it holds the object without overloading the gripper servo. 'reached' after open: 0 means the jaws "
+        "the jaws met an object; the service keeps a small, bounded squeeze on it, so nothing more is needed to hold it. 'reached' after open: 0 means the jaws "
         "closed fully: nothing was gripped. Parallel jaws, 0 = 0 mm, 1 = 50 mm."))
     async def set_gripper(arm_id: str, open: float, speed: int | None = None, accel: int | None = None) -> dict[str, Any]:
         return await get_service().set_gripper(arm_id, open, speed=speed, accel=accel)

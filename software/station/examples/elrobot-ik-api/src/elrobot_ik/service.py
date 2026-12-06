@@ -32,7 +32,13 @@ from elrobot_ik.station.cameras import (
     parse_camera_queues,
 )
 from elrobot_ik.station.client import StationError
-from elrobot_ik.station.commands import drive_commands, goal_command, mirroring_stop_command, torque_command
+from elrobot_ik.station.commands import (
+    drive_commands,
+    goal_command,
+    mirroring_stop_command,
+    torque_command,
+    torque_limit_command,
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +47,7 @@ PATH_CHECK_STEP_RAD = math.radians(5)  # one collision check per 5 deg of the la
 ARC_MISMATCH_WARN_DEG = 10.0
 LIMIT_EPS_RAD = 1e-4
 CAMERA_LIST_TTL_S = 3.0
+GRIPPER_MOTOR = 8
 
 
 class ServiceError(Exception):
@@ -56,8 +63,9 @@ class ServiceError(Exception):
 class MotionResult:
     status: str  # reached | stalled | timeout | unknown | not_executed
     # reached: every commanded motor within tolerance of its goal.
-    # stalled: the servos stopped moving outside tolerance even after re-commanding
-    #          by the residual (blocked, gripping something, or steady-state error under load).
+    # stalled: the servos stopped moving outside tolerance. Small residuals (load sag) are
+    #          re-commanded first; a motor far short (blocked, or jaws on an object) is not pushed
+    #          on: its goal is pulled back to where it stopped (the gripper keeps a bounded squeeze).
     # timeout: still moving when the per-attempt deadline passed.
     # unknown: the goal was written but the service stopped watching before arrival could be
     #          confirmed: the station disconnected, stopped publishing state, lost the arm's bus,
@@ -171,7 +179,9 @@ class ArmService:
             "pose": pose_dict(self.model.fk(angles)) if calibrated else None,
             "gripper": self._gripper_fraction(angles[7]) if calibrated else None,
             "joints": [
-                {"motor": motor_id, "angle_rad": angles[i] if calibrated else None, "steps": bus.motor(motor_id).steps}
+                {"motor": motor_id, "angle_rad": angles[i] if calibrated else None, "steps": bus.motor(motor_id).steps,
+                 "torque_enabled": bus.motor(motor_id).torque_enabled, "voltage_v": round(bus.motor(motor_id).voltage_v, 1),
+                 "error": bus.motor(motor_id).error_detail or None}
                 for i, motor_id in enumerate(ELROBOT_MOTOR_IDS)
             ],
         }
@@ -478,6 +488,8 @@ class ArmService:
         # would override ours while we move; then torque, speed and accel in one write.
         await self._send([mirroring_stop_command(bus.serial)])
         *setup, goal = drive_commands(bus.serial, goals, speed, accel)
+        if GRIPPER_MOTOR in goals:
+            setup.append(torque_limit_command(bus.serial, [GRIPPER_MOTOR], self.settings.gripper_torque_limit))
         await self._send(setup)
 
         commanded = dict(goals)
@@ -487,10 +499,33 @@ class ArmService:
             status, final = await self._wait_settled(bus.serial, goals, final, ticket)
             if status != "settled":
                 return MotionResult(status, int((time.monotonic() - t0) * 1000))
+            residual = {i: goals[i] - final[k] for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in commanded and final[k] >= 0}
+            off = {i: step_distance(goals[i], final[ELROBOT_MOTOR_IDS.index(i)]) for i in residual}
+            blocked = {i: r for i, r in residual.items() if off[i] > self.settings.arrival_tolerance_steps
+                       and (i == GRIPPER_MOTOR or off[i] > self.settings.max_nudge_steps)}
+            if blocked:
+                await self._relieve(bus, blocked, final)
+                return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
             # P-only servos stop short under load; push each goal by its residual and retry.
-            commanded = {i: clamp_to_arc(commanded[i] + (goals[i] - final[k]), bus.motor(i).range_min, bus.motor(i).range_max)
-                         for k, i in enumerate(ELROBOT_MOTOR_IDS) if i in commanded and final[k] >= 0}
+            commanded = {i: clamp_to_arc(commanded[i] + residual.get(i, 0), bus.motor(i).range_min, bus.motor(i).range_max)
+                         for i in commanded}
         return MotionResult("stalled", int((time.monotonic() - t0) * 1000))
+
+    async def _relieve(self, bus: BusSnapshot, blocked: dict[int, int], present: list[int]) -> None:
+        """Motors that stopped against something: stop pushing. An arm joint's goal becomes where it
+        stopped; the gripper's goal a bounded squeeze past where the jaws stopped (keeps the grip)."""
+        goals = {}
+        for k, i in enumerate(ELROBOT_MOTOR_IDS):
+            if i not in blocked or present[k] < 0:
+                continue
+            push = 0
+            if i == GRIPPER_MOTOR:
+                sq = self.settings.gripper_squeeze_steps
+                push = int(clamp(blocked[i], -sq, sq))
+            goals[i] = clamp_to_arc(present[k] + push, bus.motor(i).range_min, bus.motor(i).range_max)
+        if goals:
+            log.info("blocked motors relieved %s (residual steps %s)", goals, blocked)
+            await self._send([goal_command(bus.serial, goals)])
 
     async def _wait_settled(self, serial: str, goals: dict[int, int], last: list[int], ticket: int) -> tuple[str, list[int]]:
         """Poll until reached, settled (stopped short), timeout (still moving) or unknown.

@@ -31,7 +31,8 @@ def test_health_and_arms(model, solver):
     assert arm["calibrated"] is True and arm["torque_enabled"] is True
     assert set(arm["pose"]) == {"position", "rpy", "rotation_deg"}
     assert arm["pose"]["position"]["x"] == pytest.approx(0.3180, abs=0.003)
-    assert set(arm["joints"][0]) == {"motor", "angle_rad", "steps"} and len(arm["joints"]) == 8
+    assert set(arm["joints"][0]) == {"motor", "angle_rad", "steps", "torque_enabled", "voltage_v", "error"} and len(arm["joints"]) == 8
+    assert arm["joints"][0]["error"] is None and arm["joints"][0]["torque_enabled"] is True
 
 
 def test_uncalibrated_arm_is_listed_with_nulls(model, solver):
@@ -104,7 +105,8 @@ def test_move_to_execute_stops_mirroring_then_drives(model, solver):
     assert r.status_code == 200, r.text
     assert r.json()["executed"] is True and r.json()["motion"]["status"] == "stalled"  # fake arm never moves
     assert station.driver_types[0] == 1
-    assert [c.sync_write.address for c in station.st3215_commands] == [0x28, 0x2E, 0x29, 0x2A, 0x2A, 0x2A]
+    # setup, the goal, then (blocked: far from its goal) the goal pulled back to where it stopped
+    assert [c.sync_write.address for c in station.st3215_commands] == [0x28, 0x2E, 0x29, 0x2A, 0x2A]
 
 
 def test_move_to_with_rpy_and_with_quaternion(model, solver):

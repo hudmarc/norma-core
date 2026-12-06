@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Box, Eye, Hand, House, Play, Radar, RefreshCw, Search, Terminal, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Box, Eye, Hand, House, MessageSquare, OctagonX, Play, Radar, RefreshCw, Search, Send, Terminal, Trash2 } from 'lucide-react';
 
 // Talks to the robot-pick tools API (software/station/examples/robot-pick: `uv run robot-pick serve`).
 // The tool forms are built from GET /tools, so every tool the API offers can be called from here.
@@ -40,6 +40,19 @@ interface Status {
   awaiting_go: { move: string | null; prompt: string; since: number } | null;
   n_looks: number;
   autolook: AutoLookState;
+  auto?: boolean;
+  chat_running?: boolean;
+  stopped?: boolean;
+}
+interface ChatEvent {
+  kind: 'user' | 'claude' | 'tool' | 'reply' | 'error';
+  text?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+  running?: boolean;
+  ok?: boolean;
+  result?: ToolResult;
+  at: number;
 }
 interface AutoLookState {
   enabled: boolean;
@@ -56,6 +69,33 @@ interface LogEntry {
   result: ToolResult;
   ms: number;
   at: string;
+}
+
+// One step of a chat: what Claude said, or a tool it ran (open it for the full result).
+function ChatLine({ ev }: { ev: ChatEvent }) {
+  if (ev.kind === 'user')
+    return <div className="ml-auto max-w-[80%] rounded-lg bg-accent-info-bg px-3 py-2 text-text-primary">{ev.text}</div>;
+  if (ev.kind === 'reply')
+    return <div className="max-w-[80%] rounded-lg bg-surface-secondary px-3 py-2 text-text-primary">{ev.text}</div>;
+  if (ev.kind === 'error')
+    return <div className="max-w-[90%] rounded-lg bg-accent-critical-bg px-3 py-2 text-accent-danger">{ev.text}</div>;
+  if (ev.kind === 'claude') return <div className="px-1 text-xs italic text-text-secondary">{ev.text}</div>;
+  const state = ev.running ? 'running…' : ev.ok ? 'ok' : 'failed';
+  const colour = ev.running ? 'text-accent-warning' : ev.ok ? 'text-accent-success' : 'text-accent-danger';
+  const why = !ev.running && !ev.ok ? (ev.result?.error ?? ev.result?.reason ?? ev.result?.status) : null;
+  return (
+    <details className="px-1 text-xs">
+      <summary className="cursor-pointer text-text-secondary">
+        <span className={colour}>{state}</span> {ev.name}({JSON.stringify(ev.input ?? {})})
+        {why != null && <span className="text-accent-danger"> {String(why)}</span>}
+      </summary>
+      {ev.result && (
+        <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap text-[11px] text-text-muted">
+          {JSON.stringify(ev.result, null, 1)}
+        </pre>
+      )}
+    </details>
+  );
 }
 
 const STATUS_STYLE: Record<RobotObject['status'], string> = {
@@ -115,6 +155,10 @@ function RobotPickPage() {
   const [lastPlan, setLastPlan] = useState<{ plan_id: string; object: string } | null>(null);
   const [autoInterval, setAutoInterval] = useState(''); // seconds between looks; blank = as fast as it can
   const [autoError, setAutoError] = useState<string | null>(null);
+  const [chat, setChat] = useState<ChatEvent[]>([]);
+  const [chatDraft, setChatDraft] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const chatEnd = useRef<HTMLDivElement>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -135,13 +179,73 @@ function RobotPickPage() {
     }
   }, [apiUrl]);
 
+  const loadChat = useCallback(async () => {
+    try {
+      const c = (await fetch(`${apiUrl}/chat`).then((r) => r.json())) as { events?: ChatEvent[] };
+      setChat(c.events ?? []);
+    } catch {
+      /* the connection banner already says the API is away */
+    }
+  }, [apiUrl]);
+
+  const chatRunning = chatSending || Boolean(status?.chat_running);
+  // While Claude works, show each step as it happens.
+  useEffect(() => {
+    void loadChat();
+    if (!chatRunning) return;
+    const t = window.setInterval(() => void loadChat(), 700);
+    return () => window.clearInterval(t);
+  }, [loadChat, chatRunning]);
+
+  useEffect(() => {
+    chatEnd.current?.scrollIntoView({ block: 'nearest' });
+  }, [chat.length]);
+
+  const sendChat = useCallback(async () => {
+    const message = chatDraft.trim();
+    if (!message) return;
+    setChatDraft('');
+    setChatSending(true);
+    setChat((c) => [...c, { kind: 'user', text: message, at: Date.now() / 1000 }]);
+    try {
+      await fetch(`${apiUrl}/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message }),
+      });
+    } catch (e) {
+      setChat((c) => [...c, { kind: 'error', text: `request failed: ${String(e)}`, at: Date.now() / 1000 }]);
+    }
+    setChatSending(false);
+    await loadChat();
+    setFrameTick((n) => n + 1);
+    void refresh();
+  }, [apiUrl, chatDraft, loadChat, refresh]);
+
+  const stopArm = useCallback(async () => {
+    try {
+      const r = (await fetch(`${apiUrl}/stop`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then((x) =>
+        x.json(),
+      )) as ToolResult;
+      if (!r.ok) window.alert(`Stop: ${r.error ?? 'failed'}. Use the terminal: Ctrl+C, or uv run robot-pick arm-hold`);
+    } catch (e) {
+      window.alert(`Stop could not reach robot-pick (${String(e)}). Use the terminal: Ctrl+C, or uv run robot-pick arm-hold`);
+    }
+    void refresh();
+  }, [apiUrl, refresh]);
+
+  const newChat = useCallback(async () => {
+    await fetch(`${apiUrl}/chat/reset`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => null);
+    void loadChat();
+  }, [apiUrl, loadChat]);
+
   const nLooks = status?.n_looks;
   useEffect(() => {
     if (nLooks !== undefined) setFrameTick(nLooks);
   }, [nLooks]);
 
   // Poll every second while a call or auto-look runs: a move waiting for 'go', or a new look, shows at once.
-  const pollMs = pending || status?.autolook.enabled ? 1000 : 5000;
+  const pollMs = pending || chatSending || status?.autolook.enabled ? 1000 : 5000;
   useEffect(() => {
     void refresh();
     const t = window.setInterval(() => void refresh(), pollMs);
@@ -272,6 +376,14 @@ function RobotPickPage() {
             >
               {status.real ? 'REAL ARM' : 'SIMULATED MOTION'}
             </span>
+            {status.real && status.auto && (
+              <span
+                className="rounded bg-accent-critical px-2 py-0.5 text-xs font-semibold text-surface-base"
+                title="started with --auto: moves run without asking for 'go'"
+              >
+                AUTO: MOVES WITHOUT ASKING
+              </span>
+            )}
             <span className="text-text-secondary">detector {status.backend}</span>
             <span className="text-text-secondary">holding {status.holding ?? 'nothing'}</span>
           </>
@@ -283,6 +395,15 @@ function RobotPickPage() {
           </span>
         )}
         <div className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!status}
+            onClick={() => void stopArm()}
+            title="hold the arm where it is (torque stays on), stop Claude, refuse every move until the next request"
+            className="flex items-center gap-1.5 rounded bg-accent-critical px-3 py-1.5 text-xs font-bold text-surface-base hover:opacity-90 disabled:opacity-40"
+          >
+            <OctagonX size={14} /> STOP
+          </button>
           <input
             value={apiDraft}
             onChange={(e) => setApiDraft(e.target.value)}
@@ -341,6 +462,62 @@ function RobotPickPage() {
           <code className="text-text-primary">go</code> in that terminal, and this page shows which move is waiting.
         </div>
       )}
+
+      {/* chat: tell Claude what to do; it runs the tools itself */}
+      <section className="flex flex-col gap-2 rounded-lg border border-border-default bg-surface-primary p-3">
+        <div className="flex items-center gap-2 text-text-secondary">
+          <MessageSquare size={14} className="text-accent-data" />
+          <span>Chat with Claude</span>
+          <span className="text-[11px] text-text-muted">
+            {status?.real
+              ? status.auto
+                ? 'it moves the real arm without asking; STOP holds it'
+                : "it moves the real arm; each move waits for 'go' in the terminal"
+              : 'moves run in the digital twin'}
+          </span>
+          {status?.stopped && <span className="text-xs font-semibold text-accent-danger">stopped: the next message or tool clears it</span>}
+          <button
+            type="button"
+            disabled={chatRunning || chat.length === 0}
+            onClick={() => void newChat()}
+            className="ml-auto rounded border border-border-default px-2 py-0.5 text-xs hover:bg-surface-tertiary disabled:opacity-40"
+          >
+            New chat
+          </button>
+        </div>
+        <div className="flex max-h-80 min-h-[4rem] flex-col gap-1.5 overflow-y-auto rounded bg-surface-base p-2">
+          {chat.length === 0 && (
+            <div className="text-xs text-text-muted">Try: “pick the red strawberry”, “what do you see?”, “go home”.</div>
+          )}
+          {chat.map((ev, i) => (
+            <ChatLine key={`${ev.at}-${i}`} ev={ev} />
+          ))}
+          {chatRunning && <div className="px-1 text-xs text-accent-warning">Claude is working…</div>}
+          <div ref={chatEnd} />
+        </div>
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendChat();
+          }}
+        >
+          <input
+            value={chatDraft}
+            onChange={(e) => setChatDraft(e.target.value)}
+            placeholder="pick the red strawberry"
+            aria-label="message to Claude"
+            className="min-w-0 flex-1 rounded border border-border-default bg-surface-secondary px-3 py-2 text-text-primary"
+          />
+          <button
+            type="submit"
+            disabled={!status || chatRunning || (busy && !chatRunning) || chatDraft.trim() === ''}
+            className="flex items-center gap-1.5 rounded bg-accent-success px-4 py-2 text-xs font-semibold text-surface-base disabled:opacity-40"
+          >
+            <Send size={14} /> Send
+          </button>
+        </form>
+      </section>
 
       {/* main actions */}
       <div className="flex flex-wrap gap-2 rounded-lg border border-border-default bg-surface-primary px-4 py-3">

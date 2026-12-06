@@ -9,6 +9,11 @@
   POST /autolook      {"enabled": true, "interval_s": 1.0 | null, "look_for": [...]}: look again and again
                       from where the arm is (never moves it); interval null = as fast as it can.
                       {"enabled": false} stops. Tool calls always go first.
+  POST /chat          {"message": "pick the red strawberry"}: Claude runs the tools until it is done;
+                      returns {"reply", "events"}. One message at a time.
+  GET  /chat          the conversation so far, with each tool step (the page polls it while Claude works)
+  POST /chat/reset    start a new conversation
+  POST /stop          hold the arm where it is, stop the chat, refuse every move until the next request
   GET  /objects       the object memory (same as find_objects with query "")
   GET  /frame.jpg     the last annotated camera frame (both cameras, labels)
   GET  /depth.jpg     the last depth map in colour (near red, far blue, no depth black)
@@ -17,12 +22,13 @@
 Only 127.0.0.1. Browsers may call it only from a page served by this machine (localhost / 127.0.0.1 /
 [::1], any port: the station viewer's Robot Pick page); any other web page gets 403, so a site open in
 the browser cannot drive the arm. curl and scripts send no Origin and are allowed. One tool runs at a
-time (there is one arm). Real moves still ask for 'go' in the terminal
-running the server: the request waits until the operator answers.
+time (there is one arm). Real moves ask for 'go' in the terminal running the server (the request
+waits until the operator answers), unless it was started with --auto: then they run without asking.
 """
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -147,9 +153,134 @@ class AutoLook:
             self._wake.clear()
 
 
-def make_server(tools, port: int) -> ThreadingHTTPServer:
+class Chat:
+    """The chat box: one conversation with Claude (agent/agent.py) over the same tools. The agent starts
+    on the first message (it needs Claude credentials); events are what the page shows."""
+
+    def __init__(self, tools, make_agent=None):
+        self.tools = tools
+        self.make_agent = make_agent
+        self.agent = None
+        self.events: list[dict] = []
+        self.running = False
+        self._m = threading.Lock()
+
+    def _add(self, ev: dict) -> None:
+        ev = {**ev, "at": time.time()}
+        if ev.get("kind") == "tool" and not ev.get("running") and self.events and self.events[-1].get("running"):
+            self.events[-1] = ev  # the finished step replaces its 'running' line
+        else:
+            self.events.append(ev)
+
+    def state(self) -> dict:
+        return {"running": self.running, "events": list(self.events)}
+
+    def reset(self) -> dict:
+        if self.running:
+            return {"ok": False, "error": "Claude is still working on the last message: Stop it first"}
+        self.agent, self.events = None, []
+        return {"ok": True}
+
+    def cancel(self) -> None:
+        if self.agent is not None:
+            self.agent.cancelled = True
+
+    def send(self, message: str) -> dict:
+        with self._m:
+            if self.running:
+                return {"ok": False, "error": "Claude is still working on the last message"}
+            self.running = True
+        try:
+            self._add({"kind": "user", "text": message})
+            if self.agent is None:
+                try:
+                    if self.make_agent is not None:
+                        self.agent = self.make_agent(self.tools, on_event=self._add)
+                    else:
+                        from robot_pick.agent.agent import Agent
+
+                        self.agent = Agent(self.tools, on_event=self._add)
+                except Exception as e:
+                    err = (f"Claude is not available ({type(e).__name__}: {e}). Set ANTHROPIC_API_KEY (or run "
+                           "`ant auth login`) in the terminal, then restart `robot-pick serve`.")
+                    self._add({"kind": "error", "text": err})
+                    return {"ok": False, "error": err, **self.state()}
+            self.agent.cancelled = False
+            try:
+                reply = self.agent.send(message)
+            except Exception as e:  # API errors (auth, rate limit, network): say so in the chat, keep serving
+                status = getattr(e, "status_code", None)
+                err = f"Claude API error{f' {status}' if status else ''}: {getattr(e, 'message', None) or e}"
+                if self.agent.messages and self.agent.messages[-1]["role"] == "user" \
+                        and self.agent.messages[-1]["content"] == message:
+                    self.agent.messages.pop()  # never sent: keep the conversation valid for the next message
+                self._add({"kind": "error", "text": err})
+                return {"ok": False, "error": err, **self.state()}
+            self._add({"kind": "reply", "text": reply})
+            return {"ok": True, "reply": reply, **self.state()}
+        finally:
+            self.running = False
+
+
+class Terminal:
+    """The 'go' prompts of moves requested over HTTP, answered on the main thread, which is the only
+    thread Ctrl+C reaches. So Ctrl+C at a prompt cancels that one move (the server keeps running),
+    during a move it sends HOLD (servos keep torque where they are), and only when idle it quits."""
+
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue()
+
+    def ask(self, prompt: str) -> str:
+        """Called on a request thread: waits for the operator's answer typed on the main thread."""
+        box = {"done": threading.Event(), "answer": ""}
+        self.q.put((prompt, box))
+        box["done"].wait()
+        return box["answer"]
+
+    def run(self, tools, *, inp=input, out=print, idle=None) -> None:
+        """Answer prompts until Ctrl+C (or end of input) arrives while nothing is waiting or moving.
+        idle: called every 0.2 s with nothing to answer (tests raise KeyboardInterrupt there)."""
+        pending = None
+        while True:
+            try:
+                if pending is None:
+                    try:
+                        pending = self.q.get(timeout=0.2)
+                    except queue.Empty:
+                        if idle is not None:
+                            idle()
+                        continue
+                prompt, box = pending
+                box["answer"] = inp(prompt)
+                box["done"].set()
+                pending = None
+            except (KeyboardInterrupt, EOFError) as e:
+                safe = tools._safe
+                if pending is not None:
+                    pending[1]["answer"] = ""
+                    pending[1]["done"].set()
+                    pending = None
+                    out("\n  cancelled: the arm stays where it is (Ctrl+C again, when nothing waits, quits)")
+                    if isinstance(e, EOFError):
+                        return
+                elif safe is not None and safe.moving:
+                    try:
+                        out(f"\n  HOLD sent: {safe.arm.hold()} (torque stays on)")
+                    except Exception as err:
+                        out(f"\n  HOLD FAILED: {err}: use `uv run robot-pick arm-hold` now")
+                else:
+                    return
+
+
+def make_server(tools, port: int, make_agent=None) -> ThreadingHTTPServer:
+    """make_agent(tools, on_event=...) -> an Agent (tests pass a fake; default: Claude)."""
     gate = Gate()
     autolook = AutoLook(tools, gate)
+    chat = Chat(tools, make_agent)
+
+    def clear_stop() -> None:  # a new operator request ends a Stop
+        if tools._safe is not None:
+            tools._safe.stopped = False
 
     class Handler(BaseHTTPRequestHandler):
         def _cors_ok(self) -> bool:
@@ -198,7 +329,11 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
                                  "holding": tools.held["label"] if tools.held else None,
                                  "busy": gate.tool is not None, "running": gate.tool,
                                  "frame": tools.last_frame, "n_looks": tools.n_looks,
-                                 "awaiting_go": tools.awaiting_go, "autolook": autolook.state()})
+                                 "awaiting_go": tools.awaiting_go, "autolook": autolook.state(),
+                                 "auto": bool(tools.auto), "chat_running": chat.running,
+                                 "stopped": bool(tools._safe is not None and tools._safe.stopped)})
+            elif path == "/chat":
+                self._json(200, {"ok": True, **chat.state()})
             elif path == "/":
                 self._send(200, HELP.encode(), "text/plain; charset=utf-8")
             elif path == "/tools":
@@ -234,6 +369,36 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
                       + (f", every {st['interval_s']} s" if st["interval_s"] else ", as fast as it can" if st["enabled"] else ""))
                 self._json(200, {"ok": True, **st})
                 return
+            if path == "/stop":  # never waits for the gate: it must reach the arm while a tool runs
+                print("\n[api] STOP")
+                chat.cancel()
+                result = tools.safe.stop()
+                print(f"[api] STOP -> {result}")
+                self._json(200, result)
+                return
+            if path == "/chat/reset":
+                self._json(200, chat.reset())
+                return
+            if path == "/chat":
+                try:
+                    n = int(self.headers.get("content-length") or 0)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                    message = str(body.get("message", "")).strip() if isinstance(body, dict) else ""
+                except ValueError:
+                    message = ""
+                if not message:
+                    self._json(400, {"ok": False, "error": 'send {"message": "pick the red strawberry"}'})
+                    return
+                if chat.running:
+                    self._json(409, {"ok": False, "error": "Claude is still working on the last message"})
+                    return
+                print(f"\n[api] chat: {message}")
+                with gate.request("chat"):
+                    clear_stop()
+                    result = chat.send(message)
+                print(f"[api] chat -> {result.get('reply') or result.get('error')}")
+                self._json(200, result)
+                return
             if path in ("/rerun", "/reset"):
                 print(f"\n[api] {path}")
                 with gate.request(path):
@@ -258,6 +423,7 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
                 return
             print(f"\n[api] {name} {json.dumps(args)}")
             with gate.request(name):
+                clear_stop()
                 result = tools.call(name, args)
             print(f"[api] {name} -> {json.dumps(result, default=str)[:300]}")
             # 404 for an unknown tool; otherwise 200 with ok true/false (a failed pick is an answer, not an error)
@@ -268,6 +434,7 @@ def make_server(tools, port: int) -> ThreadingHTTPServer:
 
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.autolook = autolook  # for tests and shutdown
+    httpd.chat = chat
     return httpd
 
 
@@ -275,18 +442,29 @@ def cmd_serve(cfg: dict, args) -> int:
     from robot_pick.agent.tools import RobotTools
 
     tools = RobotTools(cfg, real=args.real, backend=args.backend)
+    tools.auto = bool(getattr(args, "auto", False)) and args.real
+    terminal = Terminal()
+    tools.confirm_fn = terminal.ask
     httpd = make_server(tools, args.port)
-    mode = "REAL arm: every move asks for 'go' here" if args.real else "SIMULATED motion (twin); cameras are real"
+    if tools.auto:
+        mode = "REAL arm, AUTO: moves run WITHOUT asking (the page's Stop button or Ctrl+C here holds the arm)"
+    elif args.real:
+        mode = "REAL arm: every move asks for 'go' here"
+    else:
+        mode = "SIMULATED motion (twin); cameras are real"
     print(f"robot tools API on http://127.0.0.1:{args.port}  ({mode})\n"
           f"  curl http://127.0.0.1:{args.port}/tools\n"
           f"  curl -X POST http://127.0.0.1:{args.port}/tools/find_objects -d '{{\"query\": \"red ball\"}}'\n"
-          "Ctrl+C stops.")
+          "Ctrl+C at a 'go' prompt cancels that move; during a move it holds the arm; when idle it quits\n"
+          "(the servos keep their torque either way).")
+    server = threading.Thread(target=httpd.serve_forever, daemon=True, name="http")
+    server.start()
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        terminal.run(tools)
     finally:
+        print("\nstopping: the arm keeps its torque and stays where it is")
         httpd.autolook.set(False)
+        httpd.shutdown()
         httpd.server_close()
         tools.close()
     return 0

@@ -9,7 +9,7 @@ current yaw (least wrist turn). Roundish footprints keep the current yaw.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass
@@ -52,14 +52,41 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
     table = max(obj.table_z, 0.0)
     depth = min(g["depth_m"], 0.5 * max(top - table, 0.0))
     z_grasp = max(g["min_tip_z_m"], top - depth)
-    open_frac = min(1.0, (across + g["open_margin_m"]) / max_open)
+    # Open at least min_open_frac: a too-narrow opening lands the jaw tips on the object and drives it
+    # into the table (a close look once measured a 3.5 cm strawberry as 2 mm wide).
+    open_frac = min(1.0, max(g.get("min_open_frac", 0.0), (across + g["open_margin_m"]) / max_open))
     ok, reason = True, ""
     if across + 0.004 > max_open:
         ok, reason = False, f"{across * 100:.1f} cm across is wider than the jaws open ({max_open * 100:.0f} cm)"
     elif top - table < 0.006:
         ok, reason = False, f"only {(top - table) * 100:.1f} cm tall: nothing to grip"
-    return GraspPlan(float(obj.centroid[0]), float(obj.centroid[1]), yaw, top + g["hover_m"], z_grasp,
+    z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0))
+    return GraspPlan(float(obj.centroid[0]), float(obj.centroid[1]), yaw, z_hover, z_grasp,
                      open_frac, across, ok, reason)
+
+
+def combine_looks(first, close, *, min_points_frac: float = 0.3, min_size_frac: float = 0.5):
+    """The object to grasp from the first look (view pose) and the close look (straight above it).
+
+    The close look is only trusted for WHERE the object is (xy, footprint turn). Straight above at
+    ~5 cm the stereo depth can be badly wrong: it once put a 3.5 x 2.5 cm strawberry's top at -0.9 cm
+    (below the table) from 391 pixels, sized 2 x 1 mm, and the grasp hovered and opened for that.
+    So: a close look with far fewer 3D points than the first, or a footprint under half the first's,
+    is ignored; otherwise its xy is kept, but the top, height and footprint are never smaller than the
+    first look's (too high costs a shallower grasp; too low drives the jaws into the object).
+    Returns (object, note)."""
+    if close is None:
+        return first, "not seen again from above: first estimate kept"
+    l1, w1 = max(first.size[0], 1e-6), max(first.size[1], 1e-6)
+    size_frac = min(close.size[0] / l1, close.size[1] / w1)
+    if close.n_points < min_points_frac * first.n_points or size_frac < min_size_frac:
+        return first, (f"close look unreliable ({close.n_points} vs {first.n_points} points, footprint "
+                       f"{size_frac * 100:.0f} % of the first): first estimate kept")
+    top = max(first.top_z, close.top_z)
+    table = first.table_z
+    size = (max(first.size[0], close.size[0]), max(first.size[1], close.size[1]), top - table)
+    return replace(close, top_z=top, size=size, table_z=table), "close look: position updated"
+
 
 
 def holding(gripper_frac: float, cfg: dict) -> tuple[bool, float]:

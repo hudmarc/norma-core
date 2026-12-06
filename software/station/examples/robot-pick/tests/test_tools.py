@@ -308,3 +308,154 @@ def test_autolook_endpoint(tools):
         httpd.autolook.set(False)
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_serve_ctrl_c_cancels_a_prompt_holds_a_move_and_quits_only_when_idle():
+    """Ctrl+C at a 'go' prompt killed the whole backend mid-pick. Now: Ctrl+C at a prompt cancels that
+    move and keeps serving; during a move it sends HOLD; only with nothing waiting or moving it quits."""
+    import threading
+    from types import SimpleNamespace
+
+    from robot_pick.app.api import Terminal
+
+    term = Terminal()
+    holds = []
+    safe = SimpleNamespace(moving=False, arm=SimpleNamespace(hold=lambda: holds.append(1) or {"held": True}))
+    tools = SimpleNamespace(_safe=safe)
+    answers, done = [], threading.Event()
+    keys = iter([KeyboardInterrupt, "go"])
+
+    def inp(prompt=""):
+        k = next(keys)
+        if k is KeyboardInterrupt:
+            raise KeyboardInterrupt
+        return k
+
+    def requester():
+        answers.append(term.ask("first? "))   # Ctrl+C -> cancelled
+        answers.append(term.ask("second? "))  # go
+        safe.moving = True                     # a move runs: Ctrl+C now must HOLD, not quit
+        while not holds:
+            threading.Event().wait(0.05)
+        safe.moving = False
+        done.set()
+
+    def idle():
+        if safe.moving and not holds or done.is_set():
+            raise KeyboardInterrupt
+
+    t = threading.Thread(target=requester, daemon=True)
+    t.start()
+    term.run(tools, inp=inp, out=lambda *_: None, idle=idle)
+    t.join(2)
+    assert answers == ["", "go"] and holds == [1] and done.is_set()
+
+
+def _serve(tools, make_agent):
+    from robot_pick.app.api import make_server
+
+    httpd = make_server(tools, 0, make_agent=make_agent)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def _post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+    return json.load(urllib.request.urlopen(req))
+
+
+def test_chat_runs_claude_with_the_tools_and_shows_each_step(tools):
+    from robot_pick.agent.agent import Agent
+
+    fake = FakeClient()
+    httpd, base = _serve(tools, lambda t, on_event: Agent(t, client=fake, out=lambda *_: None, on_event=on_event))
+    try:
+        r = _post(f"{base}/chat", {"message": "where is the red ball?"})
+        assert r["ok"] and r["reply"] == "The red ball is #1, within reach."
+        kinds = [(e["kind"], e.get("name")) for e in r["events"]]
+        assert kinds == [("user", None), ("claude", None), ("tool", "find_objects"), ("reply", None)]
+        step = r["events"][2]
+        assert step["running"] is False and step["ok"] and step["input"] == {"query": "red ball"}
+        assert json.load(urllib.request.urlopen(f"{base}/chat"))["events"] == r["events"]
+        assert _post(f"{base}/chat/reset", {}) == {"ok": True}
+        assert json.load(urllib.request.urlopen(f"{base}/chat"))["events"] == []
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post(f"{base}/chat", {"message": "  "})
+        assert e.value.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_chat_without_claude_credentials_says_how_to_fix_it(tools):
+    def no_creds(t, on_event):
+        raise RuntimeError("no API key")
+
+    httpd, base = _serve(tools, no_creds)
+    try:
+        r = _post(f"{base}/chat", {"message": "pick the red ball"})
+        assert not r["ok"] and "ANTHROPIC_API_KEY" in r["error"]
+        assert r["events"][-1]["kind"] == "error"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_stop_cancels_the_chat_and_holds_the_arm(tools):
+    """Stop during a tool: the arm is held, the move refused, Claude gets no further tool run, and the
+    conversation stays valid for the next message."""
+    from robot_pick.agent.agent import Agent
+    from robot_pick.app.api import make_server
+
+    class TwoCalls(FakeClient):
+        def _create(self, **kw):
+            self.requests.append(kw["messages"])
+            if len(self.requests) == 1:
+                return NS(stop_reason="tool_use", content=[
+                    NS(type="tool_use", id="a", name="go_home", input={}),
+                    NS(type="tool_use", id="b", name="find_objects", input={"query": ""})])
+            return NS(stop_reason="end_turn", content=[NS(type="text", text="ok")])
+
+    held, ran = [], []
+
+    class Safe:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+            held.append(True)
+            return {"ok": True, "held": {}}
+
+    tools._safe = Safe()
+    entered, release = threading.Event(), threading.Event()
+
+    def go_home():  # a move in progress until Stop arrives
+        entered.set()
+        release.wait(5)
+        ran.append("go_home")
+        return {"ok": False, "status": "stopped"}
+
+    tools.go_home = go_home
+    fake = TwoCalls()
+    httpd = make_server(tools, 0, make_agent=lambda t, on_event: Agent(t, client=fake, out=lambda *_: None,
+                                                                         on_event=on_event))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        box = {}
+        t = threading.Thread(target=lambda: box.update(r=_post(f"{base}/chat", {"message": "go home"})))
+        t.start()
+        assert entered.wait(5)
+        assert json.load(urllib.request.urlopen(f"{base}/status"))["chat_running"] is True
+        assert _post(f"{base}/stop", {})["ok"] and held == [True]
+        release.set()
+        t.join(5)
+        assert box["r"]["reply"] == "Stopped: the arm is held where it is."
+        last = fake.requests[0][-1]["content"]  # find_objects never ran, but got a result
+        assert [c["tool_use_id"] for c in last] == ["a", "b"] and "stopped by the operator" in last[1]["content"]
+        assert ran == ["go_home"]
+        assert _post(f"{base}/chat", {"message": "again"})["ok"]  # next message: valid conversation, stop cleared
+        assert tools._safe.stopped is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

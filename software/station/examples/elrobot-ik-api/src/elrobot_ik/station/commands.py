@@ -33,6 +33,13 @@ def accel_command(bus_serial: str, motor_ids: Sequence[int], accel: int) -> st32
     return sync_write(bus_serial, R.ADDR_ACCEL, [(m, bytes([accel])) for m in motor_ids])
 
 
+def torque_limit_command(bus_serial: str, motor_ids: Sequence[int], limit: int) -> st3215_pb2.Command:
+    """Cap the output torque (0..1000 = 0..100 %). RAM: a power cycle restores the EEPROM maximum."""
+    if not 0 <= limit <= 1000:
+        raise ValueError(f"torque limit out of range: {limit}")
+    return sync_write(bus_serial, R.ADDR_TORQUE_LIMIT, [(m, limit.to_bytes(2, "little")) for m in motor_ids])
+
+
 def goal_command(bus_serial: str, steps_by_id: dict[int, int]) -> st3215_pb2.Command:
     writes: list[tuple[int, bytes]] = []
     for motor_id, steps in steps_by_id.items():

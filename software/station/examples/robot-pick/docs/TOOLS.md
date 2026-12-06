@@ -9,7 +9,7 @@ takes coordinates: the code works out all positions and grasps.
 | `find_objects` | `query` (`""` = all) | Up to 5 matches from memory, each with id, label, colour, status (present / remembered / gone), age, confidence, position in words and cm, and whether the arm can reach it. |
 | `refresh_view` | `look_for` (list of extra words) | Moves to the view pose (real arm only) and runs detection on both cameras. Returns what it saw, what is new, what is missing, and the frame path. |
 | `plan_grasp` | `object_id` | No motion. Returns a `plan_id` if feasible; otherwise why not: out of reach, wider than the jaws, flat or gone. |
-| `execute` | `plan_id` | Moves above the object, looks again close up, grasps across the narrow side, lifts and checks the grip. Returns `picked` true/false and the reason. |
+| `execute` | `plan_id` | Moves above the object, looks again close up, grasps across the narrow side, lifts and checks the grip. Returns `picked` true/false and the reason. The close look only corrects the position: its height and size are never used below the first look's, and it is ignored entirely when it has far fewer 3D points or a much smaller footprint (stereo depth is unreliable that close). The jaws open at least 40 mm, and the hover stays at least 4.5 cm above the table. |
 | `put_down` | none | Puts the held object back where it was picked, opens the jaws and lifts. |
 | `scan_workspace` | `look_for` | Visits viewpoints around the base (`config scan.angles_deg`, default ±40° in 20° steps), looks from each, then returns to the view pose. With simulated motion it looks once (the cameras did not move). A cancelled move stops the scan. |
 | `go_home` | none | Moves to the `home` pose (through the `ready` transit pose if the direct move is blocked). |
@@ -17,6 +17,15 @@ takes coordinates: the code works out all positions and grasps.
 **Safety.** Motion is simulated (in the digital twin) unless the command has `--real`. With `--real`,
 every move still asks for `go` in the terminal running the tools, and an HTTP request waits until
 someone answers there. The cameras are always real.
+
+In the `serve` terminal, Ctrl+C at a `go` prompt cancels that one move and the server keeps running.
+During a move, Ctrl+C sends HOLD: the servos stay on where they are. Only when nothing is waiting or
+moving does Ctrl+C stop the server, and the arm keeps its torque.
+
+Before and after every real move, the servos are checked: an error flag (overload, overheat,
+overcurrent, voltage), supply voltage under 10 V, or a motor that lost torque after the arm was
+driven. Any of these stops the pick with `status: motor_fault` and the reason, and nothing more moves.
+`uv run robot-pick arm-status` lists each motor's torque, voltage and error.
 
 ## Python
 
@@ -35,8 +44,9 @@ t.close()
 
 ## HTTP API
 
-Start the server with `uv run robot-pick serve [--real] [--backend yolo_world] [--port 8030]`. It
-listens on 127.0.0.1 only and runs one tool at a time.
+Start the server with `uv run robot-pick serve [--real [--auto]] [--backend yolo_world] [--port 8030]`. It
+listens on 127.0.0.1 only and runs one tool at a time. With `--real`, every real move waits for `go` in
+the terminal; `--real --auto` runs them without asking (use the page's **STOP**).
 
 - `GET /` shows this help.
 - `GET /tools` lists the tools with their JSON input schemas.
@@ -51,6 +61,12 @@ listens on 127.0.0.1 only and runs one tool at a time.
 - `POST /reset` forgets every object, observation and open plan, and clears the Rerun view. The arm
   does not move. It is not an agent tool.
 - `POST /rerun` opens the Rerun 3D viewer on the computer running the server, or reuses an open one.
+- `POST /chat` with `{"message": "pick the red strawberry"}`: Claude (the agent below) runs the tools
+  until it is done and returns `{reply, events}`. `GET /chat` returns the conversation with every tool
+  step, while it runs too; `POST /chat/reset` starts a new one. Needs `ANTHROPIC_API_KEY` (or
+  `ant auth login`) in the terminal that starts `serve`.
+- `POST /stop` holds the arm where it is (torque stays on), stops the chat after the current step, and
+  refuses every move, a failing pick's recovery lift included, until the next chat message or tool call.
   It shows the table, the last and every later observation (point cloud, objects), and the arm
   twin following the real arm.
 - `GET /depth.jpg` returns the last depth map in colour (near red, far blue, no depth black).
@@ -69,6 +85,9 @@ unknown tool returns 404.
 ## Station viewer page
 
 The **Robot Pick** tab in the station viewer (`/robot-pick`) calls the same API:
+- **Chat with Claude**: type what you want ("pick the red strawberry") and Claude runs the tools itself.
+  Each step shows as it runs; open one for its full result. **STOP** in the header holds the arm and
+  stops Claude. A red **AUTO** badge means moves run without asking (`serve --real --auto`).
 - Header: whether motion is real or simulated, the detector, what the jaws hold, and when a call is
   waiting for `go` in the terminal.
 - The last labelled frame from both cameras, with a **Look again** button (`refresh_view`).

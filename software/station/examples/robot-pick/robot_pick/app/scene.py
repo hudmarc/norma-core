@@ -263,11 +263,13 @@ def hover_over(cfg: dict, safe, xyz_top: np.ndarray, clearance: float = 0.02) ->
     return safe.move_to(down(x, y, top + clearance, yaw), label=f"hover {clearance * 100:.0f} cm above it")
 
 
-def lift(cfg: dict, safe) -> dict:
+def lift(cfg: dict, safe, yaw: float | None = None) -> dict:
+    """Straight up to view height. yaw: keep the jaws turned this way (default: the config's). Pass the
+    grasp's yaw when the jaws may be down around an object: turning the wrist there sweeps it away."""
     from robot_pick.arm.driver import down
 
     T = safe.arm.state().tcp
-    return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg)), label="lift")
+    return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
 
 
 def _pick(r: dict, query: str | None):
@@ -424,6 +426,7 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     """Move straight above the estimate o1 (view height, jaws at yaw) and observe again from there: closer,
     and in nearly the pose the grasp starts from. Returns {ok, first, close, shift_m, yaw, reason}."""
     from robot_pick.arm.driver import down
+    from robot_pick.planning.grasp import combine_looks
 
     prompts = _prompts(cfg, [query])
     z_view = cfg["poses"]["view"][2]
@@ -435,12 +438,12 @@ def approach_and_refine(cfg: dict, safe, scene: "Scene", query: str, o1, *, yaw:
     r2 = scene.observe(prompts)
     print_observation(r2)
     _, o2 = _nearest(r2, query, o1.centroid[:2], cfg["grasp"]["max_refine_shift_m"])
-    if o2 is None:
-        print("  not found again from above: keeping the first estimate")
-        return {"ok": True, "first": o1, "close": o1, "shift_m": math.nan, "yaw": yaw}
-    shift = float(np.hypot(*(o2.centroid[:2] - o1.centroid[:2])))
-    print(f"close look: {o2.describe()}\n  moved the estimate {shift * 100:.1f} cm")
-    return {"ok": True, "first": o1, "close": o2, "shift_m": shift, "yaw": yaw}
+    if o2 is not None:
+        print(f"close look: {o2.describe()}")
+    o, note = combine_looks(o1, o2)
+    shift = float(np.hypot(*(o.centroid[:2] - o1.centroid[:2]))) if o is not o1 else (0.0 if o2 is not None else math.nan)
+    print(f"  {note}; moved the estimate {shift * 100:.1f} cm" if shift == shift else f"  {note}")
+    return {"ok": True, "first": o1, "close": o, "shift_m": shift, "yaw": yaw, "note": note}
 
 
 def cmd_touch_test(cfg: dict, args) -> int:
@@ -579,8 +582,8 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         r = step()
         if not r.get("ok"):
             print(f"pick stopped at '{name}': {r.get('status')} {r.get('problems', '')}")
-            if name in ("descend", "close"):
-                lift(cfg, safe)
+            if name in ("hover", "descend", "close"):
+                lift(cfg, safe, plan.yaw)
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.4)
     held, mm = holding(safe.arm.state().gripper, g)
@@ -667,6 +670,8 @@ def add_commands(sub) -> None:
     sv.add_argument("--port", type=int, default=8030)
     sv.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     sv.add_argument("--real", action="store_true", help="tools move the REAL arm (each move asks for 'go' in this terminal)")
+    sv.add_argument("--auto", action="store_true", help="with --real: moves run WITHOUT asking for 'go' (chat box: "
+                    "a message alone moves the arm; Stop on the page holds it)")
     ag = sub.add_parser("agent", help="talk to Claude, which uses the robot tools. Simulated motion unless --real")
     ag.add_argument("message", nargs="*", help="e.g. grab the red ball (none: chat)")
     ag.add_argument("--chat", action="store_true", help="keep chatting after the first message")

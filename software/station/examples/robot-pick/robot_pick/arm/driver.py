@@ -34,6 +34,7 @@ class ArmState:
     torque: bool
     calibrated: bool
     t: float
+    motors: list = None  # per motor (1..8): {"motor", "torque_enabled", "voltage_v", "error"}; real arm only
 
 
 @dataclass
@@ -45,6 +46,27 @@ class Plan:
     ok: bool
     reason: str  # "" when ok; else the API error code/detail
     raw: dict
+
+
+MIN_SUPPLY_V = 10.0  # the follower arm runs at 12 V; below this the servos brown out
+
+
+def health_problems(state: ArmState, *, expect_torque: bool) -> list[str]:
+    """What is wrong with the servos right now, in words (empty = healthy). expect_torque: the arm was
+    driven this session, so a motor without torque has switched itself off (overload, brownout)."""
+    out = []
+    for m in state.motors or []:
+        i = m.get("motor")
+        if m.get("error"):
+            out.append(f"motor {i}: {m['error']}")
+        v = m.get("voltage_v")
+        if v is not None and 0 < v < MIN_SUPPLY_V:
+            out.append(f"motor {i}: supply {v:.1f} V (needs ~12 V: power supply sagging or off)")
+        elif v is not None and v == 0:
+            out.append(f"motor {i}: no supply voltage reading")
+        if expect_torque and m.get("torque_enabled") is False:
+            out.append(f"motor {i}: torque switched OFF (the joint is limp)")
+    return out
 
 
 class ApiError(RuntimeError):
@@ -81,7 +103,8 @@ class _Http:
         p, r = a["pose"]["position"], a["pose"]["rpy"]
         return ArmState(np.array([j["angle_rad"] for j in a["joints"]]),
                         make_T(rot_rpy(r["roll"], r["pitch"], r["yaw"]), [p["x"], p["y"], p["z"]]),
-                        a["gripper"], a["torque_enabled"], a["calibrated"], time.time())
+                        a["gripper"], a["torque_enabled"], a["calibrated"], time.time(),
+                        [{k: j.get(k) for k in ("motor", "torque_enabled", "voltage_v", "error")} for j in a["joints"]])
 
     def solve(self, T: np.ndarray, gripper: float | None, q_start: np.ndarray, execute: bool = False,
               speed: int | None = None, accel: int | None = None, seed: np.ndarray | None = None) -> tuple[Plan, dict]:

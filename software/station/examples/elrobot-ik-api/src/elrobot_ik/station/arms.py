@@ -57,7 +57,9 @@ def _error_detail(m: st3215_pb2.InferenceState.MotorState) -> str:
         kind = st3215_pb2.ST3215Error.ST3215ErrorKind.Name(m.error.kind)
         return f"{kind}: {m.error.description}" if m.error.description else kind
     if R.has_error(m.state):
-        return "status register non-zero" if len(m.state) >= R.SNAPSHOT_SIZE else "truncated snapshot"
+        if len(m.state) < R.SNAPSHOT_SIZE:
+            return "truncated snapshot"
+        return "status register: " + (", ".join(R.status_flags(m.state)) or "non-zero")
     return ""
 
 

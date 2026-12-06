@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from robot_pick.arm.driver import Plan
+from robot_pick.arm.driver import Plan, health_problems
 from robot_pick.kin.urdf_model import ARM_JOINTS, RobotModel
 
 STEPS_PER_RAD = 4096 / (2 * math.pi)
@@ -67,6 +67,26 @@ class SafeArm:
         self.confirm, self.out = confirm, out
         lim = model.limits(ARM_JOINTS)
         self.lo, self.hi = lim[:, 0] + self.margin, lim[:, 1] - self.margin
+        self.driven = False  # a real move ran this session: from then on every motor must hold torque
+        self.moving = False  # a real motion is running (Ctrl+C in `serve` then sends HOLD)
+        self.stopped = False  # the operator pressed Stop: every move is refused until a new request clears it
+
+    def health(self) -> list[str]:
+        """Servo problems on the real arm (none for the twin). Checked before and after every real
+        move: a servo that tripped a protection (overload, overheat, voltage) cuts its output and the
+        arm sags or falls; driving on would make it worse."""
+        if not self.real:
+            return []
+        try:
+            return health_problems(self.arm.state(), expect_torque=self.driven)
+        except Exception as e:  # the arm API or station is away: that is a problem too
+            return [f"cannot read the arm: {e}"]
+
+    def _fault(self, problems: list[str], when: str) -> dict:
+        self.out(f"  ARM FAULT {when}:\n" + "\n".join(f"    {p}" for p in problems) +
+                 "\n  Nothing more will move. Check the 12 V supply and that no joint is pushing against something;"
+                 "\n  then `uv run robot-pick arm-status` shows each motor, and `arm-goto home --real` re-enables torque.")
+        return {"ok": False, "status": "motor_fault", "problems": problems}
 
     # -- checks ------------------------------------------------------------------------------
 
@@ -114,18 +134,43 @@ class SafeArm:
         """Plan, check, confirm (real arm), execute with the E-stop armed. Returns a result dict."""
         return self._run_plan(self.arm.plan(T, gripper), label)
 
+    def stop(self) -> dict:
+        """Stop: hold the arm where it is (torque stays on) and refuse every further move (a failing pick's
+        recovery lift included) until `stopped` is cleared by the next operator request."""
+        self.stopped = True
+        try:
+            return {"ok": True, "held": self.arm.hold()}
+        except Exception as e:
+            return {"ok": False, "error": f"HOLD FAILED: {e}"}
+
+    def _stopped(self) -> dict | None:
+        return {"ok": False, "status": "stopped", "problems": ["the operator pressed Stop"]} if self.stopped else None
+
     def _run_plan(self, plan: Plan, label: str = "") -> dict:
+        if s := self._stopped():
+            return s
         c = self.check(plan)
         self.out(("[SIM] " if not self.real else "[REAL] ") + (f"{label}: " if label else "") + c.describe())
         if not c.ok:
             return {"ok": False, "status": "blocked", "problems": c.problems}
+        if bad := self.health():
+            return self._fault(bad, "before this move")
         if self.real and not self.auto:
             ans = self.confirm("Type 'go' to move the REAL arm (anything else cancels): ").strip().lower()
             if ans != "go":
                 return {"ok": False, "status": "cancelled"}
         motion = self._run_with_estop(lambda: self.arm.execute(plan, self.speed))
         st = motion.get("status")
+        if bad := self._after_motion(motion):
+            return {**self._fault(bad, f"after this move ({st})"), "motion": motion, "check": c}
         return {"ok": st == "reached", "status": st, "motion": motion, "check": c}
+
+    def _after_motion(self, motion: dict) -> list[str]:
+        if not self.real or motion.get("status") in ("not_executed", "refused"):
+            return []
+        if not motion.get("torque_released"):
+            self.driven = True
+        return self.health()
 
     def move_to_joints(self, q7, *, label: str = "") -> dict:
         """Go to a joint configuration (arm joints 1-7, rad): its tool pose by FK, solved seeded there,
@@ -141,10 +186,16 @@ class SafeArm:
     def gripper(self, open_: float) -> dict:
         if not 0.0 <= open_ <= 1.0:
             return {"ok": False, "status": "blocked", "problems": ["gripper must be 0..1"]}
+        if s := self._stopped():
+            return s
+        if bad := self.health():
+            return self._fault(bad, "before moving the gripper")
         if self.real and not self.auto:
             if self.confirm(f"Type 'go' to set the REAL gripper to {open_:.2f}: ").strip().lower() != "go":
                 return {"ok": False, "status": "cancelled"}
         motion = self._run_with_estop(lambda: self.arm.set_gripper(open_, self.speed))
+        if bad := self._after_motion(motion):
+            return {**self._fault(bad, "after moving the gripper"), "motion": motion}
         return {"ok": motion.get("status") in ("reached", "stalled"), "status": motion.get("status"), "motion": motion}
 
     def _run_with_estop(self, fn) -> dict:
@@ -160,10 +211,12 @@ class SafeArm:
                 result["motion"] = {"status": "error", "detail": str(e)}
 
         t = threading.Thread(target=worker, daemon=True)
+        self.moving = True
         t.start()
-        self.out("  moving... SPACE = stop (hold)")
-        held = False
-        fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        # Keys are read only on the main thread; under `serve` the terminal loop there turns Ctrl+C into HOLD.
+        fd = sys.stdin.fileno() if sys.stdin.isatty() and threading.current_thread() is threading.main_thread() else None
+        self.out("  moving... " + ("SPACE = stop (hold)" if fd is not None else "Ctrl+C = stop (hold)"))
+        held = released = False
         old = termios.tcgetattr(fd) if fd is not None else None
         try:
             if fd is not None:
@@ -177,6 +230,7 @@ class SafeArm:
                         self.out("  press 't' to release torque (the arm WILL drop), anything else to keep holding")
                     elif ch == "t" and held:
                         self.out("  torque OFF: " + str(self.arm.set_torque(False)))
+                        released, self.driven = True, False  # limp on purpose: not a fault
                 else:
                     t.join(0.05)
         except KeyboardInterrupt:
@@ -186,7 +240,10 @@ class SafeArm:
             if old is not None:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
         t.join(1.0)
+        self.moving = False
         m = result.get("motion", {"status": "unknown"})
         if held:
             m = {**m, "status": "held"}
+        if released:
+            m = {**m, "torque_released": True}
         return m

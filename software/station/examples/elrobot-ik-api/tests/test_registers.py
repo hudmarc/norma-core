@@ -29,3 +29,11 @@ def test_short_snapshot_is_error():
     assert R.has_error(short) is True
     assert R.present_position(short) == 0
     assert R.voltage_v(short) == 0.0
+
+
+def test_status_flags_name_the_protection_that_tripped():
+    """An overloaded servo cuts its output: the arm API must say which protection, not just 'error'."""
+    assert R.status_flags(make_snapshot(10, status=0)) == []
+    assert R.status_flags(make_snapshot(10, status=0x20)) == ["overload"]
+    assert R.status_flags(make_snapshot(10, status=0x09)) == ["voltage out of range", "overcurrent"]
+    assert R.status_flags(make_snapshot(10)[:0x30]) == []

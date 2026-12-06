@@ -55,7 +55,7 @@ class IKSolver:
             pos_err = float(np.linalg.norm(T[:3, 3] - T_urdf[:3, 3]))
             return pos_err, rotation_angle(T[:3, :3].T @ T_urdf[:3, :3])
 
-        return self._solve(add_tasks, errors, seed_angles, accept)
+        return self._solve(add_tasks, errors, seed_angles, accept, nearest=nearest)
 
     # -- internals ---------------------------------------------------------
 

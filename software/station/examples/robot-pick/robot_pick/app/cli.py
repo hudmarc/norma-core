@@ -145,6 +145,14 @@ def _arm(cfg: dict, args) -> int:
         print(f"tool at x {p[0]:.1f}  y {p[1]:.1f}  z {p[2]:.1f} cm   rpy {r[0]:.0f} {r[1]:.0f} {r[2]:.0f} deg   "
               f"gripper {s.gripper:.2f}   torque {'on' if s.torque else 'OFF'}")
         print("joints (deg):", " ".join(f"{a:6.1f}" for a in np.degrees(s.q)))
+        for m in s.motors or []:
+            if m.get("voltage_v") is not None:
+                print(f"  motor {m['motor']}: torque {'on ' if m['torque_enabled'] else 'OFF'}  {m['voltage_v']:4.1f} V"
+                      + (f"  ERROR {m['error']}" if m.get("error") else ""))
+        from robot_pick.arm.driver import health_problems
+
+        for prob in health_problems(s, expect_torque=False):
+            print(f"  PROBLEM {prob}")
         lim = np.degrees(model.limits())
         for i, (a, (lo, hi)) in enumerate(zip(np.degrees(s.q[:7]), lim)):
             if not lo <= a <= hi:

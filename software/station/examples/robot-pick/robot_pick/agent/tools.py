@@ -138,6 +138,8 @@ class RobotTools:
         self.awaiting_go: dict | None = None  # a real move waiting for 'go' in the terminal (shown by the API)
         self.last_depth: str | None = None  # colour depth map of the last look
         self.last_anaglyph: str | None = None  # left (blue) + right (red) of the last look
+        self.confirm_fn = None  # how 'go' is asked (default: input() on this thread; `serve` asks on its main thread)
+        self.auto = False  # real moves run without asking for 'go' (`serve --real --auto`)
 
     # -- plumbing ------------------------------------------------------------------------------
 
@@ -156,7 +158,8 @@ class RobotTools:
             from robot_pick.app.scene import _safe
 
             self._safe = _safe(self.cfg, self.real)
-            terminal_confirm, terminal_out = self._safe.confirm, self._safe.out
+            self._safe.auto = self.auto
+            terminal_confirm, terminal_out = self.confirm_fn or self._safe.confirm, self._safe.out
 
             def out(msg: str) -> None:  # also remember it: the viewer shows what the 'go' is for
                 terminal_out(msg)

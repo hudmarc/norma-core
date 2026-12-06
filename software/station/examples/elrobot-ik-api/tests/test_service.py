@@ -33,7 +33,7 @@ from tests.helpers import (
     vp8_packets,
 )
 
-TORQUE, ACCEL, GOAL_SPEED, GOAL = 0x28, 0x29, 0x2E, 0x2A
+TORQUE, ACCEL, GOAL_SPEED, GOAL, TORQUE_LIMIT = 0x28, 0x29, 0x2E, 0x2A, 0x30
 DRIVE_ADDRESSES = [TORQUE, GOAL_SPEED, ACCEL, GOAL]
 
 
@@ -241,7 +241,10 @@ async def test_execute_reports_stalled_when_arm_does_not_move(model, solver):
     out = await point(svc, 0.21, 0.05, 0.05, execute=True)
     assert out.executed and out.motion.status == "stalled"
     assert out.motion.duration_ms < 1000  # settle detection, not the full timeout
-    assert len(goal_writes(client)) == 3  # initial goal + 2 nudges, each re-sent against a stalled arm
+    # Far from its goal = blocked: not pushed on (that drives a servo into overload) but held where it is.
+    first, relief = (goal_steps([w]) for w in goal_writes(client))
+    present = parse_frame(calibrated_frame())[0].steps()
+    assert relief == {i: present[i - 1] for i in first if first[i] != present[i - 1]}
 
 
 async def test_speed_and_accel_are_clamped(model, solver):
@@ -474,6 +477,27 @@ async def test_execute_nudges_goals_to_cancel_servo_sag(model, solver):
     assert second[1] == first[1]  # motors without residual are re-sent unchanged
 
 
+async def test_blocked_joint_is_not_pushed_on_but_held_where_it_stopped(model, solver):
+    """Jaws on the table: one joint stops far short. Nudging it would keep it at full torque until its
+    overload protection cuts the output and the arm drops; instead its goal becomes where it stopped."""
+    svc, client = make_service(model, solver, calibrated_frame())
+    client.arrive_at_goals(sag={2: 300, 3: 25})
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True)
+    assert out.motion.status == "stalled"
+    first, relief = (goal_steps([w]) for w in goal_writes(client))
+    assert relief == {2: first[2] - 300}  # the sagging joint 3 is left alone, joint 2 stops pushing
+
+
+async def test_gripper_closing_on_an_object_keeps_a_bounded_squeeze(model, solver):
+    svc, client = make_service(model, solver, calibrated_frame())
+    client.arrive_at_goals(sag={8: -700})  # closing (goal 1024): the jaws stop on the object at 1724
+    res = await svc.set_gripper("F1", 0.0, speed=None, accel=None)
+    assert res["motion"]["status"] == "stalled"
+    writes = goal_writes(client)
+    assert len(writes) == 2  # the close, then the squeeze: never nudged towards the end stop
+    assert goal_steps(writes[-1:]) == {8: 1724 - Settings().gripper_squeeze_steps}
+
+
 async def test_execute_timeout_when_arm_keeps_moving(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
     tick = {"n": 0}
@@ -503,9 +527,11 @@ async def test_set_gripper_moves_only_motor_8(model, solver):
     res = await svc.set_gripper("F1", 1.0, speed=None, accel=None)
     assert set(res) == {"id", "gripper", "motion"}
     assert res["gripper"] == pytest.approx(1.0) and res["motion"] == {"status": "reached", "duration_ms": res["motion"]["duration_ms"]}
-    assert addresses(client) == DRIVE_ADDRESSES
+    assert addresses(client) == [TORQUE, GOAL_SPEED, ACCEL, TORQUE_LIMIT, GOAL]
     for c in client.st3215_commands:
         assert [m.motor_id for m in c.sync_write.motors] == [8]
+    limit = next(c for c in client.st3215_commands if c.sync_write.address == TORQUE_LIMIT)
+    assert int.from_bytes(limit.sync_write.motors[0].value, "little") == Settings().gripper_torque_limit
     closed = await svc.set_gripper("F1", 0.0, speed=None, accel=None)
     assert closed["gripper"] == pytest.approx(0.0)
     assert goal_steps(client.st3215_commands[-1:])[8] == 1024

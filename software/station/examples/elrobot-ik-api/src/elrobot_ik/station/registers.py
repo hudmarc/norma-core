@@ -8,6 +8,7 @@ ADDR_TORQUE_ENABLE = 0x28
 ADDR_ACCEL = 0x29
 ADDR_GOAL_POSITION = 0x2A
 ADDR_GOAL_SPEED = 0x2E
+ADDR_TORQUE_LIMIT = 0x30  # RAM, u16 0..1000 = 0..100 % of stall torque (power-up value: EEPROM max torque)
 ADDR_PRESENT_POSITION = 0x38
 ADDR_PRESENT_VOLTAGE = 0x3E
 ADDR_STATUS = 0x40
@@ -55,3 +56,17 @@ def has_error(data: bytes) -> bool:
     if len(data) < SNAPSHOT_SIZE:
         return True
     return data[ADDR_STATUS] != 0
+
+
+# Status register bits (Feetech STS/ST3215): the servo sets them when a protection trips, and
+# overload / overheat / overcurrent also cut its output (the joint goes limp until cleared).
+STATUS_BITS = {0: "voltage out of range", 1: "angle sensor", 2: "overheat", 3: "overcurrent", 5: "overload"}
+
+
+def status_flags(data: bytes) -> list[str]:
+    """Names of the protection flags set in the status register (empty when healthy or truncated)."""
+    if len(data) <= ADDR_STATUS:
+        return []
+    v = data[ADDR_STATUS]
+    return [name for bit, name in STATUS_BITS.items() if v & (1 << bit)] + \
+        ([f"unknown bits 0x{v & ~sum(1 << b for b in STATUS_BITS):02x}"] if v & ~sum(1 << b for b in STATUS_BITS) else [])

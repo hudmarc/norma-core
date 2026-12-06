@@ -41,6 +41,12 @@ class FakeArm:
     def set_torque(self, enabled):
         return {}
 
+    def state(self):  # healthy servos (FakeRealArm can trip one)
+        from types import SimpleNamespace
+
+        return SimpleNamespace(motors=[{"motor": i, "torque_enabled": True, "voltage_v": 12.0, "error": None}
+                                       for i in range(1, 9)])
+
 
 def safe(arm, **kw):
     return SafeArm(arm, MODEL, CFG, out=lambda *_: None, **kw)
@@ -102,3 +108,64 @@ def test_real_arm_needs_flag_and_confirmation():
     arm = Real(q_goal=Q_READY + np.radians([5, 0, 0, 0, 0, 0, 0, 0]))
     r = SafeArm(arm, MODEL, CFG, real=True, confirm=lambda _: "no", out=lambda *_: None).move_to(down(0.16, 0, 0.06))
     assert r["status"] == "cancelled" and arm.executed == []
+
+
+class FakeRealArm(FakeArm):
+    """A 'real' arm whose servos can trip a protection: after `trip_after` executed moves, motor 3
+    reports overload and no torque (what an ST3215 does when it cuts its output)."""
+
+    simulated = False
+
+    def __init__(self, trip_after=None, **kw):
+        super().__init__(**kw)
+        self.trip_after = trip_after
+
+    def state(self):
+        from types import SimpleNamespace
+
+        tripped = self.trip_after is not None and len(self.executed) >= self.trip_after
+        motors = [{"motor": i, "torque_enabled": not (tripped and i == 3), "voltage_v": 12.1,
+                   "error": "status register: overload" if tripped and i == 3 else None} for i in range(1, 9)]
+        return SimpleNamespace(motors=motors)
+
+
+def real_safe(arm):
+    return SafeArm(arm, MODEL, CFG, real=True, auto=True, out=lambda *_: None)
+
+
+def test_a_servo_that_trips_during_a_move_stops_everything_after_it():
+    """The arm went limp mid-pick: the next steps must not be sent to a half-powered arm."""
+    arm = FakeRealArm(trip_after=1, q_goal=Q_READY + np.radians([5, 0, 0, 0, 0, 0, 0, 0]))
+    s = real_safe(arm)
+    r = s.move_to(down(0.16, 0, 0.06))
+    assert not r["ok"] and r["status"] == "motor_fault"
+    assert any("motor 3" in p and "overload" in p for p in r["problems"])
+    assert any("torque switched OFF" in p for p in r["problems"])
+    again = s.move_to(down(0.16, 0, 0.06))
+    assert again["status"] == "motor_fault" and len(arm.executed) == 1  # refused before moving
+    assert s.gripper(0.0)["status"] == "motor_fault"
+
+
+def test_torque_off_before_the_first_move_is_not_a_fault():
+    """A relaxed arm at startup has no torque; the first move switches it on."""
+    from types import SimpleNamespace
+
+    from robot_pick.arm.driver import health_problems
+
+    relaxed = SimpleNamespace(motors=[{"motor": i, "torque_enabled": False, "voltage_v": 12.0, "error": None}
+                                      for i in range(1, 9)])
+    assert health_problems(relaxed, expect_torque=False) == []
+    assert len(health_problems(relaxed, expect_torque=True)) == 8
+    sagging = SimpleNamespace(motors=[{"motor": 1, "torque_enabled": True, "voltage_v": 8.4, "error": None}])
+    assert "supply 8.4 V" in health_problems(sagging, expect_torque=True)[0]
+
+
+def test_stop_holds_the_arm_and_refuses_every_move_until_cleared():
+    arm = FakeArm(q_goal=Q_READY + np.radians([5, 0, 0, 0, 0, 0, 0, 0]))
+    s = safe(arm)
+    assert s.stop() == {"ok": True, "held": {"held": True}}
+    assert s.move_to(down(0.16, 0, 0.06))["status"] == "stopped"  # a pick's recovery lift included
+    assert s.gripper(1.0)["status"] == "stopped"
+    assert arm.executed == []
+    s.stopped = False  # the next operator request
+    assert s.move_to(down(0.16, 0, 0.06))["ok"]
