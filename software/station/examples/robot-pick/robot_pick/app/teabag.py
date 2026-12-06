@@ -541,6 +541,18 @@ def plan_place(pl: Planner, tab_xy, z_grip: float) -> dict:
         return {"ok": False, "info": info, "problem": why}
     steps.append(("lower the bag in", "move", qs, t["lower_speed_fraction"]))
     q_in = pl.sim.arm.q.copy()
+    # 3b. dip it a few times (operator 2026-12-06): up teabag.dip_m and back down, centred, checked in the twin
+    dip, n_dips = float(t.get("dip_m", 0.025)), int(t.get("dips", 2))
+    if n_dips > 0 and dip > 0:
+        qs_up, why_up = pl.line(_steps_between((cx, cy, z_in), (cx, cy, z_in + dip), t["step_m"]), "dip up", bag="hang_low")
+        qs_dn, why_dn = (pl.line(_steps_between((cx, cy, z_in + dip), (cx, cy, z_in), t["step_m"]), "dip down",
+                                 bag="hang_low") if qs_up is not None else (None, why_up))
+        if qs_up is not None and qs_dn is not None:
+            for k in range(n_dips):
+                steps.append((f"dip {k + 1}/{n_dips}", "move", [qs_up[-1], qs_dn[-1]], t["speed_fraction"]))
+        else:
+            print(f"  no dipping: {why_dn}")
+        pl.sim.arm.q = q_in.copy()
     # 4. J1 swing: the tab out past the rim (the string drapes over it); then down a little, open, up, look
     rr = math.hypot(*(pl.sim.model.tcp(q_in)[:2, 3]))
     d = cup.radius + t["out_past_rim_m"]

@@ -224,12 +224,15 @@ teabag:                               # app/teabag.py, `robot-pick teabag --into
   api_max_load_pct: 70                # the arm API allows up to 70 (GripperRequest le=70, raised for the tea-bag tab)
   hang_m: 0.07                        # tab to the bag's bottom when it hangs (the larger of this and the detection's)
   max_hang_m: 0.12
+  lift_clear_m: 0.06                  # the hanging bag this far above the rim while carried (0.02 brushed the rim)
+  dips: 2                             # once in: up dip_m and back down this many times
+  dip_m: 0.025
   hold_s: 2.0                         # held still once lifted: the bag stops swinging
   settle_s: 1.0                       # and over the cup before lowering
   into_m: 0.02                        # lowered until the bag's bottom is this far inside the rim (jaws stay above it)
   out_past_rim_m: 0.015               # then a J1 swing: the tab this far outside the cup wall (string over the rim)
   lower_outside_m: 0.03               # down this much, then open
-  max_tilt_deg: 60                    # jaws over the cup (the tab must be ~19 cm up: tilted ~40-55 deg at 19 cm out)
+  max_tilt_deg: 75                    # jaws over the cup (the tab must be ~19 cm up: tilted ~40-55 deg at 19 cm out)
   speed_fraction: 0.15                # lift and carry (a swinging bag: slow)
   lower_speed_fraction: 0.10
 
