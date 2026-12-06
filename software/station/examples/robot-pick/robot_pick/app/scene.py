@@ -1137,22 +1137,21 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
            "stopped_at": None, "reason": ""}
     if not plan.ok:
         return {**out, "stopped_at": "plan", "reason": plan.reason}
-    if real:  # the close look moved/turned the grasp: check the whole rest of the pick again, jaws either way round
+    if real:  # the close look moved/turned the grasp: search the whole rest of the pick again (height and jaw turn)
         import dataclasses
 
-        why = []
-        for yw in (plan.yaw, plan.yaw + math.pi, plan.yaw - math.pi):
-            bad = check_chain(cfg, safe, plan.x, plan.y, o.top_z, yw, cfg["poses"]["view"][2], o)
-            if not bad:
-                if yw != plan.yaw:
-                    plan = dataclasses.replace(plan, yaw=yw)
-                    out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
-                    print(f"  plan: jaws turned the other way round ({math.degrees(yw):.0f} deg): that one passes")
-                break
-            why.append(bad)
-        else:
-            print("pick stopped: no safe way after the close look: " + " | ".join(why))
-            return {**out, "stopped_at": "plan", "reason": "no safe way after the close look: " + " | ".join(why)}
+        z_t, yw, why = choose_approach(cfg, safe, plan.x, plan.y, o.top_z, plan.yaw, o)
+        if z_t is None:
+            print("pick stopped: no safe way after the close look: " + why)
+            return {**out, "stopped_at": "plan", "reason": "no safe way after the close look: " + why}
+        v = cfg["poses"]["view"]
+        if z_t != v[2]:
+            cfg["poses"]["view"] = [v[0], v[1], z_t, v[3]]
+            print(f"  plan: travel height now {z_t * 100:.1f} cm")
+        if abs(yw - plan.yaw) > 1e-6:
+            plan = dataclasses.replace(plan, yaw=yw)
+            out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
+            print(f"  plan: jaws turned {math.degrees(yw):.0f} deg: that one passes")
     if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
         r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
         if not r.get("ok"):
