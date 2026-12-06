@@ -710,6 +710,9 @@ def release_over_rim(cfg: dict, safe, container, _search: bool = True) -> dict:
     # off the lower jaw sideways (2026-12-06: a strawberry released at 42 deg hit the rim and nearly fell out)
     cands.sort(key=lambda c: (c[0] > zmin + band, round(c[1]), c[0]))
     keep = _keepouts(cfg, None, "out")
+    ap = PICK_CONTEXT.get("approach")
+    if ap is not None:  # the object being carried is not an obstacle at the spot it was picked from
+        keep = [k for k in keep if not (k[0] == "box" and math.hypot(k[1] - ap[0], k[2] - ap[1]) < 0.035)]
     for z, tilt, q, off in cands[:40]:
         q[6] = q_now[6]
         q_drop, q_away = q.copy(), q.copy()
