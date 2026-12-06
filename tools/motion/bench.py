@@ -55,7 +55,10 @@ class Config:
     flip_mm: float = 30.0  # ... for a tool move smaller than this is an IK flip
     gap_ms: float = 100.0  # comms-lost threshold (stop protocol)
     reversal_dps: float = 2.0  # velocity deadband for direction reversals (deg/s)
-    smooth_n: int = 5  # moving-average window (frames) applied before each differentiation
+    # Moving-average window applied before each differentiation, in ms (converted to an odd frame count from the
+    # log's frame rate: 5 frames at 50 Hz, 11 at the ~114 Hz the station ran at on 2026-12-06). Peak jerk depends on
+    # it: compare jerk only between runs analysed with the same window.
+    smooth_ms: float = 100.0
     moving_deg: float = 2.0  # a joint moving less than this in a move is not "moving" (arrival spread)
     progress_min_deg: float = 5.0  # joints moving less than this are left out of the progress spread
     body_samples: int = 40  # collision-mesh clearance evaluated at up to this many frames per move
@@ -222,7 +225,10 @@ def analyze_move(m: Move, sess: Session, sv: Servo, drops: list[dict], kin: Kine
     if len(qi) >= 3:
         tb = sv.timebase(qi)
         Q = sv.q[qi][:, :ARM]
-        V, A, J = (np.degrees(x) for x in derivatives(tb, Q, cfg.smooth_n))
+        dt = float(np.median(np.diff(tb)))
+        n = int(round(cfg.smooth_ms / 1000.0 / dt)) | 1 if dt > 0 else 1
+        sm["smooth_frames"] = n
+        V, A, J = (np.degrees(x) for x in derivatives(tb, Q, n))
         for name, X in (("vel", V), ("acc", A), ("jerk", J)):
             peak = np.abs(X).max(axis=0)
             sm[f"{name}_peak"] = _r(peak.max(), 1)
@@ -394,6 +400,7 @@ def analyze_session(sess: Session, kin: Kinematics | None, cfg: Config) -> dict:
         "failed_reads": {c + 1: n for c in range(8)
                          if (n := int(sum((not sv.present[k, c]) or sv.err[k, c] is not None for k in range(len(sv)))))},
         "commands_total": len(sess.cmd),
+        "commands_other_bus_dropped": sess.cmd_other_bus,
     }
 
 

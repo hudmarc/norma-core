@@ -154,6 +154,20 @@ def test_oscillation_reverses_and_jerks(res):
     assert o["jerk_peak"] > 3 * s["jerk_peak"] and o["jerk_peak_joint"] == 2
 
 
+@pytest.mark.parametrize("dt", [0.02, 0.00877])  # the logger's nominal 50 Hz and the ~114 Hz seen live
+def test_encoder_dither_at_any_frame_rate_is_not_a_reversal(dt, kin, tmp_path):
+    """+-1 step of encoder noise on a smooth move: the time-based smoothing keeps reversals at 0 and peak jerk
+    within 2x of the noise-free run, at both frame rates."""
+    out = {}
+    for dither in (0, 1):
+        p = synth.smooth(dt=dt, dither=dither).write(tmp_path / f"d{dither}.jsonl")
+        out[dither] = bench.jsonable(bench.analyze_session(read_session(p), kin, bench.Config()))["moves"]
+    for clean, noisy in zip(out[0], out[1]):
+        assert noisy["smoothness"]["reversals"] == 0
+        assert noisy["smoothness"]["jerk_peak"] < 2 * clean["smoothness"]["jerk_peak"]
+        assert noisy["smoothness"]["arrival_spread_ms"] < 100 and noisy["smoothness"]["progress_spread_max"] < 0.1
+
+
 def test_success_rate_counts_stalled_and_incomplete(res):
     su = res["stalled"]["summary"]
     assert su["moves"] == 3 and su["reached"] == 1 and su["success_rate"] == pytest.approx(1 / 3, abs=1e-3)

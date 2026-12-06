@@ -81,7 +81,11 @@ def profile_duration(d: float, v: float, a: float) -> float:
 class Synth:
     """Build one telemetry session record by record. State is per motor (index 0..7 = motor 1..8)."""
 
-    def __init__(self, q0=Q_READY, *, t0: float = T0, seed: int = 0, note: str = "synthetic", torque: int = 1):
+    def __init__(self, q0=Q_READY, *, t0: float = T0, seed: int = 0, note: str = "synthetic", torque: int = 1,
+                 dt: float = DT, dither: int = 0):
+        """dt: frame period (the live station ran at ~114 Hz on 2026-12-06, the logger's nominal is 50 Hz);
+        dither: +-steps of encoder noise added to every logged position (q_rad follows the dithered steps)."""
+        self.dt, self.dither = dt, dither
         self.limits = urdf_limits()
         self.ranges = default_ranges(self.limits)
         self.mapper = StepMapper(self.ranges, self.limits)
@@ -112,8 +116,11 @@ class Synth:
         return self.mapper.steps_to_angles(self.steps.round())[0]
 
     def frame(self, speed=None, moving=None) -> None:
-        """One servo record at the current time, then advance the clock by DT."""
-        pos = np.mod(self.steps.round().astype(int), STEPS_PER_REV)
+        """One servo record at the current time, then advance the clock by dt."""
+        pos = self.steps.round().astype(int)
+        if self.dither:
+            pos = pos + self.rng.integers(-self.dither, self.dither + 1, 8)
+        pos = np.mod(pos, STEPS_PER_REV)
         q = self.mapper.steps_to_angles(pos)[0]
         speed = np.zeros(8) if speed is None else speed
         moving = np.zeros(8, int) if moving is None else moving
@@ -130,16 +137,17 @@ class Synth:
                 "err": self.err[c]})
         self.records.append({"type": "servo", "t": round(self.t, 4), "age_ms": 4.0, "m": motors,
                              "q_rad": None if self.truncated.any() else [round(float(x), 5) for x in q]})
-        self.t += DT
-        self.stamp_ns += int(DT * 1e9)
+        self.t += self.dt
+        self.stamp_ns += int(self.dt * 1e9)
 
     def hold(self, seconds: float) -> None:
-        for _ in range(int(round(seconds / DT))):
+        for _ in range(int(round(seconds / self.dt))):
             self.frame()
 
-    def cmd(self, address: int, motors: dict[int, int], *, at: float | None = None, kind: str = "sync_write") -> None:
+    def cmd(self, address: int, motors: dict[int, int], *, at: float | None = None, kind: str = "sync_write",
+            bus: str = "SYNTH0001") -> None:
         t = (self.t if at is None else at) + CMD_LAG
-        self.records.append({"type": "cmd", "t": round(t, 4), "kind": kind, "bus": "SYNTH0001", "address": address,
+        self.records.append({"type": "cmd", "t": round(t, 4), "kind": kind, "bus": bus, "address": address,
                              "motors": {str(k): int(v) for k, v in motors.items()}})
 
     def event(self, kind: str, id_=None, **detail) -> None:
@@ -153,7 +161,7 @@ class Synth:
         """No station frames for `seconds` (the logger writes a frame_gap comm record when frames resume)."""
         self.t += seconds
         self.stamp_ns += int(seconds * 1e9)
-        self.comm("frame_gap", gap_ms=round((seconds + DT) * 1000, 1))
+        self.comm("frame_gap", gap_ms=round((seconds + self.dt) * 1000, 1))
 
     # -- a move ----------------------------------------------------------------------------------------------------
 
@@ -210,7 +218,7 @@ class Synth:
             if during is not None:
                 during(self, t_rel)
             self.frame(spd, mov)
-            t_rel += DT
+            t_rel += self.dt
         final = self.q
         self.event("move_end", id_, status=status, duration_ms=round(t_rel * 1000),
                    final_err_rad=[round(float(x), 5) for x in final - q_goal], reason="")
@@ -229,9 +237,9 @@ class Synth:
 # Each returns a Synth whose fault (if any) sits at a known time; the tests assert bench/stopcheck find it there.
 
 
-def smooth() -> Synth:
-    """Negative control: two synchronized moves and holds; nothing to flag."""
-    s = Synth(note="smooth synchronized moves")
+def smooth(**kw) -> Synth:
+    """Negative control: two synchronized moves and holds; nothing to flag. kw: Synth options (dt, dither)."""
+    s = Synth(note="smooth synchronized moves", **kw)
     s.hold(0.4)
     s.move(Q_A, sync=True, id_="smooth-1", target_xyz=[0.20, 0.10, 0.10])
     s.hold(0.4)
@@ -303,18 +311,18 @@ def frame_gap() -> Synth:
     for 2 frames."""
     s = Synth(note="frame gap and failed reads")
     s.hold(0.4)
-    s.gap_start_t = s.t - DT  # last frame before the hole
+    s.gap_start_t = s.t - s.dt  # last frame before the hole
     s.gap(0.25)
     s.hold(0.3)
     s.err_t = s.t
     s.err[4] = "SEK_TIMEOUT: no response"
-    s.hold(3 * DT)
+    s.hold(3 * s.dt)
     s.err[4] = None
     s.hold(0.2)
     s.trunc_t = s.t
     s.truncated[5] = True
     s.err[5] = "truncated"
-    s.hold(2 * DT)
+    s.hold(2 * s.dt)
     s.truncated[5] = False
     s.err[5] = None
     s.hold(0.4)

@@ -112,6 +112,7 @@ class Session:
     bad_lines: int = 0
     bad_examples: list[str] = field(default_factory=list)
     unknown_types: int = 0
+    cmd_other_bus: int = 0  # cmd records for another bus (dropped)
 
     @property
     def t0(self) -> float | None:
@@ -161,6 +162,13 @@ def read_session(path: str | Path) -> Session:
                 getattr(s, typ).append(rec)
             else:
                 s.unknown_types += 1
+    # The logger records every command in the station queue, for every bus (a leader arm's too). Keep only this
+    # session's bus (records without a bus, such as mirroring driver commands, are kept).
+    bus = s.meta.get("bus") if s.meta else None
+    if bus:
+        mine = [r for r in s.cmd if r.get("bus") in (None, "", bus)]
+        s.cmd_other_bus = len(s.cmd) - len(mine)
+        s.cmd = mine
     for lst in (s.servo, s.cmd, s.comm, s.event):
         lst.sort(key=lambda r: r["t"])  # stable: equal times keep file order
     return s

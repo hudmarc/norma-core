@@ -143,6 +143,27 @@ def test_torque_off_command_for_another_motor_does_not_excuse_it(tmp_path):
     assert [v["motor"] for v in stops(run(s, tmp_path), "torque_off")] == [2]
 
 
+def test_torque_off_on_another_bus_does_not_excuse_a_follower_drop(tmp_path):
+    """The logger records the whole station queue: a leader arm's torque-off must not mark a follower collapse
+    as commanded."""
+    s = synth.Synth()
+    s.hold(0.2)
+    s.cmd(0x28, {i: 0 for i in range(1, 9)}, bus="LEADER0001")
+    s.torque[2] = 0
+    s.hold(0.3)
+    res = run(s, tmp_path)
+    assert [(v["rule"], v["motor"]) for v in stops(res)] == [("torque_off", 3)]
+    assert read_session(tmp_path / "x.jsonl").cmd_other_bus == 1
+
+
+def test_goal_write_on_another_bus_is_not_a_readback_stop(tmp_path):
+    s = synth.Synth()
+    s.hold(0.2)
+    s.cmd(0x2A, {i: 100 for i in range(1, 9)}, bus="LEADER0001")
+    s.hold(1.0)
+    assert run(s, tmp_path)["violations"] == []
+
+
 def test_temperature(tmp_path):
     s = synth.Synth()
     s.hold(0.2)
