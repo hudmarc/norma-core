@@ -154,6 +154,27 @@ def test_temperature(tmp_path):
     assert (v["rule"], v["motor"], v["value"], v["frames"]) == ("temperature", 6, 62.0, 5)
 
 
+def test_gripper_squeeze_is_not_a_tracking_stop(tmp_path):
+    """A grasp: the jaws stop on an object and the gripper holds 60 steps (~5.3 deg) of squeeze, by design."""
+    s = synth.Synth()
+    s.hold(0.2)
+    s.goal[7] = int(s.steps[7]) - 60
+    s.hold(1.0)
+    assert run(s, tmp_path)["stops"] == 0
+    res = run(s, tmp_path, "y", stopcheck.Rules(track_gripper=1))
+    assert [(v["rule"], v["motor"]) for v in stops(res)] == [("tracking", 8)]
+
+
+def test_blocked_joint_is_a_hold_tracking_stop(tmp_path):
+    """FAULTS.md 8: a joint stopped 80 steps (7 deg) short of its goal with torque on, not moving."""
+    s = synth.Synth()
+    s.hold(0.2)
+    s.goal[1] = int(s.steps[1]) + 80
+    s.hold(0.5)
+    (v,) = stops(run(s, tmp_path))
+    assert (v["rule"], v["motor"]) == ("tracking", 2) and v["detail"].startswith("hold:") and v["duration_ms"] >= 200
+
+
 def test_goal_write_not_taken_is_a_readback_stop(tmp_path):
     s = synth.readback()
     res = run(s, tmp_path)

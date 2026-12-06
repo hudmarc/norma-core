@@ -4,7 +4,8 @@
         [--json out.json] [--around T [--window 2] [--motors 2,3]]
 
 Rules (defaults = the lead's protocol and telemetry_logger's live Watchdog; all overridable, see --help):
-  tracking     error > 5 deg for >= 200 ms, torque on. Two references (the v1 log has no time-parametrised
+  tracking     error > 5 deg for >= 200 ms, torque on, joints 1-7 (the gripper's grasp squeeze is ~5.3 deg by design;
+               --track-gripper 1 includes it). Two references (the v1 log has no time-parametrised
                reference trajectory, so the executor's own reference cannot be rebuilt):
                  hold  a servo that reports not moving vs its goal register (stalled short, sagging, blocked);
                  path  inside a move (move_start..move_end with q_start_rad/q_goal_rad): each joint vs the straight
@@ -74,6 +75,9 @@ class Rules:
     readback_grace_s: float = 0.3
     readback_frames: int = 2
     progress_min_deg: float = 5.0  # joints travelling at least this set a move's progress (path tracking)
+    # The gripper (motor 8) is left out of tracking: a grasp holds it gripper_squeeze_steps (60 ~ 5.3 deg) past
+    # where the jaws stopped, by design. 1 = include it.
+    track_gripper: int = 0
 
 
 def runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -205,7 +209,7 @@ def check_tracking(s: Session, sv: Servo, r: Rules) -> list[dict]:
     # hold: a servo that says it is not moving, vs its goal register
     still = ~(sv.f["moving"] >= 1)
     err = step_distance(sv.f["pos"], sv.f["goal"])
-    for c in range(8):
+    for c in range(8 if r.track_gripper else ARM):
         mask = on[:, c] & still[:, c] & np.isfinite(err[:, c]) & (err[:, c] > thr_steps)
         for a, b in runs(mask):
             if (sv.t[b] - sv.t[a]) * 1000 >= r.track_ms:
