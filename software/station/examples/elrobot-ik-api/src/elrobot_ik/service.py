@@ -31,8 +31,7 @@ from elrobot_ik.station.cameras import (
     parse_camera_entry,
     parse_camera_queues,
 )
-from elrobot_ik.motion_monitor import parse_samples
-from elrobot_ik.motion_profile import plan_sync
+from elrobot_ik.motion_profile import accel_steps_s2, trapezoid_duration
 from elrobot_ik.station.client import StationError
 from elrobot_ik.station.commands import (
     accels_command,
@@ -381,40 +380,46 @@ class ArmService:
             await self._send([goal_command(bus.serial, goals)])
         return {"id": bus.serial, "held": True, "goal_steps": [goals.get(i, -1) for i in ELROBOT_MOTOR_IDS]}
 
-    async def drive_joints(self, arm_id: str, angles: list[float], *, speed, accel, wait: bool) -> dict:
-        """Joint goals for motors 1-7 (rad), synchronized: each joint gets its own speed and accel
-        (motion_profile.plan_sync) so all of them arrive together along the straight joint line from the
-        goals the servos hold now. No IK. Checked here: joint limits, collision at the target and along
-        that line. `wait=False` returns as soon as the goals are written (status `sent`): the caller
-        blends the next goal in before this one is reached. `wait=True` waits for arrival like move-to.
-        The gripper (motor 8) is never written."""
+    async def drive_joints(self, arm_id: str, angles: list[float], *, speed, accel, wait: bool,
+                           after_ticket: int | None = None) -> dict:
+        """Joint goals for motors 1-7 (rad), synchronized: each joint's servo speed is the request's `speed` scaled
+        by its distance to go over the lead joint's (from where the joints ARE: at a blend point they still owe the
+        rest of the previous segment), so all arrive together on the straight joint line; every joint gets the
+        request's `accel` (a lower one on a still-moving joint would let it overshoot the new goal). No IK.
+        Checked: joint limits, collision at the goal and along the line from the present joints.
+        `wait=False` returns as soon as the goals are written (status `sent`) for the caller to blend the next goal
+        in; `wait=True` waits for arrival like move-to. `after_ticket`: the `ticket` of the previous /goals call of
+        the same blended motion; if any other command (HOLD, a move, the gripper, torque) took the arm since, the
+        goals are refused (409 superseded): a HOLD is never overridden by the rest of a blend. The gripper (motor 8)
+        is never written."""
         if len(angles) not in (7, 8):
             raise ServiceError(422, "invalid_request", "joints_rad needs 7 angles (motors 1-7)")
         bus = self.resolve(arm_id)
         self._require_movable(bus)
         present = self._current_angles(bus)
         target = [float(a) for a in angles[:7]] + [present[7]]
-        samples = parse_samples(getattr(self.client, "latest_frame", None), bus.serial) or {}
-        start_steps: dict[int, int] = {}
-        for k, i in enumerate(ELROBOT_MOTOR_IDS[:7]):
-            m, s = bus.motor(i), samples.get(i)
-            # the goal register is where the servo is heading (the previous blended goal); present otherwise
-            use_goal = s is not None and s.valid and s.torque and s.goal >= 0 and step_distance(s.goal, m.steps) <= self.settings.max_nudge_steps
-            start_steps[i] = s.goal if use_goal else m.steps
-        start = [self.mapper.steps_to_angle(k, start_steps[i], bus.motor(i)) for k, i in enumerate(ELROBOT_MOTOR_IDS[:7])] + [present[7]]
         async with self._model_lock:
-            await asyncio.to_thread(self._validate_joints, target, start)
-        goals = {i: self.mapper.angle_to_steps(k, target[k], bus.motor(i)) for k, i in enumerate(ELROBOT_MOTOR_IDS[:7])}
+            await asyncio.to_thread(self._validate_joints, target, present)
+        ids = ELROBOT_MOTOR_IDS[:7]
+        goals = {i: self.mapper.angle_to_steps(k, target[k], bus.motor(i)) for k, i in enumerate(ids)}
         speed = clamp(self.settings.motion_speed if speed is None else int(speed), *SPEED_RANGE)
         accel = clamp(self.settings.motion_accel if accel is None else int(accel), *ACCEL_RANGE)
         accel = max(1, min(accel, self.settings.max_accel))
-        plan = plan_sync(start_steps, goals, speed, accel, min_speed=self.settings.min_sync_speed)
+        dist = {i: step_distance(goals[i], bus.motor(i).steps) for i in ids}
+        lead = max(dist.values())
+        speeds = {i: int(clamp(math.ceil(speed * dist[i] / lead) if lead else speed, self.settings.blend_min_speed, speed))
+                  for i in ids}
+        accels = {i: accel for i in ids}
+        duration = trapezoid_duration(lead, speed, accel_steps_s2(accel))
+        if after_ticket is not None and self._tickets.get(bus.serial, 0) != int(after_ticket):
+            raise ServiceError(409, "superseded", "another command (HOLD, a move, the gripper or torque) took the arm "
+                               "since the previous goals of this motion: not continuing it",
+                               ticket=self._tickets.get(bus.serial, 0))
         async with self._exclusive(bus.serial) as ticket:
-            motion = await self._drive_sync(bus, goals, plan.speeds, plan.accels, ticket, wait)
-        return {"id": bus.serial, "goal_steps": [goals[i] for i in ELROBOT_MOTOR_IDS[:7]],
-                "speeds": [plan.speeds[i] for i in ELROBOT_MOTOR_IDS[:7]],
-                "accels": [plan.accels[i] for i in ELROBOT_MOTOR_IDS[:7]],
-                "duration_s": round(plan.duration, 3), "motion": motion.public()}
+            motion = await self._drive_sync(bus, goals, speeds, accels, ticket, wait)
+        return {"id": bus.serial, "ticket": ticket, "goal_steps": [goals[i] for i in ids],
+                "speeds": [speeds[i] for i in ids], "accels": [accels[i] for i in ids],
+                "duration_s": round(duration, 3), "motion": motion.public()}
 
     def _validate_joints(self, target: list[float], start: list[float]) -> None:
         violations = [(lim.name, a) for a, lim in zip(target[:7], self.mapper.limits[:7])

@@ -48,7 +48,7 @@ def test_blending_on_plans_in_the_twin_and_runs_one_motion(twin):
     real, _ = twin
     speeds = []
     send = real.arm.send_goals
-    real.arm.send_goals = lambda q, speed, accel=10, wait=False: speeds.append(speed) or send(q, speed, accel, wait)
+    real.arm.send_goals = lambda q, speed, accel=10, wait=False, **kw: speeds.append(speed) or send(q, speed, accel, wait, **kw)
     r = blend.run(cfg_blend(True, transit_speed_fraction=0.5), real, "above, hover", legs())
     assert r["ok"] and r["status"] == "reached", r
     assert speeds == [750, 150]  # transit at motion.transit_speed_fraction; the hover keeps its own (descent) fraction
@@ -78,6 +78,7 @@ class FakeServoArm:
         self.goal, self.rate, self.sag, self.stuck = self.q[:7].copy(), rate, sag, stuck
         self.t = time.monotonic()
         self.sent, self.holds, self.refuse_at = [], 0, refuse_at
+        self.tickets, self.held_ticket, self.bad_voltage_polls = [], None, 0
 
     def _advance(self):
         now = time.monotonic()
@@ -94,11 +95,20 @@ class FakeServoArm:
 
     def state(self):
         self._advance()
+        v = 12.2
+        if self.bad_voltage_polls:  # isolated outliers, like the far servos report
+            self.bad_voltage_polls -= 1
+            v = 9.0
         return ArmState(self.q.copy(), self.model.tcp(self.q), 0.5, True, True, time.time(),
-                        [{"motor": i, "torque_enabled": True, "voltage_v": 12.2, "error": None} for i in range(1, 9)])
+                        [{"motor": i, "torque_enabled": True, "voltage_v": v if i == 7 else 12.2, "error": None}
+                         for i in range(1, 9)])
 
-    def send_goals(self, q7, speed, accel=10, wait=False):
+    def send_goals(self, q7, speed, accel=10, wait=False, after_ticket=None):
         self._advance()
+        self.tickets.append(after_ticket)
+        if self.held_ticket is not None and after_ticket is not None and after_ticket < self.held_ticket:
+            self.sent.append((np.asarray(q7, float)[:7].copy(), wait, None))
+            return {"motion": {"status": "refused"}, "detail": "superseded: a HOLD came in between"}
         k = len(self.sent)
         progress = None
         if self.sent:
@@ -112,7 +122,7 @@ class FakeServoArm:
             return {"motion": {"status": "refused"}, "detail": "collision: test"}
         self.goal = np.asarray(q7, float)[:7].copy()
         if not wait:
-            return {"motion": {"status": "sent"}, "duration_s": 0.2}
+            return {"motion": {"status": "sent"}, "duration_s": 0.2, "ticket": 100 + k}
         while float(np.abs(self.goal - self.q[:7]).max()) > self.sag + 1e-6:
             time.sleep(0.01)
             self._advance()
@@ -183,3 +193,55 @@ def test_sending_loop_holds_when_the_arm_stops_making_progress():
     r = s.run_blended(waypoints(model), label="t", speed=450)
     assert not r["ok"] and r["status"] == "stalled" and arm.holds == 1 and len(arm.sent) == 1
     assert time.monotonic() - t0 < 2.0
+
+
+def test_sending_loop_passes_the_ticket_so_an_external_hold_ends_the_blend():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm.start = np.array(LOOK, float)[:7]
+    s = real_safe(arm, model)
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert r["ok"] and arm.tickets == [None, 100, 101]  # each goal names the previous one's ticket
+    arm2 = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm2.start = np.array(LOOK, float)[:7]
+    arm2.held_ticket = 101  # a watchdog HOLD arrived after the first goal: the API refuses the second
+    s2 = real_safe(arm2, model)
+    r2 = s2.run_blended(waypoints(model), label="t", speed=450)
+    assert not r2["ok"] and r2["status"] == "refused" and len(arm2.sent) == 2
+
+
+def test_sending_loop_ignores_isolated_bad_polls_but_holds_on_three():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm.start = np.array(LOOK, float)[:7]
+    arm.bad_voltage_polls = 2  # two outliers in a row: not a fault
+    s = real_safe(arm, model)
+    s.health = lambda: []  # (the before/after checks are SafeArm's own; the loop's debounce is under test)
+    assert s.run_blended(waypoints(model), label="t", speed=450)["ok"]
+    arm2 = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm2.start = np.array(LOOK, float)[:7]
+    arm2.bad_voltage_polls = 1000  # the supply really sags
+    s2 = real_safe(arm2, model)
+    s2.health = lambda: []  # (the before/after checks are SafeArm's own; the loop's debounce is under test)
+    r = s2.run_blended(waypoints(model), label="t", speed=450)
+    assert not r["ok"] and r["status"] == "motor_fault" and arm2.holds == 1
+
+
+def test_sending_loop_holds_when_the_api_goes_away():
+    model = RobotModel.from_file(URDF)
+    arm = FakeServoArm(model, LOOK, rate=math.radians(60))
+    arm.start = np.array(LOOK, float)[:7]
+    calls = {"n": 0}
+    real_state = arm.state
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] > 3:
+            raise ConnectionError("arm API down")
+        return real_state()
+
+    arm.state = flaky
+    s = real_safe(arm, model)
+    s.health = lambda: []
+    r = s.run_blended(waypoints(model), label="t", speed=450)
+    assert not r["ok"] and r["status"] == "error" and arm.holds == 1

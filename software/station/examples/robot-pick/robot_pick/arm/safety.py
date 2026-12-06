@@ -340,15 +340,26 @@ class SafeArm:
 
     def _blend(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float) -> dict:
         """The sending loop of run_blended (runs in _run_with_estop's worker thread on the real arm)."""
+        try:
+            return self._blend_loop(qs, speeds, accel, blend_at)
+        except Exception as e:  # the API or the station went away mid-motion: never leave the arm driving unwatched
+            self._halt(f"error: {e}")
+            return {"status": "error", "detail": str(e)}
+
+    def _blend_loop(self, qs: list[np.ndarray], speeds: list[int], accel: int, blend_at: float) -> dict:
         arm = self.arm
         q_prev = np.asarray(arm.state().q[:7], float)
         t_start = time.monotonic()
+        ticket = None
         for k, q7 in enumerate(qs):
             if self.halted or self.stopped:
                 return self._held_again(k)
             last = k == len(qs) - 1
             speed = speeds[k]
-            r = arm.send_goals(q7, speed, accel, wait=last)
+            # after_ticket: if a HOLD (watchdog, operator) or any other command took the arm since the previous goal,
+            # the API refuses this one (409) and the loop holds: a HOLD is never overridden by the rest of the blend
+            r = arm.send_goals(q7, speed, accel, wait=last, after_ticket=ticket)
+            ticket = r.get("ticket", ticket)
             m = dict(r.get("motion") or {})
             if last:
                 return {**m, "blended": len(qs), "total_ms": int((time.monotonic() - t_start) * 1000)}
@@ -362,11 +373,16 @@ class SafeArm:
                 continue
             expect = float(r.get("duration_s") or abs(d[lead]) * STEPS_PER_RAD / max(1, speed))
             t0 = time.monotonic()
+            bad_polls = 0
             while True:
                 if self.halted or self.stopped:
                     return self._held_again(k)
                 s = arm.state()
-                if bad := health_problems(s, expect_torque=True):
+                bad = health_problems(s, expect_torque=True)
+                # the far servos report isolated voltage/temperature outliers (motion log 03:05): a problem must
+                # show on 3 polls in a row, as the watchdog's rules need 3 consecutive samples
+                bad_polls = bad_polls + 1 if bad else 0
+                if bad_polls >= 3:
                     self._halt("; ".join(bad))
                     return {"status": "motor_fault", "problems": bad, "at": k}
                 prog = float((s.q[lead] - q_prev[lead]) / d[lead])

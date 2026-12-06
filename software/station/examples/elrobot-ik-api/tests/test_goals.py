@@ -9,6 +9,7 @@ from tests.helpers import goal_steps, make_elrobot_bus, make_frame, make_service
 
 READY = [0.0, 0.48, -0.12, -0.05, 0.0, 1.26, 0.0]  # gripper down, clear of the table
 UP = [0.1, 0.40, -0.10, -0.05, 0.0, 1.20, 0.1]
+UP2 = [0.3, 0.30, -0.10, 0.0, 0.0, 1.20, 0.1]
 
 
 def frame(serial="F1", positions=None, torque=True):
@@ -42,7 +43,7 @@ async def test_goals_without_wait_return_sent_and_write_synced_registers(model, 
     assert out["goal_steps"] == [goals[i] for i in range(1, 8)]
     lead = max(range(7), key=lambda k: abs(out["goal_steps"][k] - client.buses()[0].motor(k + 1).steps))
     assert out["speeds"][lead] == 450 and max(out["speeds"]) == 450
-    assert all(1 <= v <= 450 for v in out["speeds"]) and out["duration_s"] > 0
+    assert all(20 <= v <= 450 for v in out["speeds"]) and out["accels"] == [10] * 7 and out["duration_s"] > 0
     assert out["motion"]["duration_ms"] < 60
 
 
@@ -80,14 +81,66 @@ async def test_goals_outside_limits_or_into_the_table_are_refused_before_writing
     assert client.st3215_commands == []
 
 
-async def test_blended_goals_start_from_the_goal_registers(model, solver):
-    """The second goal is planned from where the servos are heading (the first goal), not where they are."""
+async def test_a_goal_after_a_hold_is_refused(model, solver):
+    """A HOLD (watchdog, operator) between two goals of one blended motion ends it: the next goal is refused."""
     svc, client = make_service(model, solver, frame())
     client.set_frame(at(svc, READY))
-    first = await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False)  # the fake arm does not move
-    client.sent.clear()
-    second = await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False)  # same goal again: nothing to travel
-    assert second["goal_steps"] == first["goal_steps"] and second["duration_s"] == 0
+    first = await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False)
+    second = await svc.drive_joints("F1", UP2, speed=450, accel=10, wait=False, after_ticket=first["ticket"])
+    assert second["motion"]["status"] == "sent"  # nothing else took the arm: the blend goes on
+    await svc.hold("F1")
+    n = len(client.st3215_commands)
+    with pytest.raises(ServiceError) as e:
+        await svc.drive_joints("F1", UP, speed=450, accel=10, wait=False, after_ticket=second["ticket"])
+    assert e.value.status == 409 and e.value.code == "superseded"
+    assert len(client.st3215_commands) == n  # nothing written after the HOLD
+
+
+async def test_blend_point_goal_on_simulated_servos_arrives_together_without_overshoot(model, solver):
+    """Segment 1 turns J1; at 85 % of it the next goal (J1 unchanged, J2/J4 move) is sent. J1 still owes its
+    leftover: it must get a speed for that leftover (not crawl) and keep its acceleration (not overshoot)."""
+    from elrobot_ik.calibration.mapper import MotorMapper
+    from elrobot_ik.config import Settings
+    from elrobot_ik.service import ArmService
+    from tests.helpers import FAST
+    from tests.sim import SimStation
+
+    st = SimStation()
+    svc = ArmService(st, model, solver, MotorMapper(model.joint_limits), Settings(**FAST))
+    bus = st.buses()[0]
+    to_steps = lambda q: [svc.mapper.angle_to_steps(k, a, bus.motor(k + 1)) for k, a in enumerate(q)]  # noqa: E731
+    for i, v in enumerate(to_steps(UP + [0.0]), start=1):
+        s = st.servos[i]
+        s.pos = s.sp = float(v)
+        s.goal = v
+    st.advance(0.05)
+    a = list(UP)
+    a[0] += 0.6
+    b = list(a)
+    b[1] -= 0.25
+    b[3] += 0.2
+    ga, gb = to_steps(a), to_steps(b)
+    first = await svc.drive_joints("F1", a, speed=450, accel=10, wait=False)
+    j1_0 = st.servos[1].pos
+    while (st.servos[1].pos - j1_0) / (ga[0] - j1_0) < 0.85:
+        st.advance(0.02)
+    second = await svc.drive_joints("F1", b, speed=450, accel=10, wait=False, after_ticket=first["ticket"])
+    assert second["accels"] == [10] * 7  # never a lower accel on a joint that is still moving
+    assert second["speeds"][0] >= 20  # J1's leftover gets a real speed
+    t0, arrived = st.now, {}
+    sign = 1 if ga[0] > j1_0 else -1
+    j1_max = -1e9
+    while st.now - t0 < 4.0:
+        st.advance(0.01)
+        j1_max = max(j1_max, sign * st.servos[1].sp)
+        for i in range(1, 8):
+            if i not in arrived and abs(st.servos[i].pos - gb[i - 1]) <= 3:
+                arrived[i] = st.now - t0
+    moving = [i for i in range(1, 8) if abs(gb[i - 1] - ga[i - 1]) > 5]  # the joints segment 2 moves
+    assert set(arrived) == set(range(1, 8)), arrived  # every joint got there
+    assert j1_max <= sign * gb[0] + 2  # J1 never ran past its goal
+    assert max(arrived[i] for i in moving) - min(arrived[i] for i in moving) < 0.25  # segment 2's joints together
+    assert arrived[1] <= max(arrived[i] for i in moving) + 0.05  # J1's leftover did not crawl behind them
 
 
 def test_goals_route(model, solver):

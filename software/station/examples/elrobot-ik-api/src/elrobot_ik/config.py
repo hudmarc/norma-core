@@ -45,6 +45,7 @@ class Settings:
     # The lead motor gets the request's speed/accel (clamped to SPEED_RANGE / ACCEL_RANGE); the others get
     # proportionally less, down to this floor in steps/s (never 0: 0 = unlimited on the servo).
     min_sync_speed: int = 1
+    blend_min_speed: int = 20  # POST /goals: no joint slower than this (steps/s), so a short leftover never crawls
     poll_s: float = 0.02  # executor poll period; the station samples each servo at 50 Hz
     # Power: one ~4 A, 12 V adapter feeds all 8 servos; its current limit shows as voltage sag. Low
     # accelerations keep the peak current down. max_accel caps every move's (lead) Acc register below

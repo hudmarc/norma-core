@@ -88,6 +88,9 @@ class GoalsRequest(ServoOptions):
     wait: bool = Field(default=False, description=(
         "false: return as soon as the goals are written (motion.status `sent`), so the next goal can be blended in "
         "before this one is reached; true: wait for arrival like move-to"))
+    after_ticket: int | None = Field(default=None, description=(
+        "the `ticket` of the previous /goals call of the same blended motion: refused with 409 `superseded` if any "
+        "other command (HOLD, a move, the gripper, torque) took the arm since"))
 
 
 class TorqueRequest(BaseModel):
@@ -169,8 +172,9 @@ class ErrorBody(BaseModel):
 
 class GoalsResponse(BaseModel):
     id: str
+    ticket: int = Field(description="pass it as `after_ticket` with the next goals of the same motion")
     goal_steps: list[int] = Field(description="servo goal per motor 1-7")
-    speeds: list[int] = Field(description="Goal Speed register written per motor 1-7 (synchronized: all arrive together)")
-    accels: list[int] = Field(description="Acc register written per motor 1-7")
+    speeds: list[int] = Field(description="Goal Speed register written per motor 1-7 (by distance to go: all arrive together)")
+    accels: list[int] = Field(description="Acc register written per motor 1-7 (the request's, for every joint)")
     duration_s: float = Field(description="expected duration of the synchronized servo profile")
     motion: MotionOut
