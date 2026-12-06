@@ -203,7 +203,7 @@ voice:                                # app/voice.py: spoken status (operator 20
                                       # en_GB-alba-medium, en_US-amy-medium, en_GB-jenny_dioco-medium
   say_voice: Samantha                 # macOS fallback (no Premium/Enhanced voices are installed on this Mac)
   rate: 1.0                           # speaking speed (1.0 = the voice's own pace)
-  volume: 0.5                         # afplay volume 0..1
+  volume: 0.9                         # afplay volume 0..1
   threads: 1                          # ONNX Runtime threads for synthesis (the arm keeps the CPU)
 
 viz:
