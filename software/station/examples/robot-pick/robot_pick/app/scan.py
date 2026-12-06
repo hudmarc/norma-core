@@ -119,11 +119,8 @@ def interp_pose(samples: list[StateSample], t: float, fk=None) -> tuple[np.ndarr
     else:
         a, b = samples[i - 1], samples[i]
     gap = float(min(abs(t - a.t), abs(t - b.t)))
-    if b.t > a.t:
-        w = float(np.clip((t - a.t) / (b.t - a.t), 0.0, 1.0))
-        speed = math.degrees(float(b.q[0] - a.q[0]) / (b.t - a.t))
-    else:
-        w, speed = 0.0, _speed_near(samples, i)
+    w = float(np.clip((t - a.t) / (b.t - a.t), 0.0, 1.0)) if b.t > a.t else 0.0
+    speed = j1_speed(samples, t)
     q = a.q + w * (b.q - a.q)
     near = a if w <= 0.5 else b
     if fk is not None:
@@ -140,13 +137,21 @@ def _left_correct(T_api: np.ndarray, T_model: np.ndarray) -> np.ndarray:
     return T_api @ np.linalg.inv(T_model)
 
 
-def _speed_near(samples: list[StateSample], i: int) -> float:
-    """J1 speed (deg/s) from the two readings nearest index i (0 with fewer than two)."""
+def j1_speed(samples: list[StateSample], t: float, half_window_s: float = 0.1) -> float:
+    """J1 speed (deg/s) at time t: least-squares slope of the readings within +-half_window_s (at least the
+    two on each side). Not from two adjacent readings: /arms returns the latest station frame, so polls
+    repeat a value and then jump (adjacent pairs read 0, then twice the true speed)."""
     if len(samples) < 2:
         return 0.0
-    j = int(np.clip(i, 1, len(samples) - 1))
-    a, b = samples[j - 1], samples[j]
-    return math.degrees(float(b.q[0] - a.q[0]) / (b.t - a.t)) if b.t > a.t else 0.0
+    ts = np.array([s.t for s in samples])
+    sel = np.flatnonzero(np.abs(ts - t) <= half_window_s)
+    i = int(np.searchsorted(ts, t))
+    sel = np.union1d(sel, np.arange(max(0, i - 2), min(len(samples), i + 2)))
+    tt = ts[sel]
+    if np.ptp(tt) <= 0:
+        return 0.0
+    j1 = np.array([samples[k].q[0] for k in sel])
+    return math.degrees(float(np.polyfit(tt - tt.mean(), j1, 1)[0]))
 
 
 def _rot_z(a: float) -> np.ndarray:
@@ -328,6 +333,7 @@ class SweepCapture(threading.Thread):
         super().__init__(daemon=True, name="scan-capture")
         self.cam, self.poller, self.keeper, self.drain = cam, poller, keeper, drain
         self._halt = threading.Event()
+        self.ready = threading.Event()  # set once drained and the first (still) frame is kept: start the sweep
         self.error: Exception | None = None
         self.n = 0
 
@@ -344,8 +350,11 @@ class SweepCapture(threading.Thread):
                 j1 = math.degrees(float(s.q[0]))
                 sh = min(sharpness(a), sharpness(b))
                 self.keeper.offer(Frame(a, b, t, sh, j1, bin_of(j1, self.keeper.centres)))
+                self.ready.set()
         except Exception as e:  # report after the sweep; never kill the motion
             self.error = e
+        finally:
+            self.ready.set()  # never leave the sweep waiting
 
     def stop(self) -> None:
         self._halt.set()
@@ -420,7 +429,7 @@ def scan_field(cfg: dict, safe, scene, prompts: list[str], *, sweep_deg: float |
     half = float(sweep_deg if sweep_deg is not None else sc["sweep_deg"])
     look = np.radians(cfg["poses"]["look"]["joints_deg"]).astype(float)
     if 2 * half > safe.max_delta_deg:
-        return {"ok": False, "status": "blocked", "problems": [
+        return {**_result(False, [], [], [], [], [], {}, "blocked"), "problems": [
             f"a {2 * half:.0f} deg sweep exceeds the {safe.max_delta_deg} deg single-move limit"]}
     start, end = look.copy(), look.copy()
     start[0] -= math.radians(half)
@@ -452,6 +461,7 @@ def scan_field(cfg: dict, safe, scene, prompts: list[str], *, sweep_deg: float |
     cap = SweepCapture(scene.cam, poller, keeper, drain=int(sc["drain_frames"]))
     poller.start()
     cap.start()
+    cap.ready.wait(1.5)  # drained, and a still frame at the start kept, before the arm turns
     t_sweep = time.perf_counter()
     try:
         swept = leg("sweep", lambda: _slow(safe, lambda: safe.move_to_joints(
@@ -530,6 +540,8 @@ def _result(ok, moves, frames, dropped, views, merged, timing, status) -> dict:
 
 def print_scan(r: dict, out=print) -> None:
     t = r["timing"]
+    for p in r.get("problems", []):
+        out(f"  BLOCKED: {p}")
     out(f"scan {r['status']}: moves {', '.join(f'{n} {s}' for n, s in r['moves']) or 'none'}")
     out("  time: " + ", ".join(f"{k[:-2]} {v:.1f} s" for k, v in t.items()))
     objs = sorted(r["objects"], key=lambda m: (-len(m.frames), -m.obs.score))

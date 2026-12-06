@@ -73,6 +73,18 @@ def test_interp_pose_keeps_the_apis_pose_at_a_reading():
     assert np.allclose(tcp, s[4].tcp, atol=1e-9)
 
 
+def test_j1_speed_survives_repeated_readings():
+    """/arms returns the latest station frame: polls every 20 ms see a value that changes every 50 ms, so it
+    repeats 2-3 times and then jumps. Adjacent pairs would read 0 or 2.5x the speed; the window slope does not."""
+    true_deg_s, ts = 20.0, np.arange(100.0, 102.0, 0.02)
+    stale = np.floor((ts - 100.0) / 0.05) * 0.05 + 100.0  # the station frame each poll returns
+    s = [StateSample(t, _q(-35 + true_deg_s * (ts_f - 100.0)), None) for t, ts_f in zip(ts, stale)]
+    for t in np.arange(100.3, 101.7, 0.013):
+        assert scan.j1_speed(s, t) == pytest.approx(true_deg_s, rel=0.15)
+    still = [StateSample(t, _q(-35.0), None) for t in ts]
+    assert scan.j1_speed(still, 101.0) == pytest.approx(0.0, abs=1e-9)
+
+
 def test_pair_frames_uses_the_exposure_time_not_the_grab_time():
     s = _samples()
     f = _frame(100.56)
@@ -349,8 +361,12 @@ def test_scan_field_stops_moving_when_the_sweep_fails(monkeypatch, tmp_path):
 
 def test_scan_refuses_a_sweep_wider_than_one_move_may_turn():
     arm = _MovingArm(LOOK)
-    r = scan.scan_field(CFG, _FakeSafe(arm), _fake_scene(arm), [], sweep_deg=65, out=lambda *_: None)
-    assert not r["ok"] and "single-move limit" in r["problems"][0]
+    safe = _FakeSafe(arm)
+    r = scan.scan_field(CFG, safe, _fake_scene(arm), [], sweep_deg=65, out=lambda *_: None)
+    assert not r["ok"] and "single-move limit" in r["problems"][0] and safe.labels == []
+    lines = []
+    scan.print_scan(r, out=lines.append)  # the CLI prints a refused scan without crashing
+    assert any("BLOCKED" in s and "single-move limit" in s for s in lines)
 
 
 def test_rerun_logging_uses_the_api_correctly():
