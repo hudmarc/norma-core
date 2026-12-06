@@ -288,22 +288,62 @@ def lift(cfg: dict, safe, yaw: float | None = None) -> dict:
     return safe.move_to(down(T[0, 3], T[1, 3], cfg["poses"]["view"][2], _yaw(cfg) if yaw is None else yaw), label="lift")
 
 
-def close_gently(safe, g: dict, start: float) -> dict:
-    """Close in small steps from `start`; at the first contact (the jaws stop short of the goal, or the API
-    reports them stalled) hold just past where they touched. 2026-12-06: one close to 0.0 at the gripper's
-    50 % torque limit crushed a strawberry flat (contact at ~18 mm, squeezed to 3 mm)."""
-    step, lag = g.get("close_step_frac", 0.03), g.get("contact_lag_frac", 0.02)
-    floor, squeeze = g.get("close_frac", 0.08), g.get("hold_squeeze_frac", 0.02)
+def gripper_load(cfg: dict, window: float = 0.2) -> list[int]:
+    """Motor-8 (gripper) load readings of the last `window` s from the telemetry log (the arm API does not
+    report load). Signed, 0.1 % units, > 0 = pushing closed. [] when the log is stale or missing."""
+    import json as _json
+    import os as _os
+
+    from robot_pick import ROOT
+
+    path = ROOT / cfg["grasp"].get("telemetry_jsonl", "")
+    if not cfg["grasp"].get("telemetry_jsonl") or not path.is_file():
+        return []
+    size = _os.path.getsize(path)
+    with open(path, "rb") as f:
+        f.seek(max(0, size - 300_000))
+        lines = f.read().decode(errors="ignore").splitlines()[1:]
+    now, out = time.time(), []
+    for line in reversed(lines):
+        try:
+            r = _json.loads(line)
+        except ValueError:
+            continue
+        if r.get("type") != "servo":
+            continue
+        if r["t"] < now - window:
+            break
+        out += [m["load"] for m in r["m"] if m["id"] == 8 and "load" in m]
+    return out
+
+
+def close_gently(safe, g: dict, start: float, cfg: dict | None = None) -> dict:
+    """Close in small steps from `start`; stop at the first touch and ease off to a light hold.
+
+    Touch = the gripper servo's settled load rises above its free-air level (2026-12-06 probe: 20-32, max 44,
+    in 0.1 %; pushing on a strawberry: > 200), or the jaws stay short of the step's goal. A soft fruit gives
+    way instead of blocking the jaws, so position alone walks through it: one close to 0.0 at the 50 % torque
+    limit crushed a strawberry (contact at ~18 mm, squeezed to 3 mm). Refuses to close without load data."""
+    cfg = cfg or {"grasp": g}
+    step, lag = g.get("close_step_frac", 0.02), g.get("contact_lag_frac", 0.012)
+    floor, ease = g.get("close_frac", 0.08), g.get("hold_squeeze_frac", 0.01)
+    limit = g.get("contact_load", 70)
+    if not gripper_load(cfg, 1.0):
+        return {"ok": False, "status": "blocked", "problems": ["no gripper load data (telemetry logger not running?)"]}
     goal = start
     r = safe.gripper(goal)
     while r.get("ok") and goal > floor:
         goal = max(floor, goal - step)
         r = safe.gripper(goal)
+        time.sleep(0.15)
         now = safe.arm.state().gripper
-        if r.get("status") == "stalled" or now - goal > lag:
-            h = safe.gripper(max(floor, now - squeeze))
-            print(f"  contact at {now * g['max_open_mm']:.0f} mm: holding {squeeze * g['max_open_mm']:.1f} mm past it")
-            return {**h, "contact_frac": now}
+        loads = gripper_load(cfg, 0.15)
+        load = sorted(loads)[len(loads) // 2] if loads else 0
+        if r.get("status") == "stalled" or now - goal > lag or load > limit:
+            h = safe.gripper(min(start, now + ease) if ease < 0 else max(floor, now - ease))
+            print(f"  touch at {now * g['max_open_mm']:.1f} mm (load {load / 10:.1f} %, goal {goal * g['max_open_mm']:.1f} mm): "
+                  f"holding {ease * g['max_open_mm']:.1f} mm inside it")
+            return {**h, "contact_frac": now, "contact_load": load}
     return r
 
 
@@ -623,7 +663,7 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
         ("hover", lambda: safe.move_to(down(plan.x, plan.y, plan.z_hover, plan.yaw), label="pre-grasp, above it")),
         ("descend", lambda: _slow(safe, lambda: safe.move_to(down(plan.x, plan.y, plan.z_grasp, plan.yaw),
                                                              label="down to grasp height"))),
-        ("close", lambda: close_gently(safe, g, min(plan.open_frac, (plan.width_m * 1000 + 10) / g["max_open_mm"]))),
+        ("close", lambda: close_gently(safe, g, min(plan.open_frac, (plan.width_m * 1000 + 10) / g["max_open_mm"]), cfg)),
     ]
     for name, step in steps:
         r = step()
