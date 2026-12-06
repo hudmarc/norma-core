@@ -22,6 +22,11 @@ _SEED_SPAN = 0.6  # random seeds stay within this fraction of each joint's limit
 # A posture with the gripper already pointing down (from a converged solve); a good third seed.
 _READY_DOWN = [0.0, 0.48, -0.12, -0.05, 0.0, 1.26, 0.0]
 _MARGIN_CAP_RAD = math.radians(15)  # beyond this distance from a joint limit, margins are all "good enough"
+# An attempt stops early once this precise (it used to stop at 0.3 x the tolerances = 0.9 mm, so FK of
+# a solution sat up to 0.9 mm off the target). POS_TOL_M / ANG_TOL_RAD still decide `reachable`.
+_PRECISE_POS_M = 1e-4
+_PRECISE_ANG_RAD = math.radians(0.05)
+_RANK_PRECISE_M = 1e-3  # solutions closer than this to the target rank first
 
 
 @dataclass
@@ -76,6 +81,8 @@ class IKSolver:
         best reachable one is returned with `accepted=False`, so the caller can report why.
         `nearest=True` ranks by closeness to the seed only (limits are still enforced by the
         solver): for chained waypoints that must stay on one arm configuration.
+        Either way a solution within 1 mm of the target ranks before one that stalled further off
+        (still within POS_TOL_M, so `reachable`).
         """
         seed = [float(a) for a in seed_angles]
         if len(seed) != 8:
@@ -84,8 +91,9 @@ class IKSolver:
         results = [self._solve_from(add_tasks, errors, [*start, gripper], gripper) for start in self._starts(seed[:7])]
         reachable = sorted(
             (r for r in results if r.reachable),
-            key=(lambda r: self._distance(r.angles, seed)) if nearest else
-            (lambda r: (-min(self._limit_margin(r.angles), _MARGIN_CAP_RAD), self._distance(r.angles, seed))),
+            key=(lambda r: (r.position_error > _RANK_PRECISE_M, self._distance(r.angles, seed))) if nearest else
+            (lambda r: (r.position_error > _RANK_PRECISE_M, -min(self._limit_margin(r.angles), _MARGIN_CAP_RAD),
+                        self._distance(r.angles, seed))),
         )
         seen: set[tuple[float, ...]] = set()
         for res in reachable:
@@ -148,7 +156,7 @@ class IKSolver:
             solver.solve(True)
             robot.update_kinematics()
             pos_err, ang_err = errors()
-            if pos_err <= POS_TOL_M * 0.3 and ang_err <= ANG_TOL_RAD * 0.3:
+            if pos_err <= _PRECISE_POS_M and ang_err <= _PRECISE_ANG_RAD:
                 break
             err = pos_err + 0.05 * ang_err
             if err < best_err - _CONVERGED_STEP:
