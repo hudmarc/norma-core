@@ -1231,6 +1231,18 @@ def cmd_pick(cfg: dict, args) -> int:
             print("SIMULATED pick: observing from where the real arm is now; moves only in the twin")
         if scene.self_mask is not None and abs(safe.arm.state().gripper - scene.mask_gripper) > 0.05:
             safe.gripper(scene.mask_gripper)  # jaws where the self mask was made: they are not seen as an object
+        if getattr(args, "scan", False) and args.real:  # the quick swipe over the whole field first
+            from robot_pick.app.scan import scan_field
+
+            sw = scan_field(cfg, safe, scene, _prompts(cfg, [args.query] + ([args.into] if args.into else [])))
+            print(f"scan: {len(sw.get('objects', []))} objects from {len(sw.get('frames', []))} frames"
+                  + ("" if sw.get("ok") else f" (stopped: {sw.get('problems') or sw.get('status')})"))
+            for so in sw.get("objects", []):
+                o = so.obs
+                print(f"  scan: {o.label:12s} {o.score:.2f} at ({o.centroid[0] * 100:5.1f}, {o.centroid[1] * 100:5.1f}) cm  "
+                      f"top {o.top_z * 100:4.1f} cm  seen in {len(so.frames)}/{so.in_view} frames")
+            if not go_view(cfg, safe).get("ok"):
+                return 1
         container = None
         PICK_CONTEXT.update(others=[], container=None, container_src=None, approach=None)
         rc = None
@@ -1361,6 +1373,7 @@ def add_commands(sub) -> None:
     pk = sub.add_parser("pick", help="find an object, look again from above, grasp it, lift. Simulated unless --real")
     pk.add_argument("query", help="e.g. 'red clay'")
     pk.add_argument("--into", default=None, help="put it into this container (e.g. 'cup') instead of back down")
+    pk.add_argument("--scan", action="store_true", help="first a quick swipe over the field (map in Rerun and the object DB)")
     pk.add_argument("--backend", choices=["yolo_world", "grounding_dino", "colour"])
     pk.add_argument("--real", action="store_true")
     pk.add_argument("--rerun", action="store_true")
