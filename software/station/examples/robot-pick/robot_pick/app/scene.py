@@ -1370,8 +1370,9 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             return {**out, "stopped_at": name, "reason": f"{r.get('status')} {r.get('problems', '')}".strip()}
     time.sleep(0.0 if blend.enabled(cfg) else 0.15)  # the gripper call returned once the jaws stood still
     held, mm = holding(safe.arm.state().gripper, g)
-    if PICK_CONTEXT.pop("closed_on_floor", False):
-        held = False  # the jaws reached their floor gap without touching anything
+    if PICK_CONTEXT.pop("closed_on_floor", False):  # reached the floor gap: maybe empty, maybe a berry its size
+        held = True  # carry on and release over the container: if it was empty, the round's check retries the berry
+        print("  jaws reached their floor gap: uncertain whether the berry is held; carrying on (the check will tell)")
     print(f"jaws closed at {mm:.0f} mm apart: {'something is between them' if held else 'closed on nothing (missed)'}")
     blend.run(cfg, safe, "lift", [lambda a: a.move_to(_pose(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="lift")])
     time.sleep(0.0 if blend.enabled(cfg) else 0.15)
