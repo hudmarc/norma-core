@@ -159,6 +159,12 @@ def test_summary_counts():
     assert p("task_done", items=items, left=None) == "Task finished."  # simulated: not checked
 
 
+def test_task_stopped_names_the_container():
+    assert p("task_stopped", container="cup", reason="the cup at (20, 5) cannot be reached for a release from any "
+             "checked posture: no checked posture puts the jaws over the rim") == "Task stopped. The cup is out of reach."
+    assert p("task_stopped", reason="could not get to the look pose") == "Task stopped. I can't get to the look pose."
+
+
 def test_container_phrases():
     assert p("container_moved", cm=3.2) == "The cup moved three centimetres, adjusting."
     assert p("container_moved", cm=0.8) == "The cup moved, adjusting."
@@ -181,7 +187,8 @@ def test_container_phrases():
     ("no 'strawberry' located (see the live view)", "I can't see the strawberry."),
     ("something nobody planned for", "Nothing safe from here."),
     ("", "Nothing safe from here."),
-    ("stalled ['joint 2 only 40 % of the way']", "The arm got stuck. Stopping."),
+    ("stalled ['joint 2 only 40 % of the way']", "The arm got stuck."),
+    ("blocked ['the container is not where it was and a scan did not find it']", "I can't find the cup."),
 ])
 def test_problem_in_plain_words(reason, expected):
     assert voice.problem(reason, "strawberry", "cup") == expected
@@ -203,5 +210,5 @@ def test_queued_summary_is_spoken_before_the_process_exits(tmp_path):
         voice.event("task_done", items=["strawberry"], left=[])
     """)
     env = {k: v for k, v in __import__("os").environ.items() if k != "PYTEST_CURRENT_TEST"}
-    subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env, check=True, timeout=30)
+    subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env, check=True, timeout=180)  # (paused while the real arm moves)
     assert out.read_text().strip() == "The strawberry is in the cup."

@@ -407,6 +407,10 @@ def problem(reason: str, item: str | None = None, container: str | None = None) 
         return f"The {cont} is too narrow."
     if r.startswith("rim ") and "high" in r:
         return f"The {cont} is too tall to reach into."
+    if "did not find" in r or "not where it was" in r or "no rim" in r:
+        return f"I can't find the {cont}."
+    if "look pose" in r and ("could not" in r or "cannot" in r):
+        return "I can't get to the look pose."
     kinds = collections.Counter()
     for part in r.split(" | "):
         if "touch the container" in part or "container rim" in part or f"touch the {cont}" in part:
@@ -414,7 +418,7 @@ def problem(reason: str, item: str | None = None, container: str | None = None) 
         elif "would touch the" in part:
             kinds["other"] += 1
         elif any(k in part for k in ("unreachable", "outside the workspace", "work-area", "out of reach",
-                                     "no checked posture", "within", "would turn")):
+                                     "no checked posture", "cannot be reached", "within", "would turn")):
             kinds["reach"] += 1
         elif "above the table" in part:
             kinds["table"] += 1
@@ -427,7 +431,7 @@ def problem(reason: str, item: str | None = None, container: str | None = None) 
             "other": f"Something is in the way of the {item}.",
             "reach": f"The {item} is out of reach.",
             "table": "Too close to the table.",
-            "stuck": "The arm got stuck. Stopping."}[top]
+            "stuck": "The arm got stuck."}[top]
 
 
 def phrase(name: str, **kw) -> tuple[str, str] | None:
@@ -473,7 +477,7 @@ def phrase(name: str, **kw) -> tuple[str, str] | None:
         return problem(kw.get("reason", ""), item, kw.get("container")), "warn"
     if name == "task_stopped":
         _TASK.clear()
-        return "Task stopped. " + problem(kw.get("reason", ""), item, kw.get("container")), "warn"
+        return "Task stopped. " + problem(kw.get("reason", ""), kw.get("item") or cont, cont), "warn"
     if name == "task_done":
         items = list(kw.get("items") or _TASK.get("items") or [])
         left = kw.get("left")
