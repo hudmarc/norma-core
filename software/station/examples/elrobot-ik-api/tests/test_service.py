@@ -228,11 +228,15 @@ async def test_execute_stops_mirroring_then_sends_torque_speed_accel_goal(model,
     assert client.driver_types[0] == 1  # STC_MOTOR_MIRRORING_COMMAND first
     stop = mirroring_pb2.Command.FromString(client.sent[0][0].body)
     assert stop.type == mirroring_pb2.CT_STOP_MIRROR and stop.source.unique_id == "F1"
-    assert addresses(client) == DRIVE_ADDRESSES
+    assert addresses(client) == DRIVE_ADDRESSES  # every motor already holds: no goal := present first
     torque, speed, accel, goal = client.st3215_commands
     assert all(m.value == b"\x01" for m in torque.sync_write.motors)
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 800
-    assert accel.sync_write.motors[0].value == bytes([40])
+    speeds = {m.motor_id: int.from_bytes(m.value, "little") for m in speed.sync_write.motors}
+    accels = {m.motor_id: m.value[0] for m in accel.sync_write.motors}
+    # per-motor values: the motor with the largest move gets the request's speed/accel, the others less
+    lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
+    assert (speeds[lead], accels[lead]) == (800, 40)
+    assert all(1 <= v <= 800 for v in speeds.values()) and all(1 <= a <= 40 for a in accels.values())
     assert list(goal_steps([goal]).values()) == out.motor_steps[:7]  # gripper omitted: motor 8 is not written
 
 
@@ -249,10 +253,11 @@ async def test_execute_reports_stalled_when_arm_does_not_move(model, solver):
 
 async def test_speed_and_accel_are_clamped(model, solver):
     svc, client = make_service(model, solver, calibrated_frame())
-    await point(svc, 0.21, 0.05, 0.05, execute=True, speed=5, accel=999)
+    out = await point(svc, 0.21, 0.05, 0.05, execute=True, speed=5, accel=999)
     _, speed, accel, *_ = client.st3215_commands
-    assert int.from_bytes(speed.sync_write.motors[0].value, "little") == 100
-    assert accel.sync_write.motors[0].value == bytes([100])
+    lead = max(range(1, 8), key=lambda i: abs(out.motor_steps[i - 1] - 2048))
+    assert {m.motor_id: int.from_bytes(m.value, "little") for m in speed.sync_write.motors}[lead] == 100
+    assert {m.motor_id: m.value[0] for m in accel.sync_write.motors}[lead] == 100
 
 
 async def test_move_to_full_pose(model, solver):
@@ -326,7 +331,8 @@ async def test_station_error_becomes_503(model, solver):
     assert e.value.status == 503 and e.value.code == "station_disconnected"
 
 
-SLOW = {"motion_timeout_s": 5.0, "settle_window_s": 2.0}  # a motion that stays "in flight" for the whole test
+# a motion that stays "in flight" for the whole test (frozen fake arm: tracking rule off, see helpers.FAST)
+SLOW = {"motion_timeout_s": 5.0, "settle_window_s": 2.0, "track_error_deg": math.inf}
 
 
 async def until(cond, timeout_s: float = 5.0) -> None:
