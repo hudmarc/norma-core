@@ -27,8 +27,9 @@ robots:
     arm_id: "5B61037142"
     calib_dir: calib/elrobot-7v4
     safety: {min_supply_v: 5.5}       # ~7.5 V at rest, brief dips to ~6.4 V while moving; servos cut out at 4.0 V
-    detect: {cap_below_jaws: false}   # its arm model is off (hand mounted 90 deg off on joint 5; hand-eye is the
-                                      # old robot's): the jaw height it gives threw away every object
+    detect: {cap_below_jaws: false}   # its camera pose is off (hand-eye is the old robot's: 18.5 deg / 6 cm off
+                                      # the table the depth sees, 2026-12-06; a 90 deg joint-5 offset makes it
+                                      # 82 deg off, so that is not it): the jaw height it gave threw away objects
     cameras: {left: {index: 1}, right: {index: 0}}   # ffmpeg -f avfoundation -list_devices true -i "" lists
                                       # them; calib-solve checks left/right and swaps if needed
 
