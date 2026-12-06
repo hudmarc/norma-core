@@ -671,6 +671,7 @@ def _slow(safe, fn, fraction: float | None = None):
 
 _MAX_SIZE: dict = {}  # object name -> largest plausible footprint (m), from config detect.max_size_m
 _ALIASES: dict = {}  # query noun -> other detector labels that may be it, from config detect.aliases
+_MIN_SIZE: dict = {}  # object name -> smallest plausible footprint (m), from config detect.min_size_m
 _IGNORE_NEAR: dict = {}  # config detect.ignore_tall_near_xy_r: the jaws seen from look
 
 
@@ -685,10 +686,13 @@ def _pick(r: dict, query: str | None, all_: bool = False):
         colours, noun = split_query(query)
         cands = [(i, o) for i, o in cands
                  if (not noun or noun in o.label) and (not colours or o.colour in colours or colours & set(o.label.split()))]
-        def plausible(cs):  # a 6 cm "currant" is the strawberry: drop implausibly big matches
+        def plausible(cs):  # a 6 cm "currant" is the strawberry, a 0.6 cm "strawberry" the currant: drop them
             for name, lim in _MAX_SIZE.items():
                 if name in query.lower():
                     cs = [(i, o) for i, o in cs if max(o.size[0], o.size[1]) <= lim]
+            for name, lim in _MIN_SIZE.items():
+                if name in query.lower():
+                    cs = [(i, o) for i, o in cs if max(o.size[0], o.size[1]) >= lim]
             return cs
 
         cands = plausible(cands)
@@ -1295,6 +1299,7 @@ def cmd_task(cfg: dict, args) -> int:
     scene = Scene(cfg, backend=args.backend, rerun=args.rerun)
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
+    _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
     tries = {it: 0 for it in args.items}
     pending = list(args.items)
     first, scan = None, args.scan
@@ -1338,6 +1343,7 @@ def cmd_pick(cfg: dict, args) -> int:
     _SPEEDS["descent"] = cfg["grasp"].get("descent_speed_fraction", 0.10)
     _MAX_SIZE.update(cfg["detect"].get("max_size_m", {}) or {})
     _ALIASES.update(cfg["detect"].get("aliases", {}) or {})
+    _MIN_SIZE.update(cfg["detect"].get("min_size_m", {}) or {})
     if cfg["detect"].get("ignore_tall_near_xy_r"):
         _IGNORE_NEAR["xyr"] = cfg["detect"]["ignore_tall_near_xy_r"]
     safe = getattr(args, "safe", None) or _safe(cfg, args.real)
