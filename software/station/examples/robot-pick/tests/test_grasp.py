@@ -5,7 +5,7 @@ import numpy as np
 
 from robot_pick import load_config
 from robot_pick.perception.objects import ObjectObs
-from robot_pick.planning.grasp import combine_looks, grasp_yaw, holding, nearest_equivalent, plan_grasp
+from robot_pick.planning.grasp import SAG_M, combine_looks, grasp_yaw, holding, nearest_equivalent, plan_grasp
 
 CFG = load_config()["grasp"]
 REF = math.radians(-84)
@@ -42,6 +42,33 @@ def test_grasp_heights_and_opening():
     assert math.isclose(p.open_frac, max(CFG["min_open_frac"], (0.02 + CFG["open_margin_m"]) / 0.05))
     flat = plan_grasp(obj(height=0.016), REF, CFG)
     assert flat.z_grasp == CFG["min_tip_z_m"]  # half of 1.6 cm would put the tips at 0.8 cm
+
+
+SAGGY = {**CFG, "sag_m": 0.010}  # the 2026-12-05 measurement: real tips 8.8-10.8 mm under the FK tool point
+
+
+def test_without_sag_m_the_floor_is_fk_only():
+    """Default (no grasp.sag_m): unchanged; a 3 cm object's 1.5 cm grasp puts the real tips ~0.5 cm up."""
+    assert SAG_M == 0.0
+    p = plan_grasp(obj(height=0.03), REF, {k: v for k, v in CFG.items() if k != "sag_m"})
+    assert math.isclose(p.z_grasp - 0.0108, 0.0042, abs_tol=1e-9)
+
+
+def test_with_sag_m_the_floor_is_for_the_real_tips():
+    p = plan_grasp(obj(height=0.03), REF, SAGGY)
+    assert p.ok
+    assert math.isclose(p.z_grasp, CFG["min_tip_z_m"] + 0.010)  # FK 2.2 cm: real tips ~1.2 cm up
+    assert 0.03 - (p.z_grasp - 0.010) >= 0.004  # and still 8 mm into the object
+    tall = plan_grasp(obj(height=0.05), REF, SAGGY)
+    assert math.isclose(tall.z_grasp, 0.05 - CFG["depth_m"])  # tall objects: the usual 1.5 cm depth (FK)
+
+
+def test_with_sag_m_an_object_the_real_tips_cannot_reach_into_is_refused_not_missed():
+    """The 1.17 cm-high strawberry (test below): with a real-tip floor of 1.2 cm the jaws would close above
+    it. The plan says so instead of reporting ok."""
+    p = plan_grasp(obj(height=0.0117), REF, SAGGY)
+    assert not p.ok and "below its top" in p.reason
+    assert plan_grasp(obj(height=0.0117), REF, {**SAGGY, "min_tip_z_m": 0.006}).ok  # a 6 mm real floor reaches it
 
 
 def test_too_wide_or_too_flat_is_refused():

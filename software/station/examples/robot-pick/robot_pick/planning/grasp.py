@@ -5,11 +5,22 @@ the gripper pointing down (rpy(-pi/2, 0, yaw)), tool X in BASE is (cos yaw, sin 
 close along the direction `yaw`. To grip across an object's narrow side, yaw = long axis + 90 deg.
 The gripper is symmetric, so yaw and yaw + 180 deg are the same grasp: take the one nearest the
 current yaw (least wrist turn). Roundish footprints keep the current yaw.
+
+Heights are FK tool-point heights (tool point = closed jaws' tip edge; with the gripper vertical the
+open jaw tips sit 0-1 mm above it, so the jaws need no extra allowance). The real tips sit LOWER than
+FK: 8.8-10.8 mm at 11-17 cm reach (measured 2026-12-05, link flex + gear play), so the 1.2 cm floor
+puts the real tips ~0.2 cm (+-0.4) above the table and a 3 cm object's 1.5 cm grasp ~0.5 cm above it.
+Config grasp.sag_m (default SAG_M = 0: FK only, the old behaviour) makes `min_tip_z_m` a floor for the
+REAL tips (FK floor = min_tip_z_m + sag_m) and refuses an object the real tips cannot grip at least
+grasp.min_grip_m (default 4 mm) below its top while staying on that floor, instead of closing above it.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+
+SAG_M = 0.0  # FK tool point minus the real jaw tips (m); measured ~0.010 (2026-12-05): set grasp.sag_m
+MIN_GRIP_M = 0.004  # with sag_m set: the real tips must reach at least this far below the object's top
 
 
 @dataclass
@@ -51,7 +62,8 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
     top = obj.top_z
     table = max(obj.table_z, 0.0)
     depth = min(g["depth_m"], 0.5 * max(top - table, 0.0))
-    z_grasp = max(g["min_tip_z_m"], top - depth)
+    sag = g.get("sag_m", SAG_M)
+    z_grasp = max(g["min_tip_z_m"] + sag, top - depth)  # with sag_m: a floor for the REAL tips (see top)
     # Open at least min_open_frac: a too-narrow opening lands the jaw tips on the object and drives it
     # into the table (a close look once measured a 3.5 cm strawberry as 2 mm wide).
     open_frac = min(1.0, max(g.get("min_open_frac", 0.0), (across + g["open_margin_m"]) / max_open))
@@ -60,6 +72,10 @@ def plan_grasp(obj, ref_yaw: float, cfg: dict) -> GraspPlan:
         ok, reason = False, f"{across * 100:.1f} cm across is wider than the jaws open ({max_open * 100:.0f} cm)"
     elif top - table < 0.006:
         ok, reason = False, f"only {(top - table) * 100:.1f} cm tall: nothing to grip"
+    elif sag > 0 and top - (z_grasp - sag) < g.get("min_grip_m", MIN_GRIP_M):
+        ok, reason = False, (f"top {top * 100:.1f} cm: the real jaw tips (~{sag * 1000:.0f} mm under the planned "
+                             f"{z_grasp * 100:.1f} cm) must stay {g['min_tip_z_m'] * 100:.1f} cm above the table, "
+                             f"so they would close {max(0.0, top - (z_grasp - sag)) * 1000:.0f} mm below its top")
     z_hover = max(top + g["hover_m"], g.get("min_hover_z_m", 0.0))
     return GraspPlan(float(obj.centroid[0]), float(obj.centroid[1]), yaw, z_hover, z_grasp,
                      open_frac, across, ok, reason)

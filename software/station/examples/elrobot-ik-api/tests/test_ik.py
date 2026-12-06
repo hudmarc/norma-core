@@ -165,3 +165,37 @@ def test_nearest_never_ranks_a_farther_solution_first(model, solver):
     d_near = float(np.linalg.norm(np.subtract(near.angles[:7], q[:7])))
     d_default = float(np.linalg.norm(np.subtract(default.angles[:7], q[:7])))
     assert d_near <= d_default + 1e-9
+
+
+def _round_trip_errors(model, solver, rng, n, seed_for, nearest):
+    from elrobot_ik.kinematics.transforms import rotation_angle
+
+    pos, ang = [], []
+    for _ in range(n):
+        q = [rng.uniform(l.lower * 0.8, l.upper * 0.8) for l in model.joint_limits[:7]] + [rng.uniform(0, model.joint_limits[7].upper)]
+        T = model.fk(q)
+        res = solver.solve_pose(T, seed_for(q), nearest=nearest)
+        if not res.reachable:
+            continue
+        T2 = model.fk(res.angles)
+        pos.append(float(np.linalg.norm(T2[:3, 3] - T[:3, 3])))
+        ang.append(rotation_angle(T2[:3, :3].T @ T[:3, :3]))
+    return np.array(pos), np.array(ang)
+
+
+def test_fk_ik_fk_round_trip_is_under_a_millimetre_when_seeded_nearby(model, solver):
+    """Random configs -> FK -> IK seeded within a few degrees (how waypoints are chained) -> FK."""
+    rng = np.random.default_rng(5)
+    pos, ang = _round_trip_errors(model, solver, rng, 120,
+                                  lambda q: list(np.add(q, np.r_[rng.normal(0, math.radians(3), 7), 0.0])), nearest=True)
+    assert len(pos) == 120
+    assert pos.max() < 1e-3, f"max {pos.max() * 1e3:.3f} mm"
+    assert np.percentile(pos, 95) < 2e-4
+    assert ang.max() < math.radians(0.1)
+
+
+def test_every_reachable_solution_from_home_is_under_a_millimetre(model, solver):
+    rng = np.random.default_rng(6)
+    pos, _ = _round_trip_errors(model, solver, rng, 80, lambda q: [0.0] * 7 + [q[7]], nearest=False)
+    assert len(pos) >= 75
+    assert pos.max() < 1e-3, f"max {pos.max() * 1e3:.3f} mm"
