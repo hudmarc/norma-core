@@ -96,6 +96,11 @@ into:                                 # pick --into <container>: carry, lower to
   max_tool_z_m: 0.075                 # gripper-down tool height ceiling here (J6 margin above ~8 cm)
   release_above_rim_m: 0.02           # tool tips this far above the rim when opening
   release_open_frac: 0.3              # open only this much more (15 mm): the jaws stay clear of the rim
+  drop_postures_deg: [[-55, 20, 90], [-45, 10, 95], [-50, 15, 90], [-45, 5, 95], [-40, 5, 95], [-45, 10, 90]]
+                                      # tall containers: upright [J2, J4, J6], tips 13.5-15.7 cm up, 11-12.9 cm out
+  drop_radius_tol_m: 0.015            # container centre within this of a posture's tip distance
+  drop_clear_m: 0.015                 # rim this far under the held object (after sag and hang)
+  drop_speed_fraction: 0.15
 
 grasp:                                # planning/grasp.py: top-down pick
   max_open_mm: 50                     # gripper 1.0 = jaws 50 mm apart (elrobot-ik mapping)
