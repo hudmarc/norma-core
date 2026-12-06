@@ -25,7 +25,7 @@ class Settings:
     final_tolerance_steps: int = 30  # after the nudges, a residual this small still counts as reached (sag)
     motion_timeout_s: float = 8.0  # per attempt: give up waiting if the arm is still moving after this
     settle_min_s: float = 0.35  # never 'settled' sooner than this after the goal (a slow start is not a stop)
-    sync_joints: bool = True  # scale each joint's speed/accel to its distance: all arrive together
+    sync_joints: bool = False  # scale speed/accel per joint to arrive together (2026-12-06: looked wobbly, loaded J2 more: off)
     sync_min_speed: int = 20  # steps/s floor for the smallest joint moves
     settle_window_s: float = 0.15  # positions unchanged this long = stopped (2026-12-06: 0.4 -> 0.15, operator: no pauses)
     settle_jitter_steps: int = 2
