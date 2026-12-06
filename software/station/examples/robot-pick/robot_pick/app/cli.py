@@ -311,10 +311,15 @@ def main(argv: list[str] | None = None) -> int:
     from robot_pick.app import scene
 
     scene.add_commands(sub)
+    from robot_pick.app import scan
+
+    scan.add_commands(sub)
     args = ap.parse_args(argv)
     cfg = load_config()
     if args.cmd in scene.COMMANDS:
         return scene.COMMANDS[args.cmd](cfg, args)
+    if args.cmd in scan.COMMANDS:
+        return scan.COMMANDS[args.cmd](cfg, args)
     if args.cmd.startswith("arm-"):
         return _arm(cfg, args)
     if args.cmd.startswith("hand-eye-"):
