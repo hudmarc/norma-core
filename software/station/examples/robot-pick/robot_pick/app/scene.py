@@ -614,8 +614,9 @@ def _keepouts(cfg: dict, target, phase: str) -> list[tuple]:
     for o in PICK_CONTEXT.get("others", []):
         if o is target or o is PICK_CONTEXT.get("container"):
             continue
-        if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < 0.01:
-            continue  # the target seen again
+        if target is not None and np.linalg.norm(o.centroid[:2] - target.centroid[:2]) < (
+                cfg["grasp"].get("max_refine_shift_m", 0.04) if o.label == target.label else 0.01):
+            continue  # the target itself, seen again (the close look can move its estimate by up to 4 cm)
         out.append((o.centroid[0], o.centroid[1], 0.0, max(o.size[0], o.size[1]) / 2 + m, o.top_z + m, o.label))
     c = PICK_CONTEXT.get("container")
     if c is not None:
@@ -872,6 +873,13 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
     from robot_pick.planning.grasp import holding, plan_grasp
 
     g = cfg["grasp"]
+    for name, h in (g.get("known_height_m") or {}).items():  # stereo depth under-reads small dark fruit (0.2-0.6 cm
+        if name in (query or "").lower() and o.top_z < h:  # for a ~1.2 cm blueberry): use the known height
+            import copy
+
+            o = copy.copy(o)
+            o.top_z = float(h)
+            print(f"  {name}: depth read the top low; using the known height {h * 100:.1f} cm")
     plan = plan_grasp(o, look_yaw, g)
     print(plan.describe())
     out = {"ok": False, "picked": False, "plan": plan, "closed_mm": None, "after_lift_mm": None,
@@ -887,10 +895,12 @@ def grasp_and_lift(cfg: dict, safe, o, look_yaw: float, *, query: str, real: boo
             if not bad:
                 if yw != plan.yaw:
                     plan = dataclasses.replace(plan, yaw=yw)
+                    out["plan"] = plan  # the set-down after the pick must use the jaw turn that was executed
                     print(f"  plan: jaws turned the other way round ({math.degrees(yw):.0f} deg): that one passes")
                 break
             why.append(bad)
         else:
+            print("pick stopped: no safe way after the close look: " + " | ".join(why))
             return {**out, "stopped_at": "plan", "reason": "no safe way after the close look: " + " | ".join(why)}
     if abs(math.remainder(plan.yaw - look_yaw, math.pi)) > math.radians(10):
         r = safe.move_to(down(plan.x, plan.y, cfg["poses"]["view"][2], plan.yaw), label="turn the jaws")
