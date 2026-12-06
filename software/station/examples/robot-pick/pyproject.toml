@@ -19,6 +19,7 @@ dependencies = [
     "clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40",  # YOLO-World's text encoder
     "transformers>=4.44,<4.47",  # Grounding DINO; later releases need a newer PyTorch
     "anthropic>=1,<2",  # the Claude agent (agent/agent.py)
+    "piper-tts>=1.9,<2",  # local neural TTS for the spoken status (app/voice.py; falls back to macOS say)
 ]
 
 [dependency-groups]
