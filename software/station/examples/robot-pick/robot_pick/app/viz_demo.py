@@ -51,6 +51,9 @@ COLOURS = {  # label substring -> RGB (first match wins)
     "tab": [60, 210, 90], "label": [60, 210, 90],
 }
 OTHER = [255, 170, 40]
+PLAN_ENTITIES = ["world/plan/path", "world/plan/path/waypoints", "world/plan/keepouts", "world/plan/grasp",
+                 "world/plan/grasp/approach", "world/plan/release", "world/plan/release/point",
+                 "world/plan/release/drop", "world/target"]  # one pick's drawing: cleared when the next starts
 S = {"items": [], "into": "cup", "mode": "", "item": None, "attempt": "", "phase": None, "in_cup": [],
      "result": "", "t0": None, "cap": 0.0, "max_open_mm": 50.0, "telemetry": None}
 
@@ -225,8 +228,8 @@ def status(phase: str | None = None, *, item: str | None = None, attempt: str | 
         if result is not None:
             S["result"] = result
     if new_item:  # a new pick: the last one's plan goes
-        rr.log("world/plan", rr.Clear(recursive=True))
-        rr.log("world/target", rr.Clear(recursive=True))
+        for e in PLAN_ENTITIES:
+            rr.log(e, rr.Clear(recursive=False))
     if changed or new_item:
         event(f"{(S['item'] or '').upper() or 'TASK'}: {S['phase']}"
               + (f" (attempt {S['attempt']})" if S["attempt"] else ""))
@@ -363,7 +366,9 @@ def cup(container, name: str | None = None) -> None:
     if container is None:
         return
     cx, cy = float(container.centroid[0]), float(container.centroid[1])
-    h, dia = float(container.top_z), float(max(container.size[0], container.size[1]))
+    h = float(container.top_z)
+    dia = 2 * float(container.radius) if getattr(container, "radius", None) else \
+        float(max(container.size[0], container.size[1]))
     rr.log("world/cup", rr.Cylinders3D(centers=[[cx, cy, h / 2]], lengths=[h], radii=[dia / 2],
                                        colors=[[235, 235, 245, 45]], fill_mode="solid",
                                        labels=[f"{name or S['into']} {dia * 100:.0f} x {h * 100:.0f} cm"]))
@@ -395,6 +400,35 @@ def release(sim, q_from, qs, container=None) -> None:
                                                       colors=[[255, 230, 40, 160]], radii=0.0012))
     if container is not None:
         cup(container)
+
+
+@_guard
+def steps_plan(sim, q_start, steps, ok: bool = True) -> None:
+    """A whole checked run as (name, kind, payload, ...) steps (teabag.plan_teabag): the tool path through every
+    'move' step's joint waypoints (joint-interpolated), each step's end labelled."""
+    import rerun as rr
+
+    model = sim.model
+    q0 = np.asarray(q_start, float)
+    strips, ends, labels = [], [], []
+    for s in steps:
+        if s[1] != "move":
+            continue
+        pts = []
+        for q in s[2]:
+            q1 = np.asarray(q, float)
+            if len(q1) < len(q0):
+                q1 = np.r_[q1, q0[len(q1):]]
+            pts += [model.tcp(q0 + a * (q1 - q0))[:3, 3] for a in np.linspace(0, 1, 8)]
+            q0 = q1
+        if len(pts) >= 2:
+            strips.append(pts)
+            ends.append(pts[-1])
+            labels.append(s[0])
+    col = [60, 255, 140] if ok else [255, 60, 60]
+    rr.log("world/plan/path", rr.LineStrips3D(strips, colors=[col] * len(strips), radii=0.0018))
+    rr.log("world/plan/path/waypoints", rr.Points3D(ends, colors=col, radii=0.004, labels=labels, show_labels=False))
+    event(f"plan: {len(strips)} moves checked in the twin")
 
 
 # -- live: the arm twin and the gripper plots -----------------------------------------------------------------------
@@ -469,7 +503,7 @@ def _live_loop(arm, base: str, period: float) -> None:
     from robot_pick.app import viz
 
     twin, q_last, back, n = None, None, period, 0
-    while True:
+    while _on:  # a daemon: ends with the process (or when the helpers are switched off)
         t = time.monotonic()
         try:
             if twin is None:
