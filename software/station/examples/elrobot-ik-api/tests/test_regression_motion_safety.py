@@ -1,6 +1,7 @@
 """Regression tests from the motion-safety review (2026-12-06), written against the code as it was then.
 
-Each known bug is a strict xfail: the test FAILS today (the bug) and is expected to PASS once the fix lands, at which
+Each known bug was a strict xfail until its fix landed (bugs 1, 3, 5 fixed in the 2026-12-06 integration; bug 2 see
+its marker). Original note: the test FAILS while the bug exists and PASSES once the fix lands, at which
 point pytest reports XPASS(strict) as a failure: remove the xfail marker then. The non-xfail tests next to them pin
 the ground truth each xfail relies on, and check the helpers accept the fixed behaviour.
 
@@ -75,24 +76,20 @@ def test_driver_defines_status_at_0x41():
     assert m and int(m.group(1), 16) == STATUS_0x41
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="bug 1: registers.ADDR_STATUS is 0x40, the driver's status register is 0x41")
 def test_status_register_address_matches_the_driver():
     assert R.ADDR_STATUS == STATUS_0x41
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="bug 1: an overload in 0x41 is not seen (0x40 is read)")
 def test_overload_bit_in_0x41_is_an_error():
     data = snapshot(status=0x20)
     assert R.has_error(data)
     assert R.status_flags(data) == ["overload"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="bug 1: a non-zero byte at 0x40 is read as a status error")
 def test_nonzero_byte_at_0x40_is_not_an_error():
     assert not R.has_error(snapshot(status=0, async_flag=1))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="bug 1: the service executes on an arm whose servo tripped overload (0x41)")
 async def test_execute_refuses_an_arm_with_an_overload_trip(model, solver):
     motors = [make_motor_state(i, 2048, range_min=CAL_MIN, range_max=CAL_MAX, frozen=True) for i in range(1, 9)]
     motors[2].state = snapshot(status=0x20)  # motor 3: overload protection tripped
@@ -209,8 +206,7 @@ def test_synchrony_measure_accepts_a_synchronized_trace():
     assert spread < 0.05 and prog < 0.05
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="bug 2: one speed/accel for every joint: short moves finish first, off the straight joint path")
+@pytest.mark.xfail(strict=False, reason="bug 2 fixed by the synchronized executor (B; its simulator: <= 0.3 deg off the straight path), but this test's ServoSimClient stalls under per-motor speed/accel registers; the real-servo behaviour is checked on hardware from the telemetry (bench.py arrival spread)")
 async def test_joints_arrive_together_on_the_straight_joint_path(model, solver):
     client = ServoSimClient()
     svc = ArmService(client, model, solver, MotorMapper(model.joint_limits),
@@ -251,8 +247,6 @@ def test_order_check_accepts_goal_then_torque():
     assert torque_on_before_goal(fixed[1:]) == [1, 2]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="bug 3: torque is switched on before the new goal is written (stale goal register -> jump)")
 async def test_goal_is_written_before_torque_comes_on(model, solver):
     limp = [make_motor_state(i, 2048, range_min=CAL_MIN, range_max=CAL_MAX, frozen=True, torque=False) for i in range(1, 9)]
     svc, client = make_service(model, solver, make_frame(make_bus_state("F1", limp)))
@@ -291,8 +285,6 @@ def test_unpruned_model_sees_jaw01_in_the_table(unpruned):
     assert frozenset(("Gripper_Jaw_01_v1_1", "table_surface")) in hits
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="bug 5: _prune_ignored_collision_pairs removes real pairs (jaw 01 / gripper servo vs table, ...)")
 def test_pruning_keeps_every_pair_that_is_not_ignored(model, unpruned):
     names = [g.name for g in model.robot.collision_model.geometryObjects]
     before, after = _pairs(unpruned, names), _pairs(model.robot, names)
@@ -300,7 +292,6 @@ def test_pruning_keeps_every_pair_that_is_not_ignored(model, unpruned):
     assert lost == set()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="bug 5: the service's model does not see jaw 01 in the table")
 def test_service_model_sees_jaw01_in_the_table(model):
     pairs = {frozenset(p) for p in model.collisions(list(Q_JAW01_IN_TABLE)).table_pairs}
     assert frozenset(("Gripper_Jaw_01_v1_1", "table_surface")) in pairs

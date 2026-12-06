@@ -86,9 +86,7 @@ def test_the_case_passes_every_rule_except_true_body_clearance():
     assert z < -0.010 and link.startswith("Gripper")  # the gripper housing is >1 cm inside the table
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="bug 4: SafeArm._path_clearance checks only link origins and the tcp (24 samples), not the "
-                          "jaw/gripper meshes: this goal puts the gripper ~17 mm into the table and passes")
+# bug 4 fixed by robot_pick/kin/clearance.py (subagent A) via the SafeArm clearance hook: no longer xfail
 def test_safearm_blocks_a_goal_whose_gripper_mesh_is_inside_the_table():
     check = SafeArm(StubArm(), MODEL, CFG, out=lambda *_: None, work_area=None).check(_plan())
     assert not check.ok
