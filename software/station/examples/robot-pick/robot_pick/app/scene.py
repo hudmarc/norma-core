@@ -1628,6 +1628,11 @@ def cmd_task(cfg: dict, args) -> int:
                                    backend=args.backend, safe=safe, scene=scene, first=world, no_view=True,
                                    container=container, container_src=container_src)
                 cmd_pick(cfg, ns)
+                if PICK_CONTEXT.pop("container_unreachable", False):
+                    c_ = PICK_CONTEXT.get("container")
+                    where = f" at ({c_.centroid[0] * 100:.0f}, {c_.centroid[1] * 100:.0f}) cm" if c_ is not None else ""
+                    raise RuntimeError(f"the {args.into}{where} cannot be reached for a release from any checked posture: "
+                                       f"move it about 15-18 cm out on the left, then run again")
                 if container is not None and PICK_CONTEXT.get("container") is not None and \
                         PICK_CONTEXT["container"] is not container:  # the check before a release found it moved
                     container = PICK_CONTEXT["container"]
@@ -1789,6 +1794,8 @@ def cmd_pick(cfg: dict, args) -> int:
                 return 0
             if r.get("status") != "blocked":
                 return 1  # stopped mid-way: hold, the operator decides
+            if any("no checked posture" in str(p_) for p_ in r.get("problems", [])):
+                PICK_CONTEXT["container_unreachable"] = True  # the task stops: every pick would end the same way
             print("  could not reach the container from here: setting it back down where it was")
         if ok and args.real:  # set it down where it was (descent <= 10 %), open, straight up: ready for the next pick
             from robot_pick.arm.driver import down
