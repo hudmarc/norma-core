@@ -1,7 +1,7 @@
 import { execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import viteCompression from 'vite-plugin-compression';
@@ -54,8 +54,38 @@ function resolveGitHash(): string {
 
 const stationVersion = `${resolveWorkspaceVersion()} (${resolveGitHash()})`;
 
+// `npm run mock` (vite --mode mock): the dev server starts a simulated Station and robot-pick API
+// (src/mock/) and proxies /api to the mock Station. Other modes are unaffected.
+const MOCK_STATION_PORT = Number(process.env.MOCK_STATION_PORT ?? 18889);
+const MOCK_ROBOT_PICK_PORT = Number(process.env.MOCK_ROBOT_PICK_PORT ?? 8030); // RobotPickPage's default API
+
+function mockBackends(): Plugin {
+  return {
+    name: 'station-viewer-mock-backends',
+    apply: 'serve',
+    enforce: 'pre',
+    // The mocks run in Node (SSR loader), where protobufjs's CommonJS named exports are not
+    // visible to src/api/proto.js; give that loader an ES module shim. The browser is untouched.
+    config: () => ({ ssr: { noExternal: ['protobufjs'] } }),
+    resolveId(id, _importer, options) {
+      if (options.ssr && id === 'protobufjs/minimal') {
+        return path.resolve(__dirname, 'src/mock/protobufjs-minimal.ts');
+      }
+      return null;
+    },
+    async configureServer(server) {
+      const { startMockBackends } = await server.ssrLoadModule('/src/mock/server.ts');
+      const stop: () => void = await startMockBackends({
+        stationPort: MOCK_STATION_PORT,
+        robotPickPort: MOCK_ROBOT_PICK_PORT,
+      });
+      server.httpServer?.once('close', stop);
+    },
+  };
+}
+
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   // Required for loading the built viewer from Electron via file://.
   base: './',
   worker: { format: 'es' },
@@ -79,7 +109,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'ws://localhost:8889',
+        target: mode === 'mock' ? `ws://127.0.0.1:${MOCK_STATION_PORT}` : 'ws://localhost:8889',
         changeOrigin: false,
         ws: true,
       },
@@ -94,5 +124,6 @@ export default defineConfig({
     }),
     react(),
     tailwindcss(),
+    mode === 'mock' && mockBackends(),
   ],
-});
+}));
